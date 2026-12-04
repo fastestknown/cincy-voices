@@ -37,3 +37,8 @@ next-env.d.ts
 
 # 2026 class goes public: packets, snapshots, generated SQL (person-level, never committed)
 docs/review-packets/public-2026/
+
+# local test stack: the Supabase CLI's own state for tests/local-stack (the stack's .env file
+# is already covered by .env*.local above)
+tests/local-stack/supabase/.temp/
+tests/local-stack/supabase/.branches/
