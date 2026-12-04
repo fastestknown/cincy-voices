@@ -34,3 +34,6 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# 2026 class goes public: packets, snapshots, generated SQL (person-level, never committed)
+docs/review-packets/public-2026/
