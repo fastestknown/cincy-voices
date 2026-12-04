@@ -20,7 +20,21 @@ interface CinematicPlayerProps {
   onComplete?: () => void;
   focused?: boolean;
   onFocusClose?: () => void;
+  /** The clip's event year. When given, the play and complete events carry it as event_year. */
+  eventYear?: number;
+  /**
+   * A finished video, such as a 2026 clip: it plays whole, and its captions are part of the
+   * picture. Trims and word timings are ignored, and the player's own captions stay off,
+   * with no caption button and no caption hotkey.
+   */
+  finished?: boolean;
 }
+
+// Hides the player's caption control. A finished video has its captions in the picture.
+const FINISHED_VIDEO_STYLE: Record<string, string> = {
+  '--captions-button': 'none',
+  '--captions-menu-button': 'none',
+};
 
 export function CinematicPlayer({
   playbackId,
@@ -35,6 +49,8 @@ export function CinematicPlayer({
   onComplete,
   focused = false,
   onFocusClose,
+  eventYear,
+  finished = false,
 }: CinematicPlayerProps) {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const playerRef = useRef<any>(null);
@@ -42,16 +58,26 @@ export function CinematicPlayer({
   const [isPlaying, setIsPlaying] = useState(false);
   const seekedToStart = useRef(false);
 
-  const trimStartSec = trimStartMs ? trimStartMs / 1000 : null;
-  const trimEndSec = trimEndMs ? trimEndMs / 1000 : null;
+  // A finished video has no trim window and no caption track of ours
+  const trimStartSec = !finished && trimStartMs ? trimStartMs / 1000 : null;
+  const trimEndSec = !finished && trimEndMs ? trimEndMs / 1000 : null;
+  const captionWords = finished ? null : words;
+
+  // Video events carry the clip's year when the caller passes it
+  const trackVideoEvent = useCallback(
+    (name: typeof ANALYTICS_EVENTS.VIDEO_PLAY | typeof ANALYTICS_EVENTS.VIDEO_COMPLETE) => {
+      trackEvent(name, eventYear != null ? { event_year: eventYear } : undefined);
+    },
+    [eventYear]
+  );
 
   useEffect(() => {
-    if (words?.length) {
-      const url = generateVttUrl(words);
+    if (captionWords?.length) {
+      const url = generateVttUrl(captionWords);
       setCaptionUrl(url);
       return () => URL.revokeObjectURL(url);
     }
-  }, [words]);
+  }, [captionWords]);
 
   // Seek to trim start when metadata loads
   const handleLoadedMetadata = useCallback(() => {
@@ -75,9 +101,9 @@ export function CinematicPlayer({
       media.pause();
       setIsPlaying(false);
       onComplete?.();
-      trackEvent(ANALYTICS_EVENTS.VIDEO_COMPLETE);
+      trackVideoEvent(ANALYTICS_EVENTS.VIDEO_COMPLETE);
     }
-  }, [trimEndSec, onComplete]);
+  }, [trimEndSec, onComplete, trackVideoEvent]);
 
   // Focused mode: unmute and play from trim start
   useEffect(() => {
@@ -128,20 +154,25 @@ export function CinematicPlayer({
         muted={muted}
         loop={loop}
         preload="metadata"
+        // A finished video keeps the player's captions off: hidden by default, and the "c" key
+        // that would turn them on is disabled. Nothing is set for any other video.
+        defaultHiddenCaptions={finished || undefined}
+        hotkeys={finished ? 'noc' : undefined}
         onLoadedMetadata={handleLoadedMetadata}
         onTimeUpdate={handleTimeUpdate}
-        onPlay={() => { setIsPlaying(true); onPlay?.(); trackEvent(ANALYTICS_EVENTS.VIDEO_PLAY); }}
-        onEnded={() => { setIsPlaying(false); onComplete?.(); trackEvent(ANALYTICS_EVENTS.VIDEO_COMPLETE); }}
+        onPlay={() => { setIsPlaying(true); onPlay?.(); trackVideoEvent(ANALYTICS_EVENTS.VIDEO_PLAY); }}
+        onEnded={() => { setIsPlaying(false); onComplete?.(); trackVideoEvent(ANALYTICS_EVENTS.VIDEO_COMPLETE); }}
         style={{
           aspectRatio: '16/9',
           '--controls': muted ? 'none' : undefined,
           '--media-object-fit': 'cover',
+          ...(finished ? FINISHED_VIDEO_STYLE : {}),
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
         } as Record<string, string>}
       />
 
       {/* Custom captions overlay */}
-      {captionUrl && (
+      {captionUrl && !finished && (
         <track
           src={captionUrl}
           kind="captions"

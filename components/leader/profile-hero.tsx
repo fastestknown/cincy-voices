@@ -3,6 +3,10 @@
 import Image from 'next/image';
 import { motion } from 'framer-motion';
 import { headshotPosition } from '@/lib/headshot-position';
+import { headshotSrc } from '@/lib/headshots';
+import { FIRST_COHORT } from '@/lib/clips';
+import { YearMark } from '@/components/shared/year-mark';
+import { CopyLinkButton } from './copy-link-button';
 import type { Leader } from '@/lib/types';
 
 interface ProfileHeroProps {
@@ -11,9 +15,21 @@ interface ProfileHeroProps {
   quoteCount: number;
   topicCount: number;
   totalMinutes: number;
+  /** Years to show under the name. Empty until the site has a public leader from a later year. */
+  yearMark?: number[];
 }
 
-export function ProfileHero({ leader, clipCount, quoteCount, topicCount, totalMinutes }: ProfileHeroProps) {
+export function ProfileHero({ leader, clipCount, quoteCount, topicCount, totalMinutes, yearMark = [] }: ProfileHeroProps) {
+  // A 2025 leader keeps all four stats. For someone new in a later year, a stat that would
+  // show zero is left out.
+  const stats = [
+    { key: 'clips', label: 'Clips', value: clipCount },
+    { key: 'quotes', label: 'Quotes', value: quoteCount },
+    { key: 'topics', label: 'Topics', value: topicCount },
+    { key: 'minutes', label: 'Minutes', value: totalMinutes },
+  ];
+  const shownStats = leader.cohort === FIRST_COHORT ? stats : stats.filter(stat => stat.value !== 0);
+
   return (
     <section className="bg-cv-navy min-h-[70vh] relative overflow-hidden">
       <div className="max-w-bleed mx-auto">
@@ -27,7 +43,7 @@ export function ProfileHero({ leader, clipCount, quoteCount, topicCount, totalMi
             transition={{ duration: 0.9, ease: 'easeOut' }}
           >
             <Image
-              src={`/headshots/${leader.slug}.jpg`}
+              src={headshotSrc(leader)}
               alt={leader.name}
               fill
               sizes="(max-width: 1024px) 100vw, 45vw"
@@ -73,6 +89,18 @@ export function ProfileHero({ leader, clipCount, quoteCount, topicCount, totalMi
               </motion.p>
             )}
 
+            {/* Year mark: the years this leader took part */}
+            {yearMark.length > 0 && (
+              <motion.div
+                className="mt-3 text-cv-gold/80"
+                initial={{ opacity: 0, y: 16 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: 0.6, duration: 0.6, ease: 'easeOut' }}
+              >
+                <YearMark years={yearMark} />
+              </motion.div>
+            )}
+
             {/* Hero quote */}
             {leader.hero_quote && (
               <motion.blockquote
@@ -86,29 +114,21 @@ export function ProfileHero({ leader, clipCount, quoteCount, topicCount, totalMi
             )}
 
             {/* Dossier stats grid */}
-            <motion.div
-              className="mt-8 stat-grid rounded-lg overflow-hidden bg-white/5 max-w-sm"
-              initial={{ opacity: 0, y: 16 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: 0.9, duration: 0.6, ease: 'easeOut' }}
-            >
-              <div>
-                <p className="text-2xl font-bold text-cv-light-text">{clipCount}</p>
-                <p className="text-xs text-cv-light-text/40 font-mono-label mt-1">Clips</p>
-              </div>
-              <div>
-                <p className="text-2xl font-bold text-cv-light-text">{quoteCount}</p>
-                <p className="text-xs text-cv-light-text/40 font-mono-label mt-1">Quotes</p>
-              </div>
-              <div>
-                <p className="text-2xl font-bold text-cv-light-text">{topicCount}</p>
-                <p className="text-xs text-cv-light-text/40 font-mono-label mt-1">Topics</p>
-              </div>
-              <div>
-                <p className="text-2xl font-bold text-cv-light-text">{totalMinutes}</p>
-                <p className="text-xs text-cv-light-text/40 font-mono-label mt-1">Minutes</p>
-              </div>
-            </motion.div>
+            {shownStats.length > 0 && (
+              <motion.div
+                className="mt-8 stat-grid rounded-lg overflow-hidden bg-white/5 max-w-sm"
+                initial={{ opacity: 0, y: 16 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: 0.9, duration: 0.6, ease: 'easeOut' }}
+              >
+                {shownStats.map(stat => (
+                  <div key={stat.key} data-stat={stat.key} data-stat-value={stat.value}>
+                    <p className="text-2xl font-bold text-cv-light-text">{stat.value}</p>
+                    <p className="text-xs text-cv-light-text/40 font-mono-label mt-1">{stat.label}</p>
+                  </div>
+                ))}
+              </motion.div>
+            )}
 
             {/* Expertise tags */}
             {(leader.expertise_tags ?? []).length > 0 && (
@@ -126,9 +146,9 @@ export function ProfileHero({ leader, clipCount, quoteCount, topicCount, totalMi
               </motion.div>
             )}
 
-            {/* LinkedIn */}
-            {leader.linkedin_url && (
-              <div className="mt-6">
+            {/* LinkedIn and copy link */}
+            <div className="mt-6 flex flex-wrap items-center gap-3">
+              {leader.linkedin_url && (
                 <a
                   href={leader.linkedin_url}
                   target="_blank"
@@ -140,8 +160,9 @@ export function ProfileHero({ leader, clipCount, quoteCount, topicCount, totalMi
                   </svg>
                   Connect on LinkedIn
                 </a>
-              </div>
-            )}
+              )}
+              <CopyLinkButton className="inline-flex items-center gap-2.5 px-5 py-2.5 rounded-full text-sm font-medium bg-white/10 text-cv-light-text/80 hover:bg-white/20 hover:text-cv-light-text border border-white/10 hover:border-white/20 transition-all duration-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4" />
+            </div>
           </div>
         </div>
       </div>

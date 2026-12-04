@@ -13,6 +13,9 @@ interface FocusedOverlayProps {
 }
 
 export function FocusedOverlay({ clip, leaderName, onClose }: FocusedOverlayProps) {
+  // A 2026 clip: captions are in the picture, and the clip goes by its title
+  const finished = clip.origin === 'public_clip';
+
   return (
     <motion.div
       initial={{ opacity: 0 }}
@@ -37,12 +40,20 @@ export function FocusedOverlay({ clip, leaderName, onClose }: FocusedOverlayProp
           muted={false}
           onFocusClose={onClose}
           className="shadow-2xl"
+          eventYear={clip.eventYear}
+          finished={finished}
         />
 
         <div className="mt-6 text-center">
-          <p className="font-display text-lg text-cv-light-text/80">
-            &ldquo;{clip.text.slice(0, 150)}{clip.text.length > 150 ? '...' : ''}&rdquo;
-          </p>
+          {clip.title ? (
+            <p className="font-display text-lg text-cv-light-text/80">
+              {clip.title}
+            </p>
+          ) : (
+            <p className="font-display text-lg text-cv-light-text/80">
+              &ldquo;{clip.text.slice(0, 150)}{clip.text.length > 150 ? '...' : ''}&rdquo;
+            </p>
+          )}
           <p className="text-cv-light-text/50 text-sm mt-2">&mdash; {leaderName}</p>
         </div>
       </motion.div>
