@@ -2,15 +2,17 @@
 
 import { motion } from 'framer-motion';
 import { CinematicPlayer } from '@/components/video/cinematic-player';
-import type { Segment } from '@/lib/types';
+import type { Clip } from '@/lib/clips';
 
+// Plays one clip full screen. Takes the shared clip shape, so a clip from either year works:
+// a 2026 clip has no trims and no word timings, and plays as the finished video it is.
 interface FocusedOverlayProps {
-  segment: Segment;
+  clip: Clip;
   leaderName: string;
   onClose: () => void;
 }
 
-export function FocusedOverlay({ segment, leaderName, onClose }: FocusedOverlayProps) {
+export function FocusedOverlay({ clip, leaderName, onClose }: FocusedOverlayProps) {
   return (
     <motion.div
       initial={{ opacity: 0 }}
@@ -27,10 +29,10 @@ export function FocusedOverlay({ segment, leaderName, onClose }: FocusedOverlayP
         onClick={(e) => e.stopPropagation()}
       >
         <CinematicPlayer
-          playbackId={segment.mux_playback_id!}
-          words={segment.words}
-          trimStartMs={segment.trim_start_ms}
-          trimEndMs={segment.trim_end_ms}
+          playbackId={clip.playbackId}
+          words={clip.words}
+          trimStartMs={clip.trimStartMs}
+          trimEndMs={clip.trimEndMs}
           focused
           muted={false}
           onFocusClose={onClose}
@@ -39,7 +41,7 @@ export function FocusedOverlay({ segment, leaderName, onClose }: FocusedOverlayP
 
         <div className="mt-6 text-center">
           <p className="font-display text-lg text-cv-light-text/80">
-            &ldquo;{segment.text.slice(0, 150)}{segment.text.length > 150 ? '...' : ''}&rdquo;
+            &ldquo;{clip.text.slice(0, 150)}{clip.text.length > 150 ? '...' : ''}&rdquo;
           </p>
           <p className="text-cv-light-text/50 text-sm mt-2">&mdash; {leaderName}</p>
         </div>

@@ -6,6 +6,7 @@ import { CinematicPlayer } from '@/components/video/cinematic-player';
 import { ScrollReveal } from '@/components/shared/scroll-reveal';
 import { FocusedOverlay } from '@/components/leader/focused-overlay';
 import { extractPullQuote } from '@/lib/pull-quote';
+import { clipFromSegment } from '@/lib/clips';
 import { headshotPosition } from '@/lib/headshot-position';
 import type { ThreadItemWithContent, Topic } from '@/lib/types';
 
@@ -31,6 +32,8 @@ export function ThreadScroll({ items, topic }: ThreadScrollProps) {
   }, [scrollPos]);
 
   let lastLeaderId = '';
+
+  const focusedClip = focusedItem?.segment ? clipFromSegment(focusedItem.segment) : null;
 
   return (
     <>
@@ -109,9 +112,9 @@ export function ThreadScroll({ items, topic }: ThreadScrollProps) {
       </div>
 
       {/* Focused overlay for video clips */}
-      {focusedItem?.segment?.mux_playback_id && (
+      {focusedItem && focusedClip && (
         <FocusedOverlay
-          segment={focusedItem.segment}
+          clip={focusedClip}
           leaderName={focusedItem.leader.name}
           onClose={closeFocus}
         />

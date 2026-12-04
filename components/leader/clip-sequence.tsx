@@ -4,6 +4,7 @@ import { useState, useCallback } from 'react';
 import { CinematicPlayer } from '@/components/video/cinematic-player';
 import { ScrollReveal } from '@/components/shared/scroll-reveal';
 import { FocusedOverlay } from './focused-overlay';
+import { clipFromSegment } from '@/lib/clips';
 import { trackEvent } from '@/lib/analytics';
 import { ANALYTICS_EVENTS } from '@/lib/constants';
 import { extractPullQuote } from '@/lib/pull-quote';
@@ -106,6 +107,8 @@ export function ClipSequence({ segments, leaderName, heroSegmentId }: ClipSequen
     window.scrollTo(0, scrollPosition);
   }, [scrollPosition]);
 
+  const focusedClip = focusedSegment ? clipFromSegment(focusedSegment) : null;
+
   // Featured: hero_segment_id match, else highest quality (first in sorted list)
   const featured = segments.find(s => s.id === heroSegmentId) ?? segments[0];
   const gridSegments = segments.filter(s => s.id !== featured.id);
@@ -181,9 +184,9 @@ export function ClipSequence({ segments, leaderName, heroSegmentId }: ClipSequen
       )}
 
       {/* Focused overlay */}
-      {focusedSegment && focusedSegment.mux_playback_id && (
+      {focusedClip && (
         <FocusedOverlay
-          segment={focusedSegment}
+          clip={focusedClip}
           leaderName={leaderName}
           onClose={closeFocus}
         />
