@@ -24,17 +24,33 @@ const RAW_TEXT = new Set(['script', 'style', 'noscript', 'textarea', 'title']);
 const RAW_TEXT_CLOSERS = new Map([...RAW_TEXT].map((name) => [name, new RegExp(`</${name}(?=[\\s/>])`, 'gi')]));
 const END_TAG = /<\/([A-Za-z][^\s/>]*)[^>]*>?/y;
 
+// Head tags read from the name or property attribute of a <meta>. The first one with a usable value wins.
 const META_FIELDS = new Map([
   ['description', 'description'],
   ['og:title', 'ogTitle'],
   ['og:description', 'ogDescription'],
   ['og:image', 'ogImage'],
   ['robots', 'robots'],
+  ['og:url', 'ogUrl'],
+  ['og:type', 'ogType'],
+  ['og:site_name', 'ogSiteName'],
+  ['twitter:card', 'twitterCard'],
+  ['twitter:title', 'twitterTitle'],
+  ['twitter:description', 'twitterDescription'],
+  ['twitter:image', 'twitterImage'],
 ]);
-const META_ORDER = ['title', 'description', 'canonical', 'ogTitle', 'ogDescription', 'ogImage', 'robots'];
+// Fields whose content is an address. It is reduced like a link, so one page served from two origins agrees.
+const META_ADDRESS_FIELDS = new Set(['ogImage', 'ogUrl', 'twitterImage']);
+const META_ORDER = [
+  'title', 'description', 'canonical', 'ogTitle', 'ogDescription', 'ogImage', 'robots',
+  'ogUrl', 'ogType', 'ogSiteName', 'twitterCard', 'twitterTitle', 'twitterDescription', 'twitterImage',
+];
 
 const CSS_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s"']*))\s*\)/gi;
 const FLIGHT_PUSH = /self\.__next_f\.push\(\s*\[\s*1\s*,\s*"/g;
+
+// Attributes that carry words a visitor can get but that never show up as a text node.
+const ATTRIBUTE_TEXT = ['alt', 'aria-label', 'title'];
 
 // Mux playback IDs: 20 or more letters and digits. The optional backslashes and quotes let the
 // patterns match JSON that sits inside an escaped script string.
@@ -287,6 +303,17 @@ function jsonLdBlock(raw, origins) {
   }
 }
 
+// The facts of one rendered page. They leave out build noise, so two renderings of the same page agree.
+//   meta         the head tags and the canonical link (META_ORDER); null for a tag that is missing.
+//   text         one entry per text node in document order, plus an "[alt] ...", "[aria-label] ..." or
+//                "[title] ..." entry for each of those attributes. It has no link or image markers.
+//   flow         every entry of text, in the same order, plus a "[link] <href>" entry where an anchor with a
+//                usable address starts and an "[img] <src>" entry for each <img> that has one ("[img] <src> in
+//                <href>" inside a link). It is not sorted or de-duplicated, so it shows a link or photo that
+//                moved to another card or that is shown twice, which the lists below cannot.
+//   links, images, videoIds, jsonLd   unique and sorted: they say what is on the page, not where.
+//   payloadText  the decoded Next.js flight payload. It is searched, never diffed.
+//
 // options.siteOrigins: further origins to treat as this site, so one page served from two
 // addresses gives the same facts. Throws TypeError for an unusable pageUrl or origin.
 export function extractPage(html, pageUrl, options = {}) {
@@ -304,13 +331,21 @@ export function extractPage(html, pageUrl, options = {}) {
 
   const meta = Object.fromEntries(META_ORDER.map((key) => [key, null]));
   const text = [];
+  const flow = [];
   const links = new Set();
   const images = new Set();
   const jsonLd = [];
   const flightChunks = [];
+  // Returns the address it added, or null when the address is empty or build noise.
   const addUrl = (set, raw) => {
     const url = normalizeUrl(raw, context);
     if (url) set.add(url);
+    return url;
+  };
+  // The flow holds everything the text holds, so every text entry goes into both. Markers go into the flow only.
+  const addText = (entry) => {
+    text.push(entry);
+    flow.push(entry);
   };
 
   // Adjacent text separated only by comments (React's <!-- --> markers) is one run.
@@ -318,12 +353,14 @@ export function extractPage(html, pageUrl, options = {}) {
   const flush = () => {
     const run = collapse(pending);
     pending = '';
-    if (run) text.push(run);
+    if (run) addText(run);
   };
 
   let inHead = false;
   let templateDepth = 0;
   let svgDepth = 0;
+  // Where the open <a> points. Null when none is open or it has no usable address.
+  let anchorHref = null;
 
   for (const token of tokenize(source)) {
     if (token.t === 'comment') continue;
@@ -336,6 +373,8 @@ export function extractPage(html, pageUrl, options = {}) {
       if (token.name === 'template') templateDepth = Math.max(0, templateDepth - 1);
       else if (token.name === 'head') inHead = false;
       else if (token.name === 'svg') svgDepth = Math.max(0, svgDepth - 1);
+      // A </a> inside a template belongs to the template, so it leaves an open anchor alone.
+      else if (token.name === 'a' && templateDepth === 0) anchorHref = null;
       continue;
     }
 
@@ -368,7 +407,7 @@ export function extractPage(html, pageUrl, options = {}) {
         const field = META_FIELDS.get((attrs.get(attr) ?? '').trim().toLowerCase());
         if (field && meta[field] === null) {
           const content = collapse(attrs.get('content') ?? '');
-          meta[field] = field === 'ogImage' ? normalizeUrl(content, context) : content || null;
+          meta[field] = META_ADDRESS_FIELDS.has(field) ? normalizeUrl(content, context) : content || null;
         }
       }
       continue;
@@ -380,23 +419,32 @@ export function extractPage(html, pageUrl, options = {}) {
     }
     if (inHead) continue;
 
-    // alt and aria-label are content that never shows up as a text node.
-    const alt = collapse(attrs.get('alt') ?? '');
-    if (alt) text.push(`[alt] ${alt}`);
-    const label = collapse(attrs.get('aria-label') ?? '');
-    if (label) text.push(`[aria-label] ${label}`);
-
-    if (name === 'a' && attrs.has('href')) addUrl(links, attrs.get('href'));
+    // Addresses come before the attribute text so that a link or image marker stands first in its tag.
+    // Anchors do not nest: a new <a> replaces the open one, even when it has no usable address.
+    if (name === 'a') {
+      anchorHref = attrs.has('href') ? addUrl(links, attrs.get('href')) : null;
+      if (anchorHref) flow.push(`[link] ${anchorHref}`);
+    }
     if (name === 'img' || name === 'source') {
-      addUrl(images, attrs.get('src'));
-      for (const candidate of parseSrcset(attrs.get('srcset') ?? '')) addUrl(images, candidate);
+      const src = addUrl(images, attrs.get('src'));
+      const candidates = parseSrcset(attrs.get('srcset') ?? '').map((candidate) => addUrl(images, candidate));
+      // An <img> is named by its src, or by the first srcset candidate when it has no usable src.
+      // A <source>, a poster and a CSS url() stay in images only.
+      const address = src ?? candidates[0];
+      if (name === 'img' && address) flow.push(anchorHref ? `[img] ${address} in ${anchorHref}` : `[img] ${address}`);
     }
     if (attrs.has('poster')) addUrl(images, attrs.get('poster'));
     for (const match of (attrs.get('style') ?? '').matchAll(CSS_URL)) addUrl(images, match[1] ?? match[2] ?? match[3]);
 
+    // alt, aria-label and title are content that never shows up as a text node.
+    for (const attr of ATTRIBUTE_TEXT) {
+      const value = collapse(attrs.get(attr) ?? '');
+      if (value) addText(`[${attr}] ${value}`);
+    }
+
     if (name === 'textarea') {
       const run = collapse(decodeEntities(token.raw));
-      if (run) text.push(run);
+      if (run) addText(run);
     }
   }
   flush();
@@ -406,6 +454,7 @@ export function extractPage(html, pageUrl, options = {}) {
   return {
     meta,
     text,
+    flow,
     links: [...links].sort(),
     images: [...images].sort(),
     videoIds: [...videoIds].sort(),
@@ -527,6 +576,7 @@ function multisetMinus(from, other) {
 }
 
 // The payload is never compared. Text is diffed in order; the other lists are compared as multisets.
+// The flow is left to the caller: it adds where each link and image sits, which none of these lists show.
 export function diffPages(base, candidate) {
   const keys = [...new Set([...META_ORDER, ...Object.keys(base.meta ?? {}), ...Object.keys(candidate.meta ?? {})])];
   const metaChanged = [];

@@ -99,13 +99,59 @@ test('alt and aria-label values become prefixed runs in document order', () => {
   ]);
 });
 
+test('title attributes become [title] runs after alt and aria-label, in both text and flow', () => {
+  const facts = extract(body(`<p>Before</p><abbr title="  Cincinnati   &amp; Co ">CVO</abbr>
+<img title="A tip" aria-label="Label" alt="Pic" src="/a.jpg"><span title="">empty</span><span title="   ">blank</span><div TITLE='Upper'>x</div>`));
+  assert.deepEqual(facts.text, [
+    'Before',
+    '[title] Cincinnati & Co',
+    'CVO',
+    '[alt] Pic',
+    '[aria-label] Label',
+    '[title] A tip',
+    'empty',
+    'blank',
+    '[title] Upper',
+    'x',
+  ]);
+  assert.deepEqual(facts.flow, [
+    'Before',
+    '[title] Cincinnati & Co',
+    'CVO',
+    '[img] /a.jpg',
+    '[alt] Pic',
+    '[aria-label] Label',
+    '[title] A tip',
+    'empty',
+    'blank',
+    '[title] Upper',
+    'x',
+  ]);
+});
+
+test('title attributes in the head or inside a template give nothing, and the title element is not affected', () => {
+  const facts = extract(`<!doctype html><html><head><title>Page title</title><meta name="x" content="y" title="head meta">
+<link rel="icon" href="/i.png" title="head link"><base title="head base"></head>
+<body><template><p title="in template">T</p><div><span title="nested">N</span></div></template><svg><title>Icon name</title></svg><p>Seen</p></body></html>`);
+  assert.deepEqual(facts.text, ['Seen']);
+  assert.deepEqual(facts.flow, ['Seen']);
+  assert.equal(facts.meta.title, 'Page title');
+});
+
+test('a changed title attribute shows in the removed and added text', () => {
+  const page = (tip) => extract(body(`<a href="/leaders/amy" title="${tip}">Amy</a>`));
+  const diff = diffPages(page('Read Amy&#39;s story'), page('Read the story'));
+  assert.deepEqual([diff.textRemoved, diff.textAdded], [["[title] Read Amy's story"], ['[title] Read the story']]);
+  assert.ok(isEmptyDiff(diffPages(page('Same'), page('Same'))));
+});
+
 test('attributes may be single quoted, double quoted, unquoted or split across lines', () => {
   const facts = extract(body(`<a
       href='/single'
       class=x
     >one</a><A HREF=/unquoted/path?x=1&amp;y=2>two</A><a href="/dq" data-x='a>b' title=">">three</a><a href=/trailing/>four</a>`));
   assert.deepEqual(facts.links, ['/dq', '/single', '/trailing/', '/unquoted/path?x=1&y=2']);
-  assert.deepEqual(facts.text, ['one', 'two', 'three', 'four']);
+  assert.deepEqual(facts.text, ['one', 'two', '[title] >', 'three', 'four']);
 });
 
 test('raw text elements, stray angle brackets and unterminated markup do not break extraction', () => {
@@ -226,6 +272,214 @@ test('without the other origin in siteOrigins the same pages differ in canonical
   assert.equal(diff.jsonLdRemoved.length, 1);
   assert.equal(diff.jsonLdAdded.length, 1);
   assert.deepEqual(diff.linksRemoved, []);
+});
+
+// ---------------------------------------------------------------------------
+// Flow: the text, with a marker where each link and image sits
+
+const isMarker = (entry) => entry.startsWith('[link] ') || entry.startsWith('[img] ');
+const markers = (facts) => facts.flow.filter(isMarker);
+const withoutMarkers = (facts) => facts.flow.filter((entry) => !isMarker(entry));
+
+test('without its link and image markers the flow is the text', () => {
+  const mixed = extract(body(`<h1>Title</h1><p>Intro <b>bold</b> text</p>
+<a href="/one" aria-label="Go one" title="First">One</a>
+<img src="/a.jpg" alt="Photo A" title="A tip">
+<a href="/two"><img src="/b.jpg" alt="Photo B"><span title="Caption">Name</span></a>
+<button aria-label="Close" title="Close it">x</button><textarea>Draft</textarea><p>End</p>`));
+  assert.deepEqual(withoutMarkers(mixed), mixed.text);
+  assert.deepEqual(mixed.flow, [
+    'Title',
+    'Intro',
+    'bold',
+    'text',
+    '[link] /one',
+    '[aria-label] Go one',
+    '[title] First',
+    'One',
+    '[img] /a.jpg',
+    '[alt] Photo A',
+    '[title] A tip',
+    '[link] /two',
+    '[img] /b.jpg in /two',
+    '[alt] Photo B',
+    '[title] Caption',
+    'Name',
+    '[aria-label] Close',
+    '[title] Close it',
+    'x',
+    'Draft',
+    'End',
+  ]);
+  const amy = extract(renderAmy({ self: 'https://prod.test', hash: 'aaa111', dpl: 'dpl_A' }));
+  assert.deepEqual(withoutMarkers(amy), amy.text);
+  assert.ok(amy.flow.length > amy.text.length);
+});
+
+test('link markers follow the link rules', () => {
+  const facts = extract(body(`<a href="https://prod.test/about?x=1#top">a</a><a href="https://other.test/d">d</a><a href="rel/e">e</a>
+<a href="/_next/static/chunks/app.abc123.js">build</a><a href="/files/report.pdf?dpl=dpl_AAA&amp;v=2">dpl</a>
+<a>no href</a><a href="">empty</a><a href="mailto:hi@example.test">m</a>`));
+  assert.deepEqual(markers(facts), [
+    '[link] /about?x=1#top',
+    '[link] https://other.test/d',
+    '[link] /leaders/rel/e',
+    '[link] /files/report.pdf?v=2',
+    '[link] mailto:hi@example.test',
+  ]);
+  // The markers and the links list name the same addresses.
+  assert.deepEqual([...new Set(markers(facts).map((entry) => entry.slice('[link] '.length)))].sort(), facts.links);
+});
+
+test('image markers name the src, or the first srcset candidate when there is no usable src', () => {
+  const facts = extract(body(`<img src="/_next/image?url=%2Fheadshots%2Fa.jpg&amp;w=640&amp;q=75">
+<img srcset="/s1.jpg 1x, /s2.jpg 2x">
+<img src="/_next/static/media/logo.png" srcset="/fallback.jpg 1x">
+<img srcset="/_next/static/media/first.png 1x, /second.jpg 2x">
+<img src="/_next/static/media/logo.png"><img alt="no address"><img src="  ">`));
+  assert.deepEqual(markers(facts), ['[img] /headshots/a.jpg', '[img] /s1.jpg', '[img] /fallback.jpg']);
+  // The second candidate is not used when the first has no usable address, but it is still an image of the page.
+  assert.deepEqual(facts.images, ['/fallback.jpg', '/headshots/a.jpg', '/s1.jpg', '/s2.jpg', '/second.jpg']);
+});
+
+test('source elements, poster attributes and CSS url() values get no image marker', () => {
+  const facts = extract(body(`<picture><source srcset="/s.webp 1x"><source src="/s2.png"><img src="/i.jpg"></picture>
+<video poster="/poster.jpg" src="/clip.mp4"></video><div style="background:url(/bg.png)"></div>`));
+  assert.deepEqual(facts.flow, ['[img] /i.jpg']);
+  // All five are still images of the page; only the <img> has a marker.
+  assert.deepEqual(facts.images, ['/bg.png', '/i.jpg', '/poster.jpg', '/s.webp', '/s2.png']);
+});
+
+test('an image inside a link says which link, at any depth, and not once the link has closed', () => {
+  const facts = extract(body(`<a href="https://prod.test/leaders/kim"><div><span><img src="/k.jpg"></span></div></a><img src="/after.jpg">
+<a href="/_next/static/x.js"><img src="/noise.jpg"></a><a name="top"><img src="/no-href.jpg"></a><img src="/last.jpg">`));
+  assert.deepEqual(markers(facts), [
+    '[link] /leaders/kim',
+    '[img] /k.jpg in /leaders/kim',
+    '[img] /after.jpg',
+    '[img] /noise.jpg',
+    '[img] /no-href.jpg',
+    '[img] /last.jpg',
+  ]);
+});
+
+test('anchors do not nest: a new <a> replaces the open one, even one without an address', () => {
+  const facts = extract(body('<a href="/one"><img src="/a.jpg"><a href="/two"><img src="/b.jpg"></a><img src="/c.jpg"><a href="/three"><a><img src="/d.jpg"></a>'));
+  assert.deepEqual(markers(facts), [
+    '[link] /one',
+    '[img] /a.jpg in /one',
+    '[link] /two',
+    '[img] /b.jpg in /two',
+    '[img] /c.jpg',
+    '[link] /three',
+    '[img] /d.jpg',
+  ]);
+});
+
+test('in one tag the marker comes first, then alt, aria-label and title; earlier text comes before the marker', () => {
+  assert.deepEqual(extract(body('<a href="/x"><img src="/p.jpg" alt="P"/><p>Name</p></a>')).flow, [
+    '[link] /x',
+    '[img] /p.jpg in /x',
+    '[alt] P',
+    'Name',
+  ]);
+  const facts = extract(body('Before <a title="T" aria-label="L" href="/x">Link</a><img title="T2" aria-label="L2" alt="A2" src="/p.jpg"> after'));
+  assert.deepEqual(facts.flow, [
+    'Before',
+    '[link] /x',
+    '[aria-label] L',
+    '[title] T',
+    'Link',
+    '[img] /p.jpg',
+    '[alt] A2',
+    '[aria-label] L2',
+    '[title] T2',
+    'after',
+  ]);
+});
+
+test('two cards with their links and photos swapped have equal links, images and text but a different flow', () => {
+  const card = (href, photo, name) => `<a href="${href}"><img src="${photo}" alt="${name}"><p>${name}</p></a>`;
+  const render = (first, second) => extract(body(card(...first, 'Amy') + card(...second, 'Bob')));
+  const before = render(['/leaders/amy', '/photos/amy.jpg'], ['/leaders/bob', '/photos/bob.jpg']);
+  const after = render(['/leaders/bob', '/photos/bob.jpg'], ['/leaders/amy', '/photos/amy.jpg']);
+  assert.deepEqual(after.links, before.links);
+  assert.deepEqual(after.images, before.images);
+  assert.deepEqual(after.text, before.text);
+  assert.deepEqual(before.flow, [
+    '[link] /leaders/amy',
+    '[img] /photos/amy.jpg in /leaders/amy',
+    '[alt] Amy',
+    'Amy',
+    '[link] /leaders/bob',
+    '[img] /photos/bob.jpg in /leaders/bob',
+    '[alt] Bob',
+    'Bob',
+  ]);
+  assert.deepEqual(after.flow, [
+    '[link] /leaders/bob',
+    '[img] /photos/bob.jpg in /leaders/bob',
+    '[alt] Amy',
+    'Amy',
+    '[link] /leaders/amy',
+    '[img] /photos/amy.jpg in /leaders/amy',
+    '[alt] Bob',
+    'Bob',
+  ]);
+  // Swapping only the links, so each photo now sits in the other card's link, shows in the "in" part.
+  const linksOnly = render(['/leaders/bob', '/photos/amy.jpg'], ['/leaders/amy', '/photos/bob.jpg']);
+  assert.deepEqual(linksOnly.links, before.links);
+  assert.deepEqual(linksOnly.images, before.images);
+  assert.deepEqual(linksOnly.text, before.text);
+  assert.notDeepEqual(linksOnly.flow, before.flow);
+});
+
+test('the same link and photo shown twice appear twice in the flow and once in links and images', () => {
+  const card = '<a href="/leaders/amy"><img src="/photos/amy.jpg"></a>';
+  const twice = extract(body(card + card));
+  const once = extract(body(card));
+  assert.deepEqual(twice.links, ['/leaders/amy']);
+  assert.deepEqual(twice.images, ['/photos/amy.jpg']);
+  assert.deepEqual(twice.flow, [
+    '[link] /leaders/amy',
+    '[img] /photos/amy.jpg in /leaders/amy',
+    '[link] /leaders/amy',
+    '[img] /photos/amy.jpg in /leaders/amy',
+  ]);
+  // When the second card goes missing, the flow is the only fact that notices.
+  assert.deepEqual(once.links, twice.links);
+  assert.deepEqual(once.images, twice.images);
+  assert.deepEqual(once.text, twice.text);
+  assert.deepEqual(once.flow, twice.flow.slice(0, 2));
+});
+
+test('nothing inside a template gives a marker, and a closing tag inside a template leaves an open link open', () => {
+  const facts = extract(body(`<template><a href="/in-template"><img src="/t.jpg" alt="T" title="tip"></a></template>
+<a href="/outer"><template><a href="/inner">x</a></a><img src="/inside.jpg"></template><img src="/p.jpg"></a><img src="/after.jpg">`));
+  assert.deepEqual(facts.flow, ['[link] /outer', '[img] /p.jpg in /outer', '[img] /after.jpg']);
+  assert.deepEqual(facts.links, ['/outer']);
+  assert.deepEqual(facts.images, ['/after.jpg', '/p.jpg']);
+});
+
+test('the same page from two origins, with different build hashes and dpl, gives the same flow', () => {
+  const prod = extractPage(renderAmy({ self: 'https://prod.test', hash: 'aaa111', dpl: 'dpl_A' }), 'https://prod.test/leaders/amy', {
+    siteOrigins: ['https://preview.test'],
+  });
+  const preview = extractPage(renderAmy({ self: 'https://preview.test', hash: 'bbb222', dpl: 'dpl_B' }), 'https://preview.test/leaders/amy', {
+    siteOrigins: ['https://prod.test'],
+  });
+  assert.deepEqual(prod.flow, [
+    'Amy Connor',
+    'Director of Things',
+    '[link] /leaders',
+    'All leaders',
+    'icon',
+    '[link] /topics',
+    'Topics',
+    '[img] /images/amy.jpg',
+    '[alt] Amy',
+  ]);
+  assert.deepEqual(preview.flow, prod.flow);
 });
 
 // ---------------------------------------------------------------------------
@@ -456,9 +710,16 @@ test('metadata is extracted with the same address rules as links', () => {
     ogDescription: 'OG desc',
     ogImage: '/og.png',
     robots: 'noindex, nofollow',
+    ogUrl: null,
+    ogType: null,
+    ogSiteName: null,
+    twitterCard: null,
+    twitterTitle: null,
+    twitterDescription: null,
+    twitterImage: null,
   });
   assert.deepEqual(facts.text, ['Body']);
-  assert.deepEqual(Object.values(extract('<p>No metadata</p>').meta), [null, null, null, null, null, null, null]);
+  assert.deepEqual(Object.values(extract('<p>No metadata</p>').meta), Array(14).fill(null));
   assert.equal(extract('<body><svg><title>Icon name</title></svg></body>').meta.title, null);
 });
 
@@ -476,6 +737,70 @@ test('a metadata change is reported with its key', () => {
     ['robots', 'noindex', null],
   ]);
 });
+
+const NEW_META_KEYS = ['ogUrl', 'ogType', 'ogSiteName', 'twitterCard', 'twitterTitle', 'twitterDescription', 'twitterImage'];
+const pickMeta = (facts) => Object.fromEntries(NEW_META_KEYS.map((key) => [key, facts.meta[key]]));
+
+test('og:url, og:type, og:site_name and the twitter tags are read like the other metadata', () => {
+  const facts = extract(`<!doctype html><html><head><title>t</title>
+<meta property="og:url" content="https://prod.test/leaders/amy?dpl=x#top">
+<meta property="og:type" content="  profile ">
+<meta property="og:site_name" content="Cincy   Voices">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Amy &amp; friends">
+<meta name="twitter:description" content="A  longer
+   description">
+<meta name="twitter:image" content="https://prod.test/og/amy.png">
+<meta name="twitter:image" content="https://prod.test/second.png"></head><body><p>Body</p></body></html>`);
+  assert.deepEqual(pickMeta(facts), {
+    ogUrl: '/leaders/amy#top',
+    ogType: 'profile',
+    ogSiteName: 'Cincy Voices',
+    twitterCard: 'summary_large_image',
+    twitterTitle: 'Amy & friends',
+    twitterDescription: 'A longer description',
+    twitterImage: '/og/amy.png',
+  });
+  assert.deepEqual(Object.values(pickMeta(extract('<p>No metadata</p>'))), Array(7).fill(null));
+  // Both the name and the property attribute are read, and an address on another site stays whole.
+  const other = extract(`<head><meta name="og:type" content="website"><meta property="twitter:card" content="summary">
+<meta property="og:url" content="https://other.test/x"><meta name="twitter:image" content="https://cdn.test/a.png"></head>`);
+  assert.deepEqual(pickMeta(other), {
+    ogUrl: 'https://other.test/x',
+    ogType: 'website',
+    ogSiteName: null,
+    twitterCard: 'summary',
+    twitterTitle: null,
+    twitterDescription: null,
+    twitterImage: 'https://cdn.test/a.png',
+  });
+});
+
+test('og:url and twitter:image on a listed origin of the site lose their origin', () => {
+  const head = (self) =>
+    `<head><meta property="og:url" content="${self}/leaders/amy"><meta name="twitter:image" content="${self}/og/amy.png?dpl=dpl_A"></head>`;
+  const prod = extractPage(head('https://prod.test'), 'https://prod.test/leaders/amy', { siteOrigins: ['https://preview.test'] });
+  const preview = extractPage(head('https://preview.test'), 'https://preview.test/leaders/amy', { siteOrigins: ['https://prod.test'] });
+  assert.deepEqual([prod.meta.ogUrl, prod.meta.twitterImage], ['/leaders/amy', '/og/amy.png']);
+  assert.ok(isEmptyDiff(diffPages(prod, preview)));
+});
+
+for (const [tag, key] of [
+  ['og:url', 'ogUrl'],
+  ['og:type', 'ogType'],
+  ['og:site_name', 'ogSiteName'],
+  ['twitter:card', 'twitterCard'],
+  ['twitter:title', 'twitterTitle'],
+  ['twitter:description', 'twitterDescription'],
+  ['twitter:image', 'twitterImage'],
+]) {
+  test(`a changed ${tag} is reported in metaChanged as ${key}`, () => {
+    const page = (content) => extract(`<head><meta name="${tag}" content="${content}"></head>`);
+    assert.deepEqual(diffPages(page('/one'), page('/two')).metaChanged, [{ key, base: '/one', candidate: '/two' }]);
+    assert.deepEqual(diffPages(page('/one'), extract('<head></head>')).metaChanged, [{ key, base: '/one', candidate: null }]);
+    assert.ok(isEmptyDiff(diffPages(page('/one'), page('/one'))));
+  });
+}
 
 test('JSON-LD is compared regardless of key order', () => {
   const block = (json) => `<head><title>t</title><script type="application/ld+json">${json}</script></head>`;
