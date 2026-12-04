@@ -251,17 +251,16 @@ export function ClipSequence({ clips, leaderName, heroSegmentId }: ClipSequenceP
   const [focusedClip, setFocusedClip] = useState<Clip | null>(null);
   const [scrollPosition, setScrollPosition] = useState(0);
 
+  // The overlay holds the page still while it is open and hands focus back when it closes
   const openFocus = useCallback((clip: Clip) => {
     setScrollPosition(window.scrollY);
     setFocusedClip(clip);
-    document.body.style.overflow = 'hidden';
     trackEvent(ANALYTICS_EVENTS.CLIP_FOCUS_OPEN, { segment_id: clip.id });
   }, []);
 
   const closeFocus = useCallback(() => {
     trackEvent(ANALYTICS_EVENTS.CLIP_FOCUS_CLOSE);
     setFocusedClip(null);
-    document.body.style.overflow = '';
     window.scrollTo(0, scrollPosition);
   }, [scrollPosition]);
 

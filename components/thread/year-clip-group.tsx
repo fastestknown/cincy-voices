@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useCallback, useRef } from 'react';
+import { useState, useCallback } from 'react';
 import Image from 'next/image';
 import Link from 'next/link';
 import { ScrollReveal } from '@/components/shared/scroll-reveal';
@@ -19,26 +19,31 @@ interface YearClipGroupProps {
   topic: Topic;
 }
 
+// Keyboard focus ring of a thumbnail. The card clips anything drawn outside the button, and
+// the picture covers the button's own outline, so the ring is drawn over the picture, just
+// inside the edge: a dark band with a white one inside it, so it shows on any frame.
+const THUMBNAIL_FOCUS_RING =
+  'focus-visible:outline-none focus-visible:after:absolute focus-visible:after:inset-0 ' +
+  'focus-visible:after:rounded-t-2xl focus-visible:after:border-2 focus-visible:after:border-cv-charcoal ' +
+  'focus-visible:after:outline focus-visible:after:outline-2 focus-visible:after:-outline-offset-4 ' +
+  'focus-visible:after:outline-white';
+
 // The 2026 clips filed under a topic, shown after the 2025 conversation. The page draws this
 // only when there is at least one clip. Cards follow the timeline's styles.
 export function YearClipGroup({ clips, topic }: YearClipGroupProps) {
   const [focused, setFocused] = useState<ClipEntry | null>(null);
   const [scrollPos, setScrollPos] = useState(0);
-  const opener = useRef<HTMLButtonElement | null>(null);
 
-  const openFocus = useCallback((entry: ClipEntry, button: HTMLButtonElement) => {
-    opener.current = button;
+  // The overlay holds the page still while it is open and, when it closes, hands focus back
+  // to the thumbnail that opened it
+  const openFocus = useCallback((entry: ClipEntry) => {
     setScrollPos(window.scrollY);
     setFocused(entry);
-    document.body.style.overflow = 'hidden';
   }, []);
 
   const closeFocus = useCallback(() => {
     setFocused(null);
-    document.body.style.overflow = '';
     window.scrollTo(0, scrollPos);
-    // Keyboard users land back on the thumbnail they opened
-    opener.current?.focus({ preventScroll: true });
   }, [scrollPos]);
 
   return (
@@ -110,9 +115,9 @@ export function YearClipGroup({ clips, topic }: YearClipGroupProps) {
                     <div className="rounded-2xl overflow-hidden bg-white border border-black/[0.06] hover:translate-x-1 hover:shadow-[0_12px_40px_rgba(0,0,0,0.1)] transition-all duration-400">
                       <button
                         type="button"
-                        onClick={(event) => openFocus(entry, event.currentTarget)}
+                        onClick={() => openFocus(entry)}
                         aria-describedby={clip.title ? titleId : undefined}
-                        className="relative block w-full aspect-video overflow-hidden group"
+                        className={`relative block w-full aspect-video overflow-hidden group ${THUMBNAIL_FOCUS_RING}`}
                       >
                         <Image
                           src={`https://image.mux.com/${clip.playbackId}/thumbnail.jpg?time=2&width=640`}

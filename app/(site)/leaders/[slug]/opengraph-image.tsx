@@ -19,9 +19,11 @@ export default async function Image({ params }: { params: Promise<{ slug: string
         flexDirection: 'column', justifyContent: 'flex-end',
         padding: '60px',
       }}>
+        {/* The quote is one string, in curly quotes: the image renderer rejects a div with
+            several children unless it is display: flex, and the route then sends an empty body */}
         {leader.hero_quote && (
           <div style={{ fontSize: 36, fontWeight: 700, color: '#f0ece6', lineHeight: 1.3, maxWidth: '80%' }}>
-            &ldquo;{leader.hero_quote.slice(0, 150)}{leader.hero_quote.length > 150 ? '...' : ''}&rdquo;
+            {`“${leader.hero_quote.slice(0, 150)}${leader.hero_quote.length > 150 ? '...' : ''}”`}
           </div>
         )}
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px', marginTop: 30 }}>

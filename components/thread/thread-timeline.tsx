@@ -20,15 +20,14 @@ export function ThreadTimeline({ items, topic }: ThreadTimelineProps) {
   const [focusedItem, setFocusedItem] = useState<ThreadItemWithContent | null>(null);
   const [scrollPos, setScrollPos] = useState(0);
 
+  // The overlay holds the page still while it is open and hands focus back when it closes
   const openFocus = useCallback((item: ThreadItemWithContent) => {
     setScrollPos(window.scrollY);
     setFocusedItem(item);
-    document.body.style.overflow = 'hidden';
   }, []);
 
   const closeFocus = useCallback(() => {
     setFocusedItem(null);
-    document.body.style.overflow = '';
     window.scrollTo(0, scrollPos);
   }, [scrollPos]);
 
