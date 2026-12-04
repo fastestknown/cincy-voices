@@ -1,0 +1,251 @@
+// The facts a database cannot supply, kept in one hand-maintained JSON file, and the check that
+// the file is well formed before anything uses it.
+//
+//   {
+//     "schema_version": 1,
+//     "people": {
+//       "<participant id>": {
+//         "match":     { "public_leader_id": "<uuid, or null for someone new in 2026>", "confirmed_at": "..." },
+//         "profile":   { "role": "...", "company": "...", "confirmed_at": "..." },
+//         "delivery":  { "notice_at": "...", "gmail_message_id": "...", "confirmed_at": "..." },
+//         "exception": { "reference": "...", "recorded_at": "..." },
+//         "headshot":  { "deliverable_id": "<uuid>", "use_retouched": true }
+//       }
+//     },
+//     "group_rosters": {
+//       "<clip family>": { "participants": ["<participant id>"], "others": [{ "label": "...", "cleared": true }], "confirmed_at": "..." }
+//     },
+//     "on_camera_overrides": { "<format id>": { "participants": ["<participant id>"], "confirmed_at": "..." } },
+//     "confidential_clips": ["<format id>"]
+//   }
+//
+// A person may have any of the five sections, or none, but a section that is there must be
+// complete. Unknown keys at any level are errors, so a misspelled name is caught instead of
+// being ignored. Timestamps carry a zone, for example 2026-12-04T15:30:00-05:00.
+//
+// validateInputs reports every problem it finds, each starting with the path to the problem, for
+// example "people.<id>.delivery.notice_at: not a timestamp with a zone". An error says where and
+// why. It does not repeat values from the file (roles, companies, labels), only keys, which are
+// needed to find the spot.
+//
+// Pure functions: no files, network, environment or clock.
+
+export const INPUTS_SCHEMA_VERSION = 1;
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// Year, month, day, hour, minute, second, an optional fraction, then Z or an offset (hours, minutes).
+const TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(?:Z|[+-](\d{2}):(\d{2}))$/;
+const KEY_MAX_LENGTH = 200;
+
+export const isUuid = value => typeof value === 'string' && UUID.test(value);
+
+// A real moment, not only the right shape. The fields are checked one by one because Date.parse
+// rolls some impossible dates over (31 February becomes March) instead of refusing them.
+export function isTimestamp(value) {
+  const match = typeof value === 'string' ? TIMESTAMP.exec(value) : null;
+  if (!match) return false;
+  const [year, month, day, hour, minute, second] = match.slice(1, 7).map(Number);
+  const zoneHour = Number(match[7] ?? 0);
+  const zoneMinute = Number(match[8] ?? 0);
+  const leapYear = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const daysInMonth = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return (
+    month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth &&
+    hour <= 23 && minute <= 59 && second <= 59 &&
+    zoneHour <= 23 && zoneMinute <= 59
+  );
+}
+
+export const emptyInputs = () => ({
+  schema_version: INPUTS_SCHEMA_VERSION,
+  people: {},
+  group_rosters: {},
+  on_camera_overrides: {},
+  confidential_clips: [],
+});
+
+// ---------------------------------------------------------------------------
+// The checks. Each one looks at a value and its path, and adds to `errors` whatever is wrong.
+
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const child = (path, key) => (path === '' ? key : `${path}.${key}`);
+
+// What is wrong with text that must not be empty and must have no space at either end.
+function textProblem(value) {
+  if (typeof value !== 'string') return 'not text';
+  if (value.trim() === '') return 'empty';
+  if (value !== value.trim()) return 'has leading or trailing whitespace';
+  return null;
+}
+
+// Builds a check from a function that returns the problem with a value, or null when it is fine.
+const scalar = problemOf => (value, path, errors) => {
+  const problem = problemOf(value);
+  if (problem) errors.push(`${path}: ${problem}`);
+};
+
+const timestamp = scalar(value => (isTimestamp(value) ? null : 'not a timestamp with a zone'));
+const uuid = scalar(value => (isUuid(value) ? null : 'not a uuid'));
+const uuidOrNull = scalar(value => (value === null || isUuid(value) ? null : 'not a uuid or null'));
+const trimmedText = scalar(textProblem);
+const flag = scalar(value => (typeof value === 'boolean' ? null : 'not true or false'));
+
+// `value` must be an object with exactly the fields in `fields` (name -> check). Returns false
+// when it is not an object at all.
+function checkFields(value, fields, path, errors) {
+  if (!isObject(value)) {
+    errors.push(`${path}: not an object`);
+    return false;
+  }
+  for (const key of Object.keys(value)) {
+    if (!Object.hasOwn(fields, key)) errors.push(`${child(path, key)}: unknown key`);
+  }
+  for (const [name, check] of Object.entries(fields)) {
+    if (Object.hasOwn(value, name)) check(value[name], child(path, name), errors);
+    else errors.push(`${child(path, name)}: missing`);
+  }
+  return true;
+}
+
+// A list whose entries each pass `problemOf` and are all different. Returns the list when it is
+// one, so a caller can add a rule about its length.
+function checkUniqueList(value, path, errors, problemOf) {
+  if (!Array.isArray(value)) {
+    errors.push(`${path}: not a list`);
+    return null;
+  }
+  const firstSeenAt = new Map();
+  value.forEach((item, index) => {
+    const problem = problemOf(item);
+    if (problem) errors.push(`${path}[${index}]: ${problem}`);
+    else if (firstSeenAt.has(item)) errors.push(`${path}[${index}]: duplicate of [${firstSeenAt.get(item)}]`);
+    else firstSeenAt.set(item, index);
+  });
+  return value;
+}
+
+const uuidProblem = item => (isUuid(item) ? null : 'not a uuid');
+
+function uuidList(value, path, errors) {
+  checkUniqueList(value, path, errors, uuidProblem);
+}
+
+function nonEmptyUuidList(value, path, errors) {
+  const list = checkUniqueList(value, path, errors, uuidProblem);
+  if (list && list.length === 0) errors.push(`${path}: must not be empty`);
+}
+
+const OTHER_FIELDS = { label: trimmedText, cleared: flag };
+
+function otherPeople(value, path, errors) {
+  if (!Array.isArray(value)) {
+    errors.push(`${path}: not a list`);
+    return;
+  }
+  value.forEach((item, index) => checkFields(item, OTHER_FIELDS, `${path}[${index}]`, errors));
+}
+
+// A roster with no participants and no others says nothing about who is in the clip.
+function rosterNamesSomeone(roster, path, errors) {
+  if (Array.isArray(roster.participants) && Array.isArray(roster.others) && roster.participants.length === 0 && roster.others.length === 0) {
+    errors.push(`${path}: participants and others are both empty`);
+  }
+}
+
+function checkKey(key, path, errors) {
+  if (key === '') errors.push(`${path}: key is empty`);
+  else if (key.length > KEY_MAX_LENGTH) errors.push(`${path}: key is longer than ${KEY_MAX_LENGTH} characters`);
+  else if (key !== key.trim()) errors.push(`${path}: key has leading or trailing whitespace (${JSON.stringify(key)})`);
+}
+
+// An object keyed by name (a clip family, a format id) whose values each have exactly `fields`.
+function checkNamed(value, fields, path, errors, extraRule) {
+  if (!isObject(value)) {
+    errors.push(`${path}: not an object`);
+    return;
+  }
+  for (const [key, entry] of Object.entries(value)) {
+    const entryPath = child(path, key);
+    checkKey(key, entryPath, errors);
+    if (checkFields(entry, fields, entryPath, errors) && extraRule) extraRule(entry, entryPath, errors);
+  }
+}
+
+const PERSON_SECTIONS = {
+  match: { public_leader_id: uuidOrNull, confirmed_at: timestamp },
+  profile: { role: trimmedText, company: trimmedText, confirmed_at: timestamp },
+  delivery: { notice_at: timestamp, gmail_message_id: trimmedText, confirmed_at: timestamp },
+  exception: { reference: trimmedText, recorded_at: timestamp },
+  headshot: { deliverable_id: uuid, use_retouched: flag },
+};
+
+function checkPeople(people, path, errors) {
+  if (!isObject(people)) {
+    errors.push(`${path}: not an object`);
+    return;
+  }
+  for (const [id, person] of Object.entries(people)) {
+    const personPath = child(path, id);
+    if (!isUuid(id)) errors.push(`${personPath}: participant id is not a uuid`);
+    if (!isObject(person)) {
+      errors.push(`${personPath}: not an object`);
+      continue;
+    }
+    for (const [section, body] of Object.entries(person)) {
+      const sectionPath = child(personPath, section);
+      if (Object.hasOwn(PERSON_SECTIONS, section)) checkFields(body, PERSON_SECTIONS[section], sectionPath, errors);
+      else errors.push(`${sectionPath}: unknown section`);
+    }
+  }
+}
+
+const ROSTER_FIELDS = { participants: uuidList, others: otherPeople, confirmed_at: timestamp };
+const OVERRIDE_FIELDS = { participants: nonEmptyUuidList, confirmed_at: timestamp };
+
+const TOP_LEVEL = {
+  schema_version: scalar(value => (value === INPUTS_SCHEMA_VERSION ? null : `must be ${INPUTS_SCHEMA_VERSION}`)),
+  people: checkPeople,
+  group_rosters: (value, path, errors) => checkNamed(value, ROSTER_FIELDS, path, errors, rosterNamesSomeone),
+  on_camera_overrides: (value, path, errors) => checkNamed(value, OVERRIDE_FIELDS, path, errors),
+  confidential_clips: (value, path, errors) => checkUniqueList(value, path, errors, textProblem),
+};
+
+// Never throws. `errors` is empty exactly when `ok` is true.
+export function validateInputs(value) {
+  const errors = [];
+  if (isObject(value)) checkFields(value, TOP_LEVEL, '', errors);
+  else errors.push('(top level): not an object');
+  return { ok: errors.length === 0, errors };
+}
+
+function invalidInputs(errors) {
+  const count = `${errors.length} problem${errors.length === 1 ? '' : 's'}`;
+  const error = new Error(`The inputs file has ${count}:\n${errors.join('\n')}`);
+  error.code = 'CV_INPUTS_INVALID';
+  error.errors = errors;
+  return error;
+}
+
+// Parses the text of an inputs file and returns the inputs, or throws with every problem listed.
+export function parseInputs(text) {
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    throw invalidInputs([`(top level): not valid JSON (${error.message})`]);
+  }
+  const result = validateInputs(value);
+  if (!result.ok) throw invalidInputs(result.errors);
+  return value;
+}
+
+// The delivery notice time of each person who has one, sorted by participant id. The time is
+// returned exactly as written in the file. With `participants`, only those ids are returned.
+// Expects inputs that passed validateInputs.
+export function noticeValues(inputs, { participants } = {}) {
+  const wanted = participants == null ? null : new Set(participants);
+  return Object.keys(inputs.people)
+    .sort()
+    .filter(id => Object.hasOwn(inputs.people[id], 'delivery') && (wanted === null || wanted.has(id)))
+    .map(id => ({ participant_id: id, notice_at: inputs.people[id].delivery.notice_at }));
+}

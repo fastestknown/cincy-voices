@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "people": {
+    "00000000-0000-4000-8000-0000000000a1": {
+      "match": {
+        "public_leader_id": "00000000-0000-4000-8000-0000000000b1",
+        "confirmed_at": "2026-12-01T15:30:00Z"
+      },
+      "profile": {
+        "role": "Fractional Chief Sample Officer",
+        "company": "Sample Works",
+        "confirmed_at": "2026-12-01T10:31:00-05:00"
+      },
+      "delivery": {
+        "notice_at": "2026-11-20T09:15:00.250Z",
+        "gmail_message_id": "sample-message-0001",
+        "confirmed_at": "2026-12-01T15:32:00+00:00"
+      },
+      "exception": {
+        "reference": "sample-exception-0001",
+        "recorded_at": "2026-12-01T15:33:00.123456Z"
+      },
+      "headshot": {
+        "deliverable_id": "00000000-0000-4000-8000-0000000000c1",
+        "use_retouched": true
+      }
+    },
+    "00000000-0000-4000-8000-0000000000a2": {
+      "match": {
+        "public_leader_id": null,
+        "confirmed_at": "2026-12-01T15:40:00Z"
+      },
+      "profile": {
+        "role": "Fractional Sample Advisor",
+        "company": "Example Partners",
+        "confirmed_at": "2026-12-01T15:41:00Z"
+      },
+      "delivery": {
+        "notice_at": "2026-11-18T14:00:00-05:00",
+        "gmail_message_id": "sample-message-0002",
+        "confirmed_at": "2026-12-01T15:42:00Z"
+      }
+    },
+    "00000000-0000-4000-8000-0000000000a3": {},
+    "00000000-0000-4000-8000-0000000000a4": {
+      "exception": {
+        "reference": "sample-exception-0002",
+        "recorded_at": "2026-12-02T09:00:00Z"
+      }
+    }
+  },
+  "group_rosters": {
+    "sample-clip-family-1": {
+      "participants": ["00000000-0000-4000-8000-0000000000a1"],
+      "others": [
+        { "label": "Sample Guest One", "cleared": true }
+      ],
+      "confirmed_at": "2026-12-02T10:00:00Z"
+    }
+  },
+  "on_camera_overrides": {
+    "localtest-format-3": {
+      "participants": ["00000000-0000-4000-8000-0000000000a2"],
+      "confirmed_at": "2026-12-02T10:05:00Z"
+    }
+  },
+  "confidential_clips": ["localtest-format-9"]
+}
