@@ -1,9 +1,63 @@
 import { supabase } from './supabase';
 import { PUBLIC_LEADER_COLUMNS } from './public-leader-columns';
-import type { Leader, Topic, Segment, Quote, LeaderWithTopics, ThreadItemWithContent, TopicWithStats, VaultSegment, VaultSource } from './types';
+import {
+  PUBLIC_CLIP_COLUMNS,
+  clipFromPublicRow,
+  clipsFromSources,
+  leaderYears,
+  mergeClipStats,
+  mergeTopicCounts,
+  visibleQuotes,
+  yearMark,
+} from './clips';
+import type { Clip } from './clips';
+import type { Leader, Topic, Segment, Quote, LeaderWithTopics, PublicClipRow, ThreadItemWithContent, TopicWithStats, VaultSegment, VaultSource } from './types';
 
 // Live stream footage doesn't always show people -- exclude from video display
 const LIVE_STREAM_SOURCE_ID = '4a9daf4b-35ff-4529-b72d-7ced6245ffdb';
+
+// A 2025 clip marked withheld is never shown. Every public read of the clip table
+// carries this filter, and a quote taken from such a clip is dropped with it.
+const WITHHELD = 'withheld';
+
+// ── 2026 public clips ─────────────────────────────────
+
+// Every caller reads the table the same way, so identical requests are shared.
+// A failed read is logged and treated as "no 2026 clips", so 2025 content still renders.
+async function getPublicClipRows(): Promise<PublicClipRow[]> {
+  const { data, error } = await supabase
+    .from('cincy_voices_public_clips')
+    .select(PUBLIC_CLIP_COLUMNS)
+    .order('display_order')
+    .order('published_at');
+
+  if (error) {
+    console.error('Could not read 2026 public clips:', error.message);
+    return [];
+  }
+  return (data ?? []) as PublicClipRow[];
+}
+
+// True once any 2026 clip is live. Until then the site shows no year marks,
+// no homepage strip and no /2026 page.
+export async function hasPublic2026(): Promise<boolean> {
+  return (await getPublicClipRows()).length > 0;
+}
+
+// Of the given clips, the ones the public key can read and that are not withheld.
+// If the read fails the set is empty, so quotes taken from clips stay hidden.
+async function getShowableSegmentIds(segmentIds: (string | null | undefined)[]): Promise<Set<string>> {
+  const ids = Array.from(new Set(segmentIds.filter((id): id is string => Boolean(id))));
+  if (!ids.length) return new Set();
+
+  const { data } = await supabase
+    .from('cincy_voices_segments')
+    .select('id')
+    .in('id', ids)
+    .neq('usage_rights', WITHHELD);
+
+  return new Set((data ?? []).map(s => s.id as string));
+}
 
 // ── Homepage ──────────────────────────────────────────
 
@@ -25,18 +79,25 @@ export async function getLeadersWithTopics(): Promise<LeaderWithTopics[]> {
     .select('id, slug, name, color')
     .order('sort_order');
 
+  const publicClips = await getPublicClipRows();
+  const siteHas2026 = publicClips.length > 0;
+
   const topicMap = new Map(topics?.map(t => [t.id, t]) ?? []);
 
   return leaders.map(leader => {
-    const leaderTopicIds = new Set(
-      threadItems?.filter(ti => ti.leader_id === leader.id).map(ti => ti.topic_id) ?? []
-    );
+    const leaderClips = publicClips.filter(clip => clip.leader_id === leader.id);
+    // Topics from 2025 thread items, then any topic a 2026 clip is filed under
+    const leaderTopicIds = new Set([
+      ...(threadItems?.filter(ti => ti.leader_id === leader.id).map(ti => ti.topic_id) ?? []),
+      ...leaderClips.map(clip => clip.topic_id).filter(Boolean),
+    ]);
     const topic_tags = Array.from(leaderTopicIds)
       .map(id => topicMap.get(id))
       .filter(Boolean)
       .map(t => ({ slug: t!.slug, name: t!.name, color: t!.color }));
 
-    return { ...leader, topic_tags };
+    const years = leaderYears(leader.cohort, leaderClips.map(clip => clip.event_year));
+    return { ...leader, topic_tags, year_mark: yearMark(years, siteHas2026) };
   });
 }
 
@@ -54,19 +115,27 @@ export async function getTopicsWithStats(): Promise<TopicWithStats[]> {
 
   const { data: quotes } = await supabase
     .from('cincy_voices_quotes')
-    .select('id, quote_text');
+    .select('id, quote_text, segment_id');
 
-  const quoteMap = new Map(quotes?.map(q => [q.id, q.quote_text]) ?? []);
+  // A quote taken from a withheld clip is never the lead quote
+  const allQuotes = quotes ?? [];
+  const shownQuotes = visibleQuotes(allQuotes, await getShowableSegmentIds(allQuotes.map(q => q.segment_id)));
+  const shownQuoteIds = new Set(shownQuotes.map(q => q.id));
+  const hiddenQuoteIds = new Set(allQuotes.filter(q => !shownQuoteIds.has(q.id)).map(q => q.id));
+  const quoteMap = new Map(shownQuotes.map(q => [q.id, q.quote_text]));
+
+  const publicClips = await getPublicClipRows();
 
   return topics.map(topic => {
     const items = threadItems?.filter(ti => ti.topic_id === topic.id) ?? [];
-    const leaderIds = new Set(items.map(ti => ti.leader_id));
-    const firstQuoteId = items.find(ti => ti.quote_id)?.quote_id;
+    const clipsOnTopic = publicClips.filter(clip => clip.topic_id === topic.id);
+    const leaderIds = new Set([...items.map(ti => ti.leader_id), ...clipsOnTopic.map(clip => clip.leader_id)]);
+    const firstQuoteId = items.find(ti => ti.quote_id && !hiddenQuoteIds.has(ti.quote_id))?.quote_id;
 
     return {
       ...topic,
       leader_count: leaderIds.size,
-      item_count: items.length,
+      item_count: items.length + clipsOnTopic.length,
       lead_quote: firstQuoteId ? quoteMap.get(firstQuoteId) ?? null : null,
     };
   });
@@ -92,11 +161,21 @@ export async function getLeaderSegments(leaderId: string): Promise<Segment[]> {
     .eq('clip_candidate', true)
     .not('mux_playback_id', 'is', null)
     .neq('source_id', LIVE_STREAM_SOURCE_ID)
+    .neq('usage_rights', WITHHELD)
     .gte('clip_quality_score', 5)
     .order('clip_quality_score', { ascending: false })
     .limit(5);
 
   return data ?? [];
+}
+
+// Both years for one leader: 2026 clips in their set order, then the 2025 clips.
+export async function getLeaderClips(leaderId: string): Promise<Clip[]> {
+  const [segments, publicClips] = await Promise.all([
+    getLeaderSegments(leaderId),
+    getPublicClipRows(),
+  ]);
+  return clipsFromSources(segments, publicClips.filter(clip => clip.leader_id === leaderId));
 }
 
 export async function getHeroSegment(segmentId: string): Promise<Segment | null> {
@@ -105,6 +184,7 @@ export async function getHeroSegment(segmentId: string): Promise<Segment | null>
     .select('*')
     .eq('id', segmentId)
     .neq('source_id', LIVE_STREAM_SOURCE_ID)
+    .neq('usage_rights', WITHHELD)
     .single();
 
   return data;
@@ -157,10 +237,13 @@ export async function getLeaderTopicCounts(leaderId: string): Promise<{ topic: T
     .select('topic_id')
     .eq('leader_id', leaderId);
 
-  if (!items?.length) return [];
+  const leaderClips = (await getPublicClipRows()).filter(clip => clip.leader_id === leaderId);
+  const counts = mergeTopicCounts(
+    (items ?? []).map(i => i.topic_id),
+    leaderClips.map(clip => clip.topic_id)
+  );
 
-  const counts = new Map<string, number>();
-  items.forEach(i => counts.set(i.topic_id, (counts.get(i.topic_id) ?? 0) + 1));
+  if (!counts.size) return [];
 
   const { data: topics } = await supabase
     .from('cincy_voices_topics')
@@ -181,7 +264,8 @@ export async function getLeaderQuotes(leaderId: string): Promise<Quote[]> {
     .eq('leader_id', leaderId)
     .limit(8);
 
-  return data ?? [];
+  const quotes = (data ?? []) as Quote[];
+  return visibleQuotes(quotes, await getShowableSegmentIds(quotes.map(q => q.segment_id)));
 }
 
 export async function getLeaderStats(leaderId: string): Promise<{ clipCount: number; totalMinutes: number }> {
@@ -191,11 +275,14 @@ export async function getLeaderStats(leaderId: string): Promise<{ clipCount: num
     .eq('leader_id', leaderId)
     .not('mux_playback_id', 'is', null)
     .neq('source_id', LIVE_STREAM_SOURCE_ID)
+    .neq('usage_rights', WITHHELD)
     .gte('clip_quality_score', 5);
 
-  const clipCount = data?.length ?? 0;
-  const totalMs = data?.reduce((sum, s) => sum + (s.duration_ms ?? 0), 0) ?? 0;
-  return { clipCount, totalMinutes: Math.round(totalMs / 60000) };
+  const leaderClips = (await getPublicClipRows()).filter(clip => clip.leader_id === leaderId);
+  return mergeClipStats(
+    (data ?? []).map(s => s.duration_ms),
+    leaderClips.map(clip => clip.duration_ms)
+  );
 }
 
 // ── Topic Thread ──────────────────────────────────────
@@ -224,18 +311,25 @@ export async function getThreadItems(topicId: string): Promise<ThreadItemWithCon
   const leaderIds = Array.from(new Set(items.map(i => i.leader_id)));
 
   const [segments, quotes, leaders] = await Promise.all([
-    segmentIds.length ? supabase.from('cincy_voices_segments').select('*').in('id', segmentIds).gte('clip_quality_score', 5).then(r => r.data ?? []) : [],
+    segmentIds.length ? supabase.from('cincy_voices_segments').select('*').in('id', segmentIds).neq('usage_rights', WITHHELD).gte('clip_quality_score', 5).then(r => r.data ?? []) : [],
     quoteIds.length ? supabase.from('cincy_voices_quotes').select('*').in('id', quoteIds).then(r => r.data ?? []) : [],
     supabase.from('cincy_voices_leaders').select(PUBLIC_LEADER_COLUMNS).in('id', leaderIds).then(r => r.data ?? []),
   ]);
 
+  // A quote taken from a withheld clip is dropped, along with the thread item that shows it
+  const allQuotes = quotes as Quote[];
+  const shownQuotes = visibleQuotes(allQuotes, await getShowableSegmentIds(allQuotes.map(q => q.segment_id)));
+  const shownQuoteIds = new Set(shownQuotes.map(q => q.id));
+  const hiddenQuoteIds = new Set(allQuotes.filter(q => !shownQuoteIds.has(q.id)).map(q => q.id));
+
   const segMap = new Map((segments as Segment[]).map(s => [s.id, s]));
-  const quoteMap = new Map((quotes as { id: string; quote_text: string }[]).map(q => [q.id, q]));
+  const quoteMap = new Map(shownQuotes.map(q => [q.id, q]));
   const leaderMap = new Map((leaders as Leader[]).map(l => [l.id, l]));
 
   return items
     .filter(item => {
-      // Drop video_clip items whose segment was filtered out (hidden/low quality)
+      if (item.quote_id && hiddenQuoteIds.has(item.quote_id)) return false;
+      // Drop video_clip items whose segment was filtered out (hidden, low quality or withheld)
       if (item.content_type === 'video_clip' && item.segment_id) {
         return segMap.has(item.segment_id);
       }
@@ -255,9 +349,15 @@ export async function getTopicLeaders(topicId: string): Promise<Leader[]> {
     .select('leader_id')
     .eq('topic_id', topicId);
 
-  if (!items?.length) return [];
+  // Leaders in the 2025 conversation, plus anyone with a 2026 clip filed under the topic
+  const clipsOnTopic = (await getPublicClipRows()).filter(clip => clip.topic_id === topicId);
+  const uniqueIds = Array.from(new Set([
+    ...(items ?? []).map(i => i.leader_id),
+    ...clipsOnTopic.map(clip => clip.leader_id),
+  ]));
 
-  const uniqueIds = Array.from(new Set(items.map(i => i.leader_id)));
+  if (!uniqueIds.length) return [];
+
   const { data: leaders } = await supabase
     .from('cincy_voices_leaders')
     .select(PUBLIC_LEADER_COLUMNS)
@@ -265,6 +365,36 @@ export async function getTopicLeaders(topicId: string): Promise<Leader[]> {
     .order('name');
 
   return leaders ?? [];
+}
+
+// 2026 clips filed under a topic, each with its leader. Shown after the 2025 conversation.
+export async function getTopicPublicClips(topicId: string): Promise<{ clip: Clip; leader: Leader }[]> {
+  const rows = (await getPublicClipRows()).filter(row => row.topic_id === topicId);
+  if (!rows.length) return [];
+
+  const { data: leaders } = await supabase
+    .from('cincy_voices_leaders')
+    .select(PUBLIC_LEADER_COLUMNS)
+    .in('id', Array.from(new Set(rows.map(row => row.leader_id))));
+
+  const leaderMap = new Map(((leaders ?? []) as Leader[]).map(l => [l.id, l]));
+
+  return rows.flatMap(row => {
+    const leader = leaderMap.get(row.leader_id);
+    return leader ? [{ clip: clipFromPublicRow(row), leader }] : [];
+  });
+}
+
+// ── Year pages ────────────────────────────────────────
+
+// The public leaders who took part in a given year, as leader cards.
+export async function getYearLeaders(year: number): Promise<LeaderWithTopics[]> {
+  const [leaders, publicClips] = await Promise.all([getLeadersWithTopics(), getPublicClipRows()]);
+
+  return leaders.filter(leader => {
+    const clipYears = publicClips.filter(clip => clip.leader_id === leader.id).map(clip => clip.event_year);
+    return leaderYears(leader.cohort, clipYears).includes(year);
+  });
 }
 
 // ── All topics (for nav, footer) ──────────────────────
@@ -286,6 +416,7 @@ export async function getBrollPlaybackIds(): Promise<string[]> {
     .select('mux_playback_id, leader_id')
     .not('mux_playback_id', 'is', null)
     .neq('source_id', LIVE_STREAM_SOURCE_ID)
+    .neq('usage_rights', WITHHELD)
     .gte('clip_quality_score', 5)
     .lt('clip_quality_score', 10)
     .gt('duration_ms', 15000)
@@ -309,17 +440,24 @@ export async function getBrollPlaybackIds(): Promise<string[]> {
 // ── Global stats ─────────────────────────────────────
 
 export async function getGlobalStats(): Promise<{ leaders: number; clips: number; quotes: number; topics: number }> {
-  const [leaders, clips, quotes, topics] = await Promise.all([
+  const [leaders, clips, quotes, topics, quotesFromClips, publicClips] = await Promise.all([
     supabase.from('cincy_voices_leaders').select('id', { count: 'exact', head: true }),
-    supabase.from('cincy_voices_segments').select('id', { count: 'exact', head: true }).not('mux_playback_id', 'is', null).neq('source_id', LIVE_STREAM_SOURCE_ID).gte('clip_quality_score', 5),
+    supabase.from('cincy_voices_segments').select('id', { count: 'exact', head: true }).not('mux_playback_id', 'is', null).neq('source_id', LIVE_STREAM_SOURCE_ID).neq('usage_rights', WITHHELD).gte('clip_quality_score', 5),
     supabase.from('cincy_voices_quotes').select('id', { count: 'exact', head: true }),
     supabase.from('cincy_voices_topics').select('id', { count: 'exact', head: true }),
+    supabase.from('cincy_voices_quotes').select('id, segment_id').not('segment_id', 'is', null),
+    getPublicClipRows(),
   ]);
+
+  // A quote taken from a withheld clip is not shown, so it is not counted
+  const linked = quotesFromClips.data ?? [];
+  const shownLinked = visibleQuotes(linked, await getShowableSegmentIds(linked.map(q => q.segment_id)));
+  const hiddenQuotes = linked.length - shownLinked.length;
 
   return {
     leaders: leaders.count ?? 0,
-    clips: clips.count ?? 0,
-    quotes: quotes.count ?? 0,
+    clips: (clips.count ?? 0) + publicClips.length,
+    quotes: Math.max(0, (quotes.count ?? 0) - hiddenQuotes),
     topics: topics.count ?? 0,
   };
 }
@@ -329,13 +467,16 @@ export async function getGlobalStats(): Promise<{ leaders: number; clips: number
 export async function getFeaturedQuotes(): Promise<{ quote_text: string; leader_name: string; leader_slug: string }[]> {
   const { data } = await supabase
     .from('cincy_voices_quotes')
-    .select('quote_text, leader_id')
+    .select('quote_text, leader_id, segment_id')
     .order('created_at')
     .limit(20);
 
   if (!data?.length) return [];
 
-  const leaderIds = Array.from(new Set(data.map(q => q.leader_id)));
+  const shown = visibleQuotes(data, await getShowableSegmentIds(data.map(q => q.segment_id)));
+  if (!shown.length) return [];
+
+  const leaderIds = Array.from(new Set(shown.map(q => q.leader_id)));
   const { data: leaders } = await supabase
     .from('cincy_voices_leaders')
     .select('id, name, slug')
@@ -343,7 +484,7 @@ export async function getFeaturedQuotes(): Promise<{ quote_text: string; leader_
 
   const leaderMap = new Map(leaders?.map(l => [l.id, l]) ?? []);
 
-  return data
+  return shown
     .filter(q => q.quote_text.length >= 40 && q.quote_text.length <= 160)
     .map(q => {
       const leader = leaderMap.get(q.leader_id);

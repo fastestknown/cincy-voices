@@ -13,6 +13,8 @@ export interface Leader {
   website_url: string | null;
   linkedin_url: string | null;
   created_at: string;
+  cohort: string;
+  headshot_path: string | null;
 }
 
 export interface Topic {
@@ -40,6 +42,21 @@ export interface Segment {
   created_at: string;
 }
 
+// A 2026 clip as the public key reads it from cincy_voices_public_clips.
+export interface PublicClipRow {
+  id: string;
+  leader_id: string;
+  event_year: number;
+  kind: 'solo' | 'group';
+  title: string;
+  transcript: string;
+  duration_ms: number;
+  mux_playback_id: string;
+  topic_id: string | null;
+  display_order: number;
+  published_at: string;
+}
+
 export interface WordTimestamp {
   text: string;
   start: number;
@@ -51,7 +68,7 @@ export interface Quote {
   id: string;
   leader_id: string;
   quote_text: string;
-  source_segment_id: string | null;
+  segment_id: string | null;
   suggested_uses: string[] | null;
   created_at: string;
 }
@@ -70,6 +87,8 @@ export interface ThreadItem {
 // Joined types for page queries
 export interface LeaderWithTopics extends Leader {
   topic_tags: { slug: string; name: string; color: string }[];
+  // Years to show on a card. Empty until the site has a public leader from a later year.
+  year_mark: number[];
 }
 
 export interface ThreadItemWithContent extends ThreadItem {
