@@ -4,6 +4,7 @@ import Link from 'next/link';
 import Image from 'next/image';
 import { motion } from 'framer-motion';
 import { headshotPosition } from '@/lib/headshot-position';
+import { headshotSrc } from '@/lib/headshots';
 import type { Topic, Leader } from '@/lib/types';
 
 interface ThreadHeroProps {
@@ -88,7 +89,7 @@ export function ThreadHero({ topic, leaders }: ThreadHeroProps) {
                 style={{ border: `2px solid ${topic.color}66` }}
               >
                 <Image
-                  src={`/headshots/${leader.slug}.jpg`}
+                  src={headshotSrc(leader)}
                   alt={leader.name}
                   fill
                   sizes="48px"

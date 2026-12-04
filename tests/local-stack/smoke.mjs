@@ -1,0 +1,313 @@
+#!/usr/bin/env node
+// Page checks against the local test stack. Everything it reads is made-up data.
+//
+//   bash tests/local-stack/up.sh        (or SEED_2026=0 bash tests/local-stack/up.sh)
+//   bash tests/local-stack/dev.sh       (in another terminal)
+//   node tests/local-stack/smoke.mjs [profile|site|all] [--base http://localhost:3100]
+//
+// The script works out which seed is loaded from the data, then runs the matching
+// checks. Pages mark the parts it looks at with data attributes:
+//
+//   data-year-mark="2025 2026"      a year mark, years separated by a space
+//   data-year-heading="2026"        a year heading above a group of clips on a profile
+//   data-clip-origin="public_clip"  a clip on a profile ("segment" for 2025)
+//   data-transcript                 the Transcript disclosure under a 2026 clip
+//   data-copy-link                  the copy-link button on a profile
+//   data-stat="clips"               a profile stat, with data-stat-value="<number>"
+//   data-class-row="2026"           the "2026 class" row on a profile
+//   data-year-strip                 the homepage strip that links to /2026
+//   data-thread-conversation        the 2025 conversation on a topic page
+//   data-year-group="2026"          the group of 2026 clips on a topic page
+//   data-class-size="first|multi"   a class-size line: today's wording, or the wording
+//                                   used once a later year is public
+import { readFileSync } from 'node:fs';
+
+const args = process.argv.slice(2);
+const baseFlag = args.indexOf('--base');
+const base = (baseFlag >= 0 ? args[baseFlag + 1] : 'http://localhost:3100').replace(/\/+$/, '');
+const section = args.find(a => ['profile', 'site', 'all'].includes(a)) ?? 'all';
+
+// ── Local stack access (service role, local only) ─────
+const env = Object.fromEntries(
+  readFileSync(new URL('./.env.localstack.local', import.meta.url), 'utf8')
+    .split('\n')
+    .filter(line => line.includes('=') && !line.trim().startsWith('#'))
+    .map(line => [line.slice(0, line.indexOf('=')).trim(), line.slice(line.indexOf('=') + 1).trim().replace(/^["']|["']$/g, '')])
+);
+const api = env.NEXT_PUBLIC_SUPABASE_URL;
+const serviceKey = env.LOCALSTACK_SERVICE_ROLE_KEY;
+if (!api || !serviceKey) {
+  console.error('FAIL setup: tests/local-stack/.env.localstack.local is incomplete. Run up.sh first.');
+  process.exit(2);
+}
+if (!/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(api)) {
+  console.error('FAIL setup: this script only talks to a local stack.');
+  process.exit(2);
+}
+
+async function rows(query) {
+  const res = await fetch(`${api}/rest/v1/${query}`, {
+    headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` },
+  });
+  if (!res.ok) throw new Error(`local database read failed (${res.status}) for ${query}`);
+  return res.json();
+}
+
+// ── Page helpers ──────────────────────────────────────
+const pages = new Map();
+async function page(path) {
+  if (!pages.has(path)) {
+    const res = await fetch(`${base}${path}`, { redirect: 'manual' });
+    pages.set(path, { status: res.status, html: await res.text() });
+  }
+  return pages.get(path);
+}
+
+// A page with a loading state starts streaming before it knows the page is missing, so the
+// status is 200 and the body is the not-found page with a noindex tag. That is how the dev
+// server and the live site answer for a missing leader or topic. Pages without a loading
+// state answer 404. Both count as "not found" here, and neither counts as a real page.
+const isNotFoundBody = html => html.includes('NEXT_NOT_FOUND') && /<meta name="robots" content="noindex"/.test(html);
+
+async function ok(path) {
+  const p = await page(path);
+  if (p.status !== 200) throw new Error(`${path} answered ${p.status}, expected 200`);
+  if (isNotFoundBody(p.html)) throw new Error(`${path} is the not-found page, expected a real page`);
+  return p.html;
+}
+
+async function notFound(path) {
+  const p = await page(path);
+  if (p.status === 404) return;
+  if (p.status === 200 && isNotFoundBody(p.html)) return;
+  throw new Error(`${path} answered ${p.status} with a real page, expected not found`);
+}
+
+const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const attrValues = (html, name) => [...html.matchAll(new RegExp(`\\b${escape(name)}="([^"]*)"`, 'g'))].map(m => m[1]);
+const hasAttr = (html, name) => new RegExp(`\\b${escape(name)}(=|\\s|>)`).test(html);
+const attrIndex = (html, name, value) => html.indexOf(`${name}="${value}"`);
+const linksTo = (html, path) => new RegExp(`href="${escape(path)}"`).test(html);
+
+function expect(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+// ── Checks ────────────────────────────────────────────
+const checks = [];
+const check = (group, name, fn) => checks.push({ group, name, fn });
+
+const MARKERS = ['WITHHELDMARKER', 'PRIVATEMARKER', 'localtestWITHHELD0000000000000001'];
+const TOPIC = 'trust-relationships';
+
+const clips2026 = await rows('cincy_voices_public_clips?select=id,leader_id,topic_id,leader:cincy_voices_leaders!inner(visibility)');
+// The site reads with the public key, which sees a 2026 clip only under a public leader.
+const public2026 = clips2026.filter(c => c.leader?.visibility === 'public');
+const full = clips2026.length > 0;
+console.log(`seed: ${full ? 'full (2025 and 2026)' : 'no 2026 rows'}   site: ${base}   checks: ${section}`);
+
+// The hidden content must really be in the database, or its absence on pages proves nothing.
+check('profile', 'seed holds the content that must stay hidden', async () => {
+  const withheld = await rows('cincy_voices_segments?usage_rights=eq.withheld&visibility=eq.public&select=id,text,mux_playback_id');
+  expect(withheld.some(s => s.text.includes('WITHHELDMARKER')), 'no public withheld clip with the marker text');
+  expect(withheld.some(s => s.mux_playback_id === 'localtestWITHHELD0000000000000001'), 'no withheld clip with the marker video ID');
+  const ids = withheld.map(s => s.id);
+  const quotes = await rows(`cincy_voices_quotes?segment_id=in.(${ids.join(',')})&select=id,quote_text`);
+  expect(quotes.some(q => q.quote_text.includes('WITHHELDMARKER')), 'no quote taken from the withheld clip');
+  const items = await rows('cincy_voices_thread_items?select=segment_id,quote_id');
+  expect(items.some(i => ids.includes(i.segment_id)), 'no thread item points at the withheld clip');
+  expect(items.some(i => quotes.some(q => q.id === i.quote_id)), 'no thread item points at the quote from the withheld clip');
+  if (full) {
+    const hidden = await rows('cincy_voices_public_clips?select=transcript,leader:cincy_voices_leaders!inner(visibility)&leader.visibility=eq.private');
+    expect(hidden.some(c => c.transcript.includes('PRIVATEMARKER')), 'no 2026 clip under a private leader');
+  }
+});
+
+const profilePaths = full
+  ? ['/leaders/sample-2025-only', '/leaders/sample-returning', '/leaders/sample-new-one', '/leaders/sample-new-two']
+  : ['/leaders/sample-2025-only', '/leaders/sample-returning'];
+
+check('profile', 'no profile carries withheld or private content, in the page or its data', async () => {
+  for (const path of profilePaths) {
+    const html = await ok(path);
+    for (const marker of MARKERS) expect(!html.includes(marker), `${path} contains ${marker}`);
+  }
+});
+
+check('profile', 'a private leader has no page', async () => {
+  await notFound('/leaders/sample-private');
+  if (!full) {
+    await notFound('/leaders/sample-new-one');
+    await notFound('/leaders/sample-new-two');
+  }
+});
+
+check('profile', 'every profile has a copy-link button', async () => {
+  for (const path of profilePaths) expect(hasAttr(await ok(path), 'data-copy-link'), `${path} has no copy-link button`);
+});
+
+check('profile', 'a 2025 profile keeps all four stats and has no year headings', async () => {
+  const html = await ok('/leaders/sample-2025-only');
+  expect(attrValues(html, 'data-stat').sort().join(',') === 'clips,minutes,quotes,topics', `stats found: ${attrValues(html, 'data-stat').join(',')}`);
+  expect(!hasAttr(html, 'data-year-heading'), 'a year heading is shown');
+  // Three ordinary clips. The withheld one is neither shown nor counted.
+  const clipsStat = html.match(/data-stat="clips"[^>]*data-stat-value="(\d+)"|data-stat-value="(\d+)"[^>]*data-stat="clips"/);
+  expect(clipsStat && (clipsStat[1] ?? clipsStat[2]) === '3', `clip count is ${clipsStat ? clipsStat[1] ?? clipsStat[2] : 'missing'}, expected 3`);
+  expect(attrValues(html, 'data-clip-origin').every(v => v === 'segment'), 'a clip that is not from 2025 is shown');
+});
+
+if (full) {
+  check('profile', 'a returning leader shows 2026 above 2025', async () => {
+    const html = await ok('/leaders/sample-returning');
+    const i2026 = attrIndex(html, 'data-year-heading', '2026');
+    const i2025 = attrIndex(html, 'data-year-heading', '2025');
+    expect(i2026 >= 0 && i2025 >= 0, 'both year headings are expected');
+    expect(i2026 < i2025, 'the 2026 heading must come first');
+    expect(attrValues(html, 'data-year-mark').includes('2025 2026'), 'year mark should read 2025 2026');
+    const origins = attrValues(html, 'data-clip-origin');
+    expect(origins.includes('public_clip') && origins.includes('segment'), 'clips from both years are expected');
+  });
+
+  check('profile', 'a leader new in 2026 shows clips, transcripts, the class row, and no zero stat', async () => {
+    const html = await ok('/leaders/sample-new-one');
+    expect(attrValues(html, 'data-clip-origin').filter(v => v === 'public_clip').length === 3, 'three 2026 clips are expected');
+    expect(hasAttr(html, 'data-transcript'), 'no Transcript disclosure');
+    expect(/<summary[^>]*>(?:\s|<[^>]+>)*Transcript/.test(html), 'the disclosure is not labelled Transcript');
+    expect(attrIndex(html, 'data-class-row', '2026') >= 0, 'no 2026 class row');
+    expect(linksTo(html, '/leaders/sample-new-two'), 'the class row should link to another 2026 leader');
+    expect(!hasAttr(html, 'data-year-heading'), 'a year heading is shown for a single year');
+    expect(!attrValues(html, 'data-stat-value').includes('0'), 'a stat shows zero');
+    expect(attrValues(html, 'data-year-mark').includes('2026'), 'year mark should read 2026');
+    // The image component may carry the address URL-encoded inside its own optimizer address.
+    const bucketPath = '/storage/v1/object/public/cincy-voices-public-headshots/';
+    expect(html.includes(bucketPath) || html.includes(encodeURIComponent(bucketPath)), 'the headshot does not come from the bucket');
+  });
+
+  check('profile', 'a 2025 leader shows the 2025 mark once 2026 is live', async () => {
+    expect(attrValues(await ok('/leaders/sample-2025-only'), 'data-year-mark').includes('2025'), 'year mark should read 2025');
+  });
+} else {
+  check('profile', 'with no 2026 rows a profile shows no year mark and no year heading', async () => {
+    for (const path of profilePaths) {
+      const html = await ok(path);
+      expect(!hasAttr(html, 'data-year-mark'), `${path} shows a year mark`);
+      expect(!hasAttr(html, 'data-year-heading'), `${path} shows a year heading`);
+      expect(!hasAttr(html, 'data-class-row'), `${path} shows a class row`);
+    }
+  });
+}
+
+const sitePaths = ['/', '/leaders', '/topics', `/topics/${TOPIC}`, '/about', '/2025', ...(full ? ['/2026'] : [])];
+
+check('site', 'no page carries withheld or private content, in the page or its data', async () => {
+  for (const path of sitePaths) {
+    const html = await ok(path);
+    for (const marker of MARKERS) expect(!html.includes(marker), `${path} contains ${marker}`);
+  }
+});
+
+check('site', 'the 2025 page lists the 2025 leaders and invites future participants', async () => {
+  const html = await ok('/2025');
+  expect(linksTo(html, '/leaders/sample-2025-only') && linksTo(html, '/leaders/sample-returning'), 'a 2025 leader is missing');
+  expect(!linksTo(html, '/leaders/sample-new-one') && !linksTo(html, '/leaders/sample-new-two'), 'a leader new in 2026 is listed');
+  expect(!linksTo(html, '/leaders/sample-private'), 'a private leader is listed');
+  expect(linksTo(html, '/connect') && html.includes('Interested in a future round?'), 'no closing link to /connect');
+});
+
+check('site', 'the sitemap lists the year pages that exist', async () => {
+  const xml = await ok('/sitemap.xml');
+  expect(/\/2025<\/loc>/.test(xml), '/2025 is missing');
+  expect(/\/2026<\/loc>/.test(xml) === full, full ? '/2026 is missing' : '/2026 is listed');
+  expect(!xml.includes('sample-private'), 'a private leader is in the sitemap');
+});
+
+if (full) {
+  check('site', 'the 2026 page lists the 2026 leaders', async () => {
+    const html = await ok('/2026');
+    for (const slug of ['sample-new-one', 'sample-new-two', 'sample-returning']) {
+      expect(linksTo(html, `/leaders/${slug}`), `${slug} is missing`);
+    }
+    expect(!linksTo(html, '/leaders/sample-2025-only'), 'a 2025-only leader is listed');
+    expect(!linksTo(html, '/leaders/sample-private'), 'a private leader is listed');
+    expect(linksTo(html, '/connect') && html.includes('Interested in a future round?'), 'no closing link to /connect');
+  });
+
+  check('site', 'the homepage strip links to the 2026 page and cards carry year marks', async () => {
+    const html = await ok('/');
+    expect(hasAttr(html, 'data-year-strip'), 'no homepage strip');
+    expect(linksTo(html, '/2026'), 'no link to /2026');
+    const marks = attrValues(html, 'data-year-mark');
+    for (const mark of ['2025', '2026', '2025 2026']) expect(marks.includes(mark), `no card marked ${mark}`);
+    expect(attrValues(await ok('/leaders'), 'data-year-mark').length >= 4, 'the leader directory shows too few year marks');
+  });
+
+  check('site', 'a topic page shows its 2026 group after the 2025 conversation', async () => {
+    const onTopic = public2026.filter(c => c.topic_id).length;
+    expect(onTopic > 0, 'the seed has no public 2026 clip filed under a topic');
+    const topics = await rows('cincy_voices_topics?select=id,slug');
+    const withGroup = topics.filter(t => public2026.some(c => c.topic_id === t.id));
+    // A topic whose only 2026 clip sits under a private leader must show no group at all.
+    const privateOnly = topics.filter(t => clips2026.some(c => c.topic_id === t.id) && !withGroup.includes(t));
+    expect(privateOnly.length > 0, 'the seed has no topic whose only 2026 clip is under a private leader');
+    for (const topic of privateOnly) {
+      const html = await ok(`/topics/${topic.slug}`);
+      expect(!hasAttr(html, 'data-year-group'), `/topics/${topic.slug} shows a 2026 group for a clip under a private leader`);
+      for (const marker of MARKERS) expect(!html.includes(marker), `/topics/${topic.slug} contains ${marker}`);
+    }
+    let seen = 0;
+    for (const topic of withGroup) {
+      const html = await ok(`/topics/${topic.slug}`);
+      const group = attrIndex(html, 'data-year-group', '2026');
+      expect(group >= 0, `/topics/${topic.slug} has no 2026 group`);
+      const conversation = html.indexOf('data-thread-conversation');
+      if (conversation >= 0) {
+        expect(conversation < group, `/topics/${topic.slug} shows 2026 before the 2025 conversation`);
+        seen += 1;
+      }
+      for (const marker of MARKERS) expect(!html.includes(marker), `/topics/${topic.slug} contains ${marker}`);
+    }
+    expect(seen > 0, 'no topic page has both a 2025 conversation and a 2026 group to compare');
+  });
+
+  check('site', 'class-size lines use the multi-year wording', async () => {
+    expect(attrValues(await ok('/'), 'data-class-size').includes('multi'), 'homepage still uses the first-year wording');
+    expect(attrValues(await ok('/about'), 'data-class-size').includes('multi'), 'About still uses the first-year wording');
+  });
+} else {
+  check('site', 'with no 2026 rows there is no 2026 page, no strip and no year mark', async () => {
+    await notFound('/2026');
+    const home = await ok('/');
+    expect(!hasAttr(home, 'data-year-strip'), 'the homepage shows the strip');
+    expect(!linksTo(home, '/2026'), 'the homepage links to /2026');
+    for (const path of ['/', '/leaders', '/2025', '/topics', `/topics/${TOPIC}`, '/about']) {
+      const html = await ok(path);
+      expect(!hasAttr(html, 'data-year-mark'), `${path} shows a year mark`);
+      expect(!hasAttr(html, 'data-year-group'), `${path} shows a 2026 group`);
+    }
+  });
+
+  check('site', 'class-size lines read as they do today', async () => {
+    const home = await ok('/');
+    expect(home.includes('We spent one day with 17 of them and hit record.'), 'the homepage line changed');
+    expect(!attrValues(home, 'data-class-size').includes('multi'), 'the homepage uses the multi-year wording');
+    const about = await ok('/about');
+    expect(about.includes('Seventeen leaders. Real conversations.'), 'the About heading changed');
+    expect(about.includes('seventeen fractional leaders gathered'), 'the About paragraph changed');
+    expect(!attrValues(about, 'data-class-size').includes('multi'), 'About uses the multi-year wording');
+  });
+}
+
+// ── Run ───────────────────────────────────────────────
+let failed = 0;
+for (const { group, name, fn } of checks) {
+  if (section !== 'all' && section !== group) continue;
+  try {
+    await fn();
+    console.log(`PASS ${name}`);
+  } catch (error) {
+    failed += 1;
+    console.log(`FAIL ${name}: ${error.message}`);
+  }
+}
+console.log(failed ? `${failed} check(s) failed` : 'all checks passed');
+process.exit(failed ? 1 : 0);

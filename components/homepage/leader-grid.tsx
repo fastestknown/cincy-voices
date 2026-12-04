@@ -4,14 +4,16 @@ import type { LeaderWithTopics } from '@/lib/types';
 
 interface LeaderGridProps {
   leaders: LeaderWithTopics[];
+  /** Heading above the grid. The year pages pass their own. */
+  heading?: string;
 }
 
-export function LeaderGrid({ leaders }: LeaderGridProps) {
+export function LeaderGrid({ leaders, heading = 'Meet the Voices' }: LeaderGridProps) {
   return (
     <section className="max-w-bleed mx-auto px-4 sm:px-6 py-12 sm:py-20">
       <ScrollReveal>
         <h2 className="font-display text-fluid-h2 font-bold text-cv-charcoal mb-6 sm:mb-12 text-center">
-          Meet the Voices
+          {heading}
         </h2>
       </ScrollReveal>
 

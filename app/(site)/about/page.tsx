@@ -2,20 +2,32 @@ import type { Metadata } from 'next';
 import Image from 'next/image';
 import Link from 'next/link';
 import { ScrollReveal } from '@/components/shared/scroll-reveal';
-import { getGlobalStats, getLeadersWithTopics } from '@/lib/queries';
+import { getGlobalStats, getLeadersWithTopics, hasPublic2026 } from '@/lib/queries';
+import { headshotSrc } from '@/lib/headshots';
+import { ABOUT_COPY } from '@/lib/site-copy';
 
 export const revalidate = 3600;
 
-export const metadata: Metadata = {
-  title: 'About',
-  description: 'One day. Seventeen leaders. Real conversations about fractional leadership in Cincinnati.',
-};
+// The description counts leaders across both years once a 2026 leader is public.
+export async function generateMetadata(): Promise<Metadata> {
+  const description = (await hasPublic2026())
+    ? ABOUT_COPY.metaDescription.multi((await getGlobalStats()).leaders)
+    : ABOUT_COPY.metaDescription.first;
+
+  return { title: 'About', description };
+}
 
 export default async function AboutPage() {
-  const [stats, leaders] = await Promise.all([
+  const [stats, leaders, has2026] = await Promise.all([
     getGlobalStats(),
     getLeadersWithTopics(),
+    hasPublic2026(),
   ]);
+
+  // 'first' is the wording the page has always had. 'multi' is used once a 2026 leader is public.
+  const classSize = has2026 ? 'multi' : 'first';
+  const heading = has2026 ? ABOUT_COPY.heading.multi(stats.leaders) : ABOUT_COPY.heading.first;
+  const gathering = ABOUT_COPY.gathering[classSize];
 
   const facesDouble = [...leaders, ...leaders];
 
@@ -33,10 +45,10 @@ export default async function AboutPage() {
           </ScrollReveal>
 
           <ScrollReveal delay={0.2}>
-            <h1 className="font-display text-fluid-giant font-black text-cv-light-text leading-[1.15]">
-              One day.{' '}
+            <h1 data-class-size={classSize} className="font-display text-fluid-giant font-black text-cv-light-text leading-[1.15]">
+              {heading.lead}{' '}
               <span className="text-cv-gold">
-                Seventeen leaders. Real conversations.
+                {heading.rest}
               </span>
             </h1>
           </ScrollReveal>
@@ -67,12 +79,10 @@ export default async function AboutPage() {
             <h2 className="font-display text-fluid-h2 font-bold text-cv-light-text leading-snug mb-8">
               These weren&apos;t interviews. They weren&apos;t panels. They were conversations.
             </h2>
-            <p className="text-cv-light-text/60 text-[17px] font-body font-light leading-[2]">
-              On one day at{' '}
-              <strong className="text-cv-light-text font-medium">Cincinnati Podcast Studio</strong>,
-              seventeen fractional leaders gathered and did something simple: they talked. About their
-              clients, their origins, their failures, and what it actually takes to earn someone&apos;s
-              trust. No scripts, no teleprompters, no pitches.
+            <p data-class-size={classSize} className="text-cv-light-text/60 text-[17px] font-body font-light leading-[2]">
+              {gathering.before}{' '}
+              <strong className="text-cv-light-text font-medium">{gathering.venue}</strong>
+              {`${gathering.after} About their clients, their origins, their failures, and what it actually takes to earn someone's trust. No scripts, no teleprompters, no pitches.`}
             </p>
             <p className="text-cv-light-text/60 text-[17px] font-body font-light leading-[2] mt-8">
               They built new connections. They strengthened old ones. They spent the day in room with
@@ -212,7 +222,7 @@ export default async function AboutPage() {
               className="w-[72px] h-[72px] sm:w-[100px] sm:h-[100px] rounded-full overflow-hidden flex-shrink-0 border-2 border-cv-gold/20 hover:border-cv-gold hover:scale-110 hover:shadow-[0_0_30px_rgba(212,168,67,0.3)] transition-all duration-400 group"
             >
               <Image
-                src={`/headshots/${leader.slug}.jpg`}
+                src={headshotSrc(leader)}
                 alt={leader.name}
                 width={100}
                 height={100}

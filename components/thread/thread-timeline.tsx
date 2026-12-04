@@ -8,6 +8,7 @@ import { FocusedOverlay } from '@/components/leader/focused-overlay';
 import { extractPullQuote } from '@/lib/pull-quote';
 import { clipFromSegment } from '@/lib/clips';
 import { headshotPosition } from '@/lib/headshot-position';
+import { headshotSrc } from '@/lib/headshots';
 import type { ThreadItemWithContent, Topic } from '@/lib/types';
 
 interface ThreadTimelineProps {
@@ -56,7 +57,7 @@ export function ThreadTimeline({ items, topic }: ThreadTimelineProps) {
                   style={{ border: `3px solid ${topic.color}` }}
                 >
                   <Image
-                    src={`/headshots/${item.leader.slug}.jpg`}
+                    src={headshotSrc(item.leader)}
                     alt={item.leader.name}
                     fill
                     sizes="52px"
