@@ -8,14 +8,18 @@ import { SITE } from '@/lib/constants';
 
 export const revalidate = 3600;
 
+// The leader the address names, and the clip only if it is that leader's and may be shown.
+async function loadSharedClip(slug: string, segmentId: string) {
+  const leader = await getLeaderBySlug(slug);
+  const segment = leader ? await getSegmentById(segmentId, leader.id) : null;
+  return { leader, segment };
+}
+
 export async function generateMetadata({ params }: {
   params: Promise<{ slug: string; segmentId: string }>;
 }): Promise<Metadata> {
   const { slug, segmentId } = await params;
-  const [leader, segment] = await Promise.all([
-    getLeaderBySlug(slug),
-    getSegmentById(segmentId),
-  ]);
+  const { leader, segment } = await loadSharedClip(slug, segmentId);
   if (!leader || !segment || !segment.mux_playback_id) return {};
 
   const pullQuote = extractPullQuote(segment.text);
@@ -46,10 +50,7 @@ export default async function StandaloneClipPage({ params }: {
   params: Promise<{ slug: string; segmentId: string }>;
 }) {
   const { slug, segmentId } = await params;
-  const [leader, segment] = await Promise.all([
-    getLeaderBySlug(slug),
-    getSegmentById(segmentId),
-  ]);
+  const { leader, segment } = await loadSharedClip(slug, segmentId);
 
   if (!leader || !segment || !segment.mux_playback_id) notFound();
 

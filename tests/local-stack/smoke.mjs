@@ -206,6 +206,29 @@ check('site', 'no page carries withheld or private content, in the page or its d
   }
 });
 
+// A clip's share page is open to anyone with its address, so it follows the public rules too.
+check('site', "a clip's share page shows a public clip under its own leader and nothing else", async () => {
+  const leaders = await rows('cincy_voices_leaders?visibility=eq.public&select=id,slug');
+  const slugOf = id => leaders.find(l => l.id === id)?.slug;
+  const playable = await rows('cincy_voices_segments?visibility=eq.public&mux_playback_id=not.is.null&clip_quality_score=gte.5&select=id,leader_id,usage_rights');
+  const withheld = playable.filter(s => s.usage_rights === 'withheld' && slugOf(s.leader_id));
+  const shown = playable.filter(s => s.usage_rights !== 'withheld' && slugOf(s.leader_id));
+  expect(withheld.length > 0, 'no withheld clip that would otherwise have a share page');
+  expect(shown.length > 0, 'no public clip with a share page');
+
+  for (const clip of withheld) {
+    for (const leader of leaders) await notFound(`/vault/${leader.slug}/clip/${clip.id}`);
+  }
+  const clip = shown[0];
+  const own = slugOf(clip.leader_id);
+  const html = await ok(`/vault/${own}/clip/${clip.id}`);
+  for (const marker of MARKERS) expect(!html.includes(marker), `the share page contains ${marker}`);
+  const other = leaders.find(l => l.id !== clip.leader_id);
+  expect(other, 'a second public leader is needed for this check');
+  await notFound(`/vault/${other.slug}/clip/${clip.id}`);
+  await notFound(`/vault/${own}/clip/not-a-clip-id`);
+});
+
 check('site', 'the 2025 page lists the 2025 leaders and invites future participants', async () => {
   const html = await ok('/2025');
   expect(linksTo(html, '/leaders/sample-2025-only') && linksTo(html, '/leaders/sample-returning'), 'a 2025 leader is missing');

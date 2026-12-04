@@ -632,13 +632,18 @@ export async function getLeaderSources(leaderId: string): Promise<VaultSource[]>
   return (sources ?? []) as VaultSource[];
 }
 
-export async function getSegmentById(segmentId: string): Promise<VaultSegment | null> {
+// One 2025 clip for its share page. That page is open to anyone with the address, so it
+// follows the rule every public read follows: never a withheld clip. The clip must also
+// belong to the leader the address names, so nobody's clip shows under another name.
+export async function getSegmentById(segmentId: string, leaderId: string): Promise<VaultSegment | null> {
   const { data: segment } = await supabase
     .from('cincy_voices_segments')
     .select('*')
     .eq('id', segmentId)
+    .eq('leader_id', leaderId)
     .not('mux_playback_id', 'is', null)
     .neq('source_id', LIVE_STREAM_SOURCE_ID)
+    .neq('usage_rights', WITHHELD)
     .gte('clip_quality_score', 5)
     .single();
 

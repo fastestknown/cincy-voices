@@ -277,3 +277,11 @@ test('the clip check asks for IDs in parts and logs a part that fails', () => {
   // 36 characters and a separator per ID: 100 of them stay far below any address limit.
   assert.ok(size >= 1 && size <= 150, `ID_BATCH is ${size}`);
 });
+
+test('the share page reads one clip only under its own leader and never a withheld one', () => {
+  const body = queries.split('export async function getSegmentById(')[1].split('\nexport ')[0];
+  assert.ok(body.startsWith('segmentId: string, leaderId: string)'));
+  assert.ok(body.includes(".eq('leader_id', leaderId)"));
+  assert.ok(body.includes(".neq('usage_rights', WITHHELD)"));
+});
+
