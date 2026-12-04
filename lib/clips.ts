@@ -143,3 +143,25 @@ export function visibleQuotes<T extends { segment_id?: string | null }>(
 ): T[] {
   return quotes.filter(quote => !quote.segment_id || showableSegmentIds.has(quote.segment_id));
 }
+
+// A leader's lead quote and hover clip are taken from their lead clip. When that clip is
+// withheld, or can no longer be read with the public key, both go with it, like any other
+// quote taken from it. A leader with no lead clip set keeps them: there is nothing to check.
+export function hideWithheldLead<
+  T extends { hero_segment_id?: string | null; hero_quote?: string | null; micro_clip_url?: string | null }
+>(leaders: T[], showableSegmentIds: Set<string>): T[] {
+  return leaders.map(leader =>
+    !leader.hero_segment_id || showableSegmentIds.has(leader.hero_segment_id)
+      ? leader
+      : { ...leader, hero_quote: null, micro_clip_url: null }
+  );
+}
+
+// Splits a list into parts of at most `size`. A request that names many IDs is sent in parts,
+// so its address stays short however long the list grows.
+export function inBatches<T>(items: T[], size: number): T[][] {
+  if (!Number.isInteger(size) || size < 1) throw new RangeError('inBatches: size must be a whole number above zero');
+  const parts: T[][] = [];
+  for (let start = 0; start < items.length; start += size) parts.push(items.slice(start, start + size));
+  return parts;
+}

@@ -7,6 +7,8 @@ import {
   clipFromSegment,
   clipsFromSources,
   groupClipsByYear,
+  hideWithheldLead,
+  inBatches,
   leaderYears,
   mergeClipStats,
   mergeTopicCounts,
@@ -231,4 +233,47 @@ test('every public read of quotes that returns text passes through the quote rul
   // Topic cards, profile quotes, topic threads, the homepage ticker, and two reads for the count.
   assert.equal(reads, 6);
   assert.equal(publicPart.split('visibleQuotes(').length - 1, 5);
+});
+
+test('the lead quote and hover clip go when the lead clip is withheld or unreadable', () => {
+  const leaders = [
+    { id: 'a', hero_segment_id: 'seg-ok', hero_quote: 'Shown.', micro_clip_url: 'https://example.test/a.mp4' },
+    { id: 'b', hero_segment_id: 'seg-withheld', hero_quote: 'Hidden.', micro_clip_url: 'https://example.test/b.mp4' },
+    { id: 'c', hero_segment_id: null, hero_quote: 'No lead clip to check against.', micro_clip_url: null },
+  ];
+  const out = hideWithheldLead(leaders, new Set(['seg-ok']));
+  assert.deepEqual(out.map(leader => leader.hero_quote), ['Shown.', null, 'No lead clip to check against.']);
+  assert.deepEqual(out.map(leader => leader.micro_clip_url), ['https://example.test/a.mp4', null, null]);
+  // The rest of the row is kept, and the rows passed in are not changed.
+  assert.equal(out[1].id, 'b');
+  assert.equal(out[1].hero_segment_id, 'seg-withheld');
+  assert.equal(leaders[1].hero_quote, 'Hidden.');
+  // A failed check gives an empty set, which hides every lead quote that has a clip.
+  assert.deepEqual(hideWithheldLead(leaders, new Set()).map(leader => leader.hero_quote), [null, null, 'No lead clip to check against.']);
+});
+
+test('a long list of IDs is split into parts', () => {
+  assert.deepEqual(inBatches([], 3), []);
+  assert.deepEqual(inBatches([1, 2, 3, 4, 5, 6, 7], 3), [[1, 2, 3], [4, 5, 6], [7]]);
+  assert.deepEqual(inBatches([1, 2], 5), [[1, 2]]);
+  assert.throws(() => inBatches([1], 0), RangeError);
+  assert.throws(() => inBatches([1], 1.5), RangeError);
+});
+
+test('every leader read that returns a whole row applies the lead clip rule', () => {
+  const reads = queries.split('.select(PUBLIC_LEADER_COLUMNS)').length - 1;
+  assert.equal(reads, 6);
+  // One call per read. The helper's own definition has a type parameter, so it does not match.
+  assert.equal(queries.split('withShowableLead(').length - 1, reads);
+  assert.ok(queries.includes('async function withShowableLead<'));
+});
+
+test('the clip check asks for IDs in parts and logs a part that fails', () => {
+  const body = queries.split('async function getShowableSegmentIds(')[1].split('\nasync function ')[0];
+  assert.ok(body.includes('inBatches(ids, ID_BATCH)'));
+  assert.ok(body.includes(".neq('usage_rights', WITHHELD)"));
+  assert.ok(body.includes('console.error('));
+  const size = Number(/const ID_BATCH = (\d+);/.exec(queries)?.[1]);
+  // 36 characters and a separator per ID: 100 of them stay far below any address limit.
+  assert.ok(size >= 1 && size <= 150, `ID_BATCH is ${size}`);
 });

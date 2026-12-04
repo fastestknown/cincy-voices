@@ -4,6 +4,8 @@ import {
   PUBLIC_CLIP_COLUMNS,
   clipFromPublicRow,
   clipsFromSources,
+  hideWithheldLead,
+  inBatches,
   leaderYears,
   mergeClipStats,
   mergeTopicCounts,
@@ -44,30 +46,56 @@ export async function hasPublic2026(): Promise<boolean> {
   return (await getPublicClipRows()).length > 0;
 }
 
+// The IDs go in the request address, so they are asked for in parts of this size.
+const ID_BATCH = 100;
+
 // Of the given clips, the ones the public key can read and that are not withheld.
-// If the read fails the set is empty, so quotes taken from clips stay hidden.
+// A part of the read that fails is logged and adds nothing to the set, so quotes taken
+// from those clips stay hidden.
 async function getShowableSegmentIds(segmentIds: (string | null | undefined)[]): Promise<Set<string>> {
   const ids = Array.from(new Set(segmentIds.filter((id): id is string => Boolean(id))));
   if (!ids.length) return new Set();
 
-  const { data } = await supabase
-    .from('cincy_voices_segments')
-    .select('id')
-    .in('id', ids)
-    .neq('usage_rights', WITHHELD);
+  const answers = await Promise.all(
+    inBatches(ids, ID_BATCH).map(batch =>
+      supabase
+        .from('cincy_voices_segments')
+        .select('id')
+        .in('id', batch)
+        .neq('usage_rights', WITHHELD)
+    )
+  );
 
-  return new Set((data ?? []).map(s => s.id as string));
+  const showable = new Set<string>();
+  for (const { data, error } of answers) {
+    if (error) {
+      console.error('Could not check which clips may be shown:', error.message);
+      continue;
+    }
+    for (const row of data ?? []) showable.add(row.id as string);
+  }
+  return showable;
+}
+
+// Leader rows as the site may show them: the lead quote and hover clip are dropped when
+// the lead clip they came from is withheld or no longer readable.
+async function withShowableLead<T extends Pick<Leader, 'hero_segment_id' | 'hero_quote' | 'micro_clip_url'>>(
+  leaders: T[]
+): Promise<T[]> {
+  if (!leaders.length) return leaders;
+  return hideWithheldLead(leaders, await getShowableSegmentIds(leaders.map(leader => leader.hero_segment_id)));
 }
 
 // ── Homepage ──────────────────────────────────────────
 
 export async function getLeadersWithTopics(): Promise<LeaderWithTopics[]> {
-  const { data: leaders } = await supabase
+  const { data } = await supabase
     .from('cincy_voices_leaders')
     .select(PUBLIC_LEADER_COLUMNS)
     .order('name');
 
-  if (!leaders?.length) return [];
+  if (!data?.length) return [];
+  const leaders = await withShowableLead(data as Leader[]);
 
   // Get each leader's topic threads via thread_items
   const { data: threadItems } = await supabase
@@ -150,7 +178,8 @@ export async function getLeaderBySlug(slug: string): Promise<Leader | null> {
     .eq('slug', slug)
     .single();
 
-  return data;
+  if (!data) return null;
+  return (await withShowableLead([data as Leader]))[0];
 }
 
 export async function getLeaderSegments(leaderId: string): Promise<Segment[]> {
@@ -210,10 +239,11 @@ export async function getRelatedLeaders(leaderId: string): Promise<{ leader: Lea
 
   const uniqueLeaderIds = Array.from(new Set(coParticipants.map(cp => cp.leader_id)));
 
-  const { data: leaders } = await supabase
+  const { data: leaderRows } = await supabase
     .from('cincy_voices_leaders')
     .select(PUBLIC_LEADER_COLUMNS)
     .in('id', uniqueLeaderIds);
+  const leaders = await withShowableLead((leaderRows ?? []) as Leader[]);
 
   const { data: sources } = await supabase
     .from('cincy_voices_sources')
@@ -222,7 +252,7 @@ export async function getRelatedLeaders(leaderId: string): Promise<{ leader: Lea
 
   const sourceMap = new Map(sources?.map(s => [s.id, s.title]) ?? []);
 
-  return (leaders ?? []).map(leader => {
+  return leaders.map(leader => {
     const sharedSourceId = coParticipants.find(cp => cp.leader_id === leader.id)?.source_id;
     return {
       leader,
@@ -310,7 +340,7 @@ export async function getThreadItems(topicId: string): Promise<ThreadItemWithCon
   const quoteIds = items.filter(i => i.quote_id).map(i => i.quote_id!);
   const leaderIds = Array.from(new Set(items.map(i => i.leader_id)));
 
-  const [segments, quotes, leaders] = await Promise.all([
+  const [segments, quotes, leaderRows] = await Promise.all([
     segmentIds.length ? supabase.from('cincy_voices_segments').select('*').in('id', segmentIds).neq('usage_rights', WITHHELD).gte('clip_quality_score', 5).then(r => r.data ?? []) : [],
     quoteIds.length ? supabase.from('cincy_voices_quotes').select('*').in('id', quoteIds).then(r => r.data ?? []) : [],
     supabase.from('cincy_voices_leaders').select(PUBLIC_LEADER_COLUMNS).in('id', leaderIds).then(r => r.data ?? []),
@@ -324,7 +354,8 @@ export async function getThreadItems(topicId: string): Promise<ThreadItemWithCon
 
   const segMap = new Map((segments as Segment[]).map(s => [s.id, s]));
   const quoteMap = new Map(shownQuotes.map(q => [q.id, q]));
-  const leaderMap = new Map((leaders as Leader[]).map(l => [l.id, l]));
+  const leaders = await withShowableLead(leaderRows as Leader[]);
+  const leaderMap = new Map(leaders.map(l => [l.id, l]));
 
   return items
     .filter(item => {
@@ -364,7 +395,7 @@ export async function getTopicLeaders(topicId: string): Promise<Leader[]> {
     .in('id', uniqueIds)
     .order('name');
 
-  return leaders ?? [];
+  return withShowableLead((leaders ?? []) as Leader[]);
 }
 
 // 2026 clips filed under a topic, each with its leader. Shown after the 2025 conversation.
@@ -372,12 +403,13 @@ export async function getTopicPublicClips(topicId: string): Promise<{ clip: Clip
   const rows = (await getPublicClipRows()).filter(row => row.topic_id === topicId);
   if (!rows.length) return [];
 
-  const { data: leaders } = await supabase
+  const { data: leaderRows } = await supabase
     .from('cincy_voices_leaders')
     .select(PUBLIC_LEADER_COLUMNS)
     .in('id', Array.from(new Set(rows.map(row => row.leader_id))));
+  const leaders = await withShowableLead((leaderRows ?? []) as Leader[]);
 
-  const leaderMap = new Map(((leaders ?? []) as Leader[]).map(l => [l.id, l]));
+  const leaderMap = new Map(leaders.map(l => [l.id, l]));
 
   return rows.flatMap(row => {
     const leader = leaderMap.get(row.leader_id);

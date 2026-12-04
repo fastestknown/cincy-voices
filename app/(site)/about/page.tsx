@@ -8,11 +8,12 @@ import { ABOUT_COPY } from '@/lib/site-copy';
 
 export const revalidate = 3600;
 
-// The description counts leaders across both years once a 2026 leader is public.
+// The description counts leaders across both years once a 2026 leader is public. If the
+// count cannot be read it is zero, and the page keeps the wording it has always had
+// rather than print "0 leaders".
 export async function generateMetadata(): Promise<Metadata> {
-  const description = (await hasPublic2026())
-    ? ABOUT_COPY.metaDescription.multi((await getGlobalStats()).leaders)
-    : ABOUT_COPY.metaDescription.first;
+  const count = (await hasPublic2026()) ? (await getGlobalStats()).leaders : 0;
+  const description = count > 0 ? ABOUT_COPY.metaDescription.multi(count) : ABOUT_COPY.metaDescription.first;
 
   return { title: 'About', description };
 }
@@ -24,9 +25,10 @@ export default async function AboutPage() {
     hasPublic2026(),
   ]);
 
-  // 'first' is the wording the page has always had. 'multi' is used once a 2026 leader is public.
-  const classSize = has2026 ? 'multi' : 'first';
-  const heading = has2026 ? ABOUT_COPY.heading.multi(stats.leaders) : ABOUT_COPY.heading.first;
+  // 'first' is the wording the page has always had. 'multi' is used once a 2026 leader is
+  // public, and only with a real count: a count that could not be read comes back as zero.
+  const classSize = has2026 && stats.leaders > 0 ? 'multi' : 'first';
+  const heading = classSize === 'multi' ? ABOUT_COPY.heading.multi(stats.leaders) : ABOUT_COPY.heading.first;
   const gathering = ABOUT_COPY.gathering[classSize];
 
   const facesDouble = [...leaders, ...leaders];
