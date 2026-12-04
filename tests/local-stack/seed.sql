@@ -238,8 +238,10 @@ INSERT INTO public.cincy_voices_thread_items (id, topic_id, segment_id, quote_id
 -- ── 2026 content (full seed only) ────────────────────────────────────────────
 -- The publish order the migration enforces: a ledger row first, then the public clip row with
 -- the same clip ID, leader ID and video ID. Both inserts read the same seed_clips line, so the
--- two rows cannot drift apart. Dates are fixed and satisfy every ledger check: delivery notice
--- before window end, window end and approval both before publication.
+-- two rows cannot drift apart. Each ledger row carries the fingerprint of the clip it covers,
+-- worked out by the migration's own function, and the clip guard checks the public row against
+-- it. Notice, window and approval dates are fixed and lie in the past. The publication time is
+-- the database clock at load: the ledger guard sets it and takes no value from the caller.
 \if :seed_2026
 
 CREATE TEMP TABLE seed_clips (
@@ -310,29 +312,35 @@ INSERT INTO seed_clips VALUES
 -- 1. Ledger rows for the clips.
 INSERT INTO public.cincy_voices_publication_ledger
   (id, item_kind, leader_id, participant_id, on_camera_participant_ids, format_id, review_version,
-   mux_asset_id, mux_playback_id, public_clip_id, permission_basis, consent_id,
+   mux_asset_id, mux_playback_id, public_clip_id, content_sha256, permission_basis, consent_id,
    delivery_notice_at, delivery_message_ref, window_closed_at, evidence,
-   packet_id, approved_by, approved_at, published_at, published_by)
+   packet_id, approved_by, approved_at, published_by)
 SELECT c.ledger_id, 'clip', c.leader_id, c.participant, c.on_camera, 'localtest-format-' || c.n, 'v1',
-       'localtest-asset-' || c.n, c.playback_id, c.clip_id, 'participant_release', c.consent_id,
+       'localtest-asset-' || c.n, c.playback_id, c.clip_id,
+       public.cincy_voices_public_clip_fingerprint(
+         'localtest-format-' || c.n, 'v1', 2026, c.kind, c.title, c.transcript, c.duration_ms, t.id),
+       'participant_release', c.consent_id,
        TIMESTAMPTZ '2026-10-19 14:00:00+00', 'localtest-message-' || c.n, TIMESTAMPTZ '2026-11-02 14:00:00+00',
        '{"synthetic": true, "seed": "tests/local-stack/seed.sql"}'::jsonb,
        'localtest-packet-2026-01', 'Sample Approver', TIMESTAMPTZ '2026-11-09 16:00:00+00',
-       TIMESTAMPTZ '2026-11-10 15:00:00+00', 'local stack seed'
+       'local stack seed'
   FROM seed_clips c
+  JOIN public.cincy_voices_topics t ON t.slug = c.topic_slug
  ORDER BY c.n;
 
 -- 2. Ledger rows for the two headshots. Each leader gets the file named after its own number.
+--    The fingerprint is the SHA-256 of the placeholder picture up.sh uploads under both names.
 INSERT INTO public.cincy_voices_publication_ledger
   (id, item_kind, leader_id, participant_id, on_camera_participant_ids, headshot_path, source_deliverable_id,
-   permission_basis, consent_id, delivery_notice_at, delivery_message_ref, window_closed_at, evidence,
-   packet_id, approved_by, approved_at, published_at, published_by)
+   content_sha256, permission_basis, consent_id, delivery_notice_at, delivery_message_ref, window_closed_at,
+   evidence, packet_id, approved_by, approved_at, published_by)
 SELECT h.ledger_id, 'headshot', h.leader_id, h.participant, ARRAY[h.participant], h.headshot_path, h.deliverable_id,
+       '7aa0ad4262faa7128fc618981f4c7cb7d9880cfe5bed2fdf27eb30e30e44ca55',
        'participant_release', h.consent_id,
        TIMESTAMPTZ '2026-10-19 14:00:00+00', 'localtest-message-headshot-' || h.leader_n, TIMESTAMPTZ '2026-11-02 14:00:00+00',
        '{"synthetic": true, "seed": "tests/local-stack/seed.sql"}'::jsonb,
        'localtest-packet-2026-01', 'Sample Approver', TIMESTAMPTZ '2026-11-09 16:00:00+00',
-       TIMESTAMPTZ '2026-11-10 15:00:00+00', 'local stack seed'
+       'local stack seed'
   FROM (VALUES
     (3, '1edc0000-0000-4000-8000-000000000011'::uuid, '1ead0000-0000-4000-8000-000000000003'::uuid,
      '9a470000-0000-4000-8000-000000000003'::uuid, 'c05e0000-0000-4000-8000-000000000003'::uuid,
