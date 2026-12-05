@@ -220,7 +220,7 @@ test('decisions turns the downloaded choices into a decisions file and reads the
   const saved = readJson(path.join(s.dir, `${id}.json`));
   const choicesFile = path.join(s.root, 'downloaded-choices.json');
   fs.writeFileSync(choicesFile, JSON.stringify(approveEverything(saved, {
-    [`clip:${N4}`]: { decision: 'hold', decided_at: '2026-12-01T12:30:00Z', notes: 'Not this one.', feedback_read: false },
+    [`clip:${N4}`]: { decision: 'hold', decided_at: '2026-12-01T12:30:00Z', notes: 'Not this one.' },
   })));
   const later = { ...s.opts, now: '2026-12-01T13:30:00Z' };
   const lines = await run(t, ['decisions', '--batch', BATCH, '--packet', id, '--choices', choicesFile, '--approved-by', 'Sample Approver'], later);

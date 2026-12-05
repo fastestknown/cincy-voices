@@ -20,8 +20,8 @@
 //     content_sha256 is the clip fingerprint (fingerprint.mjs): the value the publisher writes to
 //     the ledger and the database checks again. A person's covers the profile exactly as it would
 //     be written. A headshot's covers the chosen file and the bytes of it that were shown.
-//   - The page exports choices only: per item a decision, its time, notes and the feedback tick.
-//     The reader takes `seen` from the saved packet, never from the page.
+//   - The page exports choices only: per item a decision, its time and notes. The reader takes
+//     `seen` from the saved packet, never from the page.
 //   - The reader works out each decided item's content hash again from the data as it stands
 //     now. Any difference marks that decision stale, and evaluate() treats a stale decision as no
 //     approval. So a title, topic, version or transcript changed after the packet was built voids
@@ -354,25 +354,6 @@ function clock(ms) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
-// Who allowed this, in words. A person going public without a signed release is told apart.
-function permissionOf(item, snap) {
-  const basis = item.basis?.permission_basis ?? null;
-  if (basis === 'participant_release') {
-    const row = snap.releases.find((release) => release.consent_id === item.basis.consent_id) ?? null;
-    return { basis, signed_release: true, words: row ? `Signed the participant release (${row.document_version}) on ${day(row.signed_at)}.` : 'Signed the participant release.' };
-  }
-  if (basis === 'written_exception') {
-    return { basis, signed_release: false, words: `A written exception is on record (${item.basis.exception_reference}). No current signed release.` };
-  }
-  if (basis === 'signup_consent') {
-    const words = snap.releases.length > 0
-      ? 'Consent given at sign-up. Their signed release is an older version or leaves a grant out, so it is not the basis.'
-      : 'Consent given at sign-up. Nothing signed is on file.';
-    return { basis, signed_release: false, words };
-  }
-  return { basis: null, signed_release: false, words: 'No permission basis is recorded.' };
-}
-
 const warningsOf = (item) => item.warnings.map((code) => ({ code, text: item.warning_details[code] ?? WARNINGS[code] ?? code }));
 const reasonsOf = (item, skip = []) => item.reasons.filter((code) => !skip.includes(code)).map((code) => ({ code, text: item.details[code] ?? code }));
 
@@ -573,8 +554,6 @@ function personModel(ix, entry, person, shot, shotNote, clips) {
     portal_name: snap.name,
     new_to_site: item.new_to_site,
     publish_under: item.publish_under,
-    permission: permissionOf(item, snap),
-    delivery: { notice_at: item.basis.delivery_notice_at, window_closed_at: item.basis.window_closed_at },
     profile: {
       current,
       proposed: {
@@ -641,11 +620,10 @@ function clipModel(ix, entry, clip, preview, topicOf, personContent) {
       finishing: snapClip.labels.finishing,
     },
     on_camera: item.public_kind === 'group' && Array.isArray(item.on_camera) ? item.on_camera.map((id) => ({ participant_id: id, name: nameOf(id) })) : null,
-    others: Array.isArray(item.others) ? item.others.map((other) => ({ label: other.label, cleared: other.cleared })) : [],
+    others: Array.isArray(item.others) ? item.others.map((other) => ({ label: other.label })) : [],
     transcript: clip.transcript,
     feedback: { current: feedback, earlier: item.feedback.earlier, sha256: item.feedback.sha256 },
     warnings: warningsOf(item),
-    window_closed_at: item.window_closed_at,
     lead_quote_source: personContent.lead_quote !== null && personContent.lead_quote.format_id === item.format_id,
     preview,
     content_sha256: clip.content_sha256,
@@ -709,7 +687,6 @@ fieldset.decide label { margin-right: 16px; cursor: pointer; white-space: nowrap
 fieldset.decide .hint { color: var(--muted); font-size: 12px; white-space: normal; }
 fieldset.decide textarea { display: block; width: 100%; min-height: 36px; margin-top: 6px; font: inherit; font-size: 14px; }
 fieldset.decide button { font-size: 12px; }
-fieldset.decide .warn { color: #8a4b00; font-size: 13px; margin: 4px 0 0; }
 fieldset.decide[data-state="approve"] { background: var(--ok); }
 fieldset.decide[data-state="hold"] { background: var(--hold); }
 fieldset.decide[data-state="confidential"] { background: var(--stop); }
@@ -749,11 +726,6 @@ const PAGE_SCRIPT = `
         var e = entry(id); e.decision = radio.value; e.decided_at = new Date().toISOString(); save();
       });
     });
-    var tick = box.querySelector('input.feedback-read');
-    if (tick) {
-      tick.checked = saved.feedback_read === true;
-      tick.addEventListener('change', function () { entry(id).feedback_read = tick.checked; save(); });
-    }
     var notes = box.querySelector('textarea.notes');
     if (notes) {
       notes.value = saved.notes || '';
@@ -774,8 +746,7 @@ const PAGE_SCRIPT = `
       var saved = state[id] || {};
       var decision = saved.decision || null;
       var out = { decision: decision, decided_at: decision ? saved.decided_at : null, notes: String(saved.notes || '').trim() };
-      if (item.item_kind === 'clip') out.feedback_read = saved.feedback_read === true;
-      if (decision === null && out.notes === '' && !out.feedback_read) return;
+      if (decision === null && out.notes === '') return;
       choices[id] = out;
     });
     return {
@@ -797,8 +768,6 @@ const PAGE_SCRIPT = `
       tally.total += 1; if (saved.decision) tally.decided += 1;
       if (!box) return;
       box.setAttribute('data-state', saved.decision || 'none');
-      var warn = box.querySelector('.warn');
-      if (warn) warn.classList.toggle('hidden', !(item.has_feedback && saved.decision === 'approve' && saved.feedback_read !== true));
     });
     document.getElementById('decided-count').textContent = decided + ' of ' + data.items.length + ' decided';
     document.querySelectorAll('[data-person-status]').forEach(function (span) {
@@ -856,7 +825,7 @@ const PAGE_SCRIPT = `
 })();
 `;
 
-function decideBox(itemId, kind, label, counter, { feedback = false } = {}) {
+function decideBox(itemId, kind, label, counter) {
   const name = `d${counter}`;
   const option = (value, text, hint = '') => `<label><input type="radio" name="${name}" value="${value}"> ${escapeHtml(text)}${hint ? ` <span class="hint">${escapeHtml(hint)}</span>` : ''}</label>`;
   const options = ALLOWED_DECISIONS[kind].map((value) => {
@@ -868,7 +837,6 @@ function decideBox(itemId, kind, label, counter, { feedback = false } = {}) {
 <legend>${escapeHtml(label)}</legend>
 ${options.join('\n')}
 <button type="button" class="clear">Clear</button>
-${feedback ? '<div><label><input type="checkbox" class="feedback-read"> I have read their feedback on this version</label></div><p class="warn hidden">Tick the feedback box too, or this clip will not publish.</p>' : ''}
 <textarea class="notes" maxlength="${NOTES_MAX}" placeholder="Notes (optional)"></textarea>
 </fieldset>`;
 }
@@ -911,7 +879,7 @@ function clipCard(clip, counter) {
   if (clip.portal_title) facts.push(`portal title: ${clip.portal_title}`);
   const labels = Object.entries(clip.labels).filter(([, value]) => value).map(([key, value]) => `${key.replace(/_/g, ' ')}: ${value}`);
   const camera = clip.on_camera
-    ? `<p class="small">On camera: ${escapeHtml(clip.on_camera.map((person) => person.name).join(', '))}${clip.others.length ? `; also ${escapeHtml(clip.others.map((other) => `${other.label}${other.cleared ? '' : ' (not cleared)'}`).join(', '))}` : ''}</p>`
+    ? `<p class="small">On camera: ${escapeHtml(clip.on_camera.map((person) => person.name).join(', '))}${clip.others.length ? `; also ${escapeHtml(clip.others.map((other) => other.label).join(', '))}` : ''}</p>`
     : '';
   const notes = clip.feedback.current.map((row) => {
     const range = row.in_ms !== null || row.out_ms !== null ? ` at ${clock(row.in_ms ?? 0)}${row.out_ms !== null ? ` to ${clock(row.out_ms)}` : ''}` : '';
@@ -935,7 +903,7 @@ ${camera}
 ${listBox('Worth knowing', clip.warnings.map((warning) => warning.text))}
 <details class="transcript"><summary>Transcript</summary><p>${escapeHtml(clip.transcript)}</p></details>
 ${feedback}${earlier}
-${decideBox(clip.item_id, 'clip', `Decision on "${clip.title}"`, counter, { feedback: clip.feedback.current.length > 0 })}
+${decideBox(clip.item_id, 'clip', `Decision on "${clip.title}"`, counter)}
 </div>
 </article>`;
 }
@@ -949,13 +917,8 @@ function personSection(person, counter, images) {
     ? `<h3>Headshot</h3><div class="headshot">${isObject(image) ? `<img alt="Headshot of ${escapeHtml(person.leader_name)}" src="data:${escapeHtml(image.mime)};base64,${escapeHtml(image.base64)}">` : '<p class="small">The image is not embedded.</p>'}<div><p class="small">${person.headshot.use_retouched ? 'Retouched version' : 'Original version'}${person.new_to_site ? '. Someone new to the site needs an approved headshot.' : ''}</p>${listBox('Worth knowing', person.headshot.warnings.map((warning) => warning.text))}${decideBox(person.headshot.item_id, 'headshot', `Decision on the headshot of ${person.leader_name}`, counter.next())}</div></div>`
     : `<h3>Headshot</h3><p class="small">${escapeHtml(person.headshot_note ?? 'None chosen. Their current picture on the site stays.')}</p>`;
   return `<section class="person" id="${escapeHtml(person.item_id)}">
-<h2>${escapeHtml(person.leader_name)}</h2><span class="badge">${escapeHtml(where)}</span>${person.permission.signed_release ? '' : '<span class="badge attention">No signed release</span>'}
-<dl class="facts">
-<dt>Permission</dt><dd>${escapeHtml(person.permission.words)}</dd>
-<dt>Delivery notice</dt><dd>${escapeHtml(day(person.delivery.notice_at))}</dd>
-<dt>Review window closed</dt><dd>${escapeHtml(when(person.delivery.window_closed_at))}</dd>
-${person.portal_name !== person.leader_name ? `<dt>Name in the portal</dt><dd>${escapeHtml(person.portal_name)}</dd>` : ''}
-</dl>
+<h2>${escapeHtml(person.leader_name)}</h2><span class="badge">${escapeHtml(where)}</span>
+${person.portal_name !== person.leader_name ? `<dl class="facts"><dt>Name in the portal</dt><dd>${escapeHtml(person.portal_name)}</dd></dl>` : ''}
 ${listBox('Worth knowing', person.warnings.map((warning) => warning.text))}
 <h3>Profile</h3>
 ${profileTable(person)}
@@ -991,8 +954,6 @@ export function renderPacketHtml(packet, { images = {}, hlsScript } = {}) {
       item_id: item.item_id,
       item_kind: item.item_kind,
       participant_id: item.participant_id,
-      has_feedback: item.item_kind === 'clip'
-        && packet.people.some((person) => person.clips.some((clip) => clip.item_id === item.item_id && clip.feedback.current.length > 0)),
     })),
   };
   const nav = packet.people
@@ -1018,7 +979,7 @@ export function renderPacketHtml(packet, { images = {}, hlsScript } = {}) {
 <header>
 <h1>Cincy Voices 2026: review packet</h1>
 <p class="meta">${escapeHtml(packet.packet_id)} · batch ${escapeHtml(packet.batch_id)} · built ${escapeHtml(when(packet.created_at))} · previews work until ${escapeHtml(when(packet.previews_expire_at))}</p>
-<p>Nothing on this page is public, and nothing is published from it. For each person, read the profile and watch the proposed clips, then approve, hold, or mark a clip confidential to a client. Approving a clip says nothing in it is confidential to a client. Clips you can swap in are listed under each person's proposed ones. Your choices are kept in this browser as you go. When you are done, use <strong>Download choices</strong> at the bottom and tell Claude, or copy the text there into the chat.</p>
+<p>Nothing on this page is public, and nothing is published from it. You cleared all of this content for release on Dec 5, 2026, so neither a signed release nor anyone else's approval is needed. What is listed under <strong>Worth knowing</strong> is for your information and holds nothing back. For each person, read the profile and watch the proposed clips, then approve, hold, or mark a clip confidential to a client. Approving a clip says nothing in it is confidential to a client. Clips you can swap in are listed under each person's proposed ones. Your choices are kept in this browser as you go. When you are done, use <strong>Download choices</strong> at the bottom and tell Claude, or copy the text there into the chat.</p>
 ${listBox('About this batch', notes)}
 <nav aria-label="People in this packet"><ul class="index">${nav}</ul></nav>
 </header>
@@ -1047,8 +1008,7 @@ ${waiting}
 //   { "kind": "cv-public-2026-packet-choices", "schema_version": 1,
 //     "packet_id": "...", "packet_sha256": "<64 hex>", "exported_at": "...",
 //     "choices": { "<item id>": { "decision": "approve" | "hold" | "confidential" | null,
-//                                 "decided_at": "<timestamp>" | null, "notes": "...",
-//                                 "feedback_read": true } } }      (feedback_read on clips only)
+//                                 "decided_at": "<timestamp>" | null, "notes": "..." } } }
 //
 // Never throws. Errors name the item and the field, never the notes.
 export function parseChoices(value, packet) {
@@ -1081,7 +1041,7 @@ export function parseChoices(value, packet) {
       errors.push(`${where}: not an object`);
       continue;
     }
-    const allowedFields = split.kind === 'clip' ? ['decision', 'decided_at', 'notes', 'feedback_read'] : ['decision', 'decided_at', 'notes'];
+    const allowedFields = ['decision', 'decided_at', 'notes'];
     for (const key of Object.keys(choice)) if (!allowedFields.includes(key)) errors.push(`${where}: unknown field ${/^[a-z_]{1,40}$/.test(key) ? key : '(unusual key)'}`);
     for (const key of allowedFields) if (!Object.hasOwn(choice, key)) errors.push(`${where}: ${key} is missing`);
     if (!(choice.decision === null || ALLOWED_DECISIONS[split.kind].includes(choice.decision))) {
@@ -1091,7 +1051,6 @@ export function parseChoices(value, packet) {
       errors.push(`${where}: decided_at must be a timestamp with a zone when there is a decision, and null when there is none`);
     }
     if (typeof choice.notes !== 'string' || choice.notes.length > NOTES_MAX) errors.push(`${where}: notes must be text of at most ${NOTES_MAX} characters`);
-    if (split.kind === 'clip' && typeof choice.feedback_read !== 'boolean') errors.push(`${where}: feedback_read must be true or false`);
   }
   return { ok: errors.length === 0, errors };
 }
@@ -1189,7 +1148,7 @@ export function decisionsFromChoices({ packet, choices, current, approvedBy, now
     const described = factsOf(packet, item.item_id);
     if (!choice || choice.decision === null) {
       report.undecided.push({ item_id: item.item_id, label: described.label });
-      if (choice && (choice.notes.trim() !== '' || choice.feedback_read === true)) report.notes_only.push({ item_id: item.item_id, label: described.label, notes: choice.notes.trim() });
+      if (choice && choice.notes.trim() !== '') report.notes_only.push({ item_id: item.item_id, label: described.label, notes: choice.notes.trim() });
       continue;
     }
     if (Date.parse(choice.decided_at) > nowMs + CLOCK_SKEW_ALLOWED_MS) throw refuse(`decisionsFromChoices: the decision on ${described.label} is dated in the future`);
@@ -1201,7 +1160,6 @@ export function decisionsFromChoices({ packet, choices, current, approvedBy, now
 
     const seen = described.kind === 'clip' ? described.clip.seen : described.kind === 'headshot' ? described.person.headshot.seen : described.person.seen;
     const entry = { decision: choice.decision, decided_at: choice.decided_at, seen: { ...seen } };
-    if (described.kind === 'clip') entry.feedback_read = choice.feedback_read;
     if (choice.notes.trim() !== '') entry.notes = choice.notes.trim();
     if (staleWhy) {
       entry.stale = true;
@@ -1225,12 +1183,6 @@ export function decisionsFromChoices({ packet, choices, current, approvedBy, now
       if (person.new_to_site && person.headshot && decisionOf(person.headshot.item_id) !== 'approve') report.warnings.push(`${person.leader_name}: someone new to the site needs an approved headshot, and theirs is not approved.`);
     } else if (approvedClips.length > 0) {
       report.warnings.push(`${person.leader_name}: ${approvedClips.length === 1 ? 'a clip is' : `${approvedClips.length} clips are`} approved, and the profile is not. Nothing of theirs publishes until it is.`);
-    }
-    for (const clip of approvedClips) {
-      const choice = own(choices.choices, clip.item_id);
-      if (clip.feedback.current.length > 0 && choice.feedback_read !== true) {
-        report.warnings.push(`${person.leader_name}: "${clip.title}" is approved, and their feedback on it is not marked read, so it will not publish.`);
-      }
     }
   }
   for (const id of Object.keys(choices.choices)) if (!byItem.has(id)) throw refuse('decisionsFromChoices: a choice names an item that is not in this packet');

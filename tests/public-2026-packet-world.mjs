@@ -349,13 +349,10 @@ export function currentOf(w) {
   return currentContent({ evaluation, snapshot: w.snapshot, inputs: w.inputs, proposals: w.proposals, transcripts: w.transcripts, headshots: w.headshots });
 }
 
-// The owner's choices, as the page exports them: every item approved, feedback read.
+// The owner's choices, as the page exports them: every item approved.
 export function approveEverything(packet, change = {}) {
   const choices = {};
-  for (const item of packet.items) {
-    choices[item.item_id] = { decision: 'approve', decided_at: DECIDED, notes: '' };
-    if (item.item_kind === 'clip') choices[item.item_id].feedback_read = true;
-  }
+  for (const item of packet.items) choices[item.item_id] = { decision: 'approve', decided_at: DECIDED, notes: '' };
   return { kind: CHOICES_KIND, schema_version: 1, packet_id: packet.packet_id, packet_sha256: packetSha256(packet), exported_at: LATER, choices: { ...choices, ...change } };
 }
 

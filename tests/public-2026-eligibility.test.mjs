@@ -1,4 +1,5 @@
-// The rules that decide who and what may go public, one named case per reason code.
+// The rules that decide who and what may go public: one named case per reason code, and a case for
+// each warning that once blocked, showing it no longer does (decisions 34 and 35, 2026-12-05).
 // Made-up people, clips and ids only. No files, network or database.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -6,9 +7,9 @@ import {
   CLIP_CODES,
   CLIP_REASONS,
   CLOCK_SKEW_ALLOWED_MS,
-  CURRENT_RELEASE_VERSION,
   HEADSHOT_CODES,
   HEADSHOT_REASONS,
+  PERMISSION_BASIS,
   PERSON_CODES,
   PERSON_REASONS,
   PUBLISH_MAX_SNAPSHOT_AGE_MS,
@@ -112,8 +113,9 @@ function person(id, leaderId, change = {}) {
     granted: { content_license: true, name_likeness: true },
     revocations: [],
     headshots: [],
-    notice_at: NOTICE,
-    window: { ...WINDOW },
+    // No delivery notice or review window is needed since 2026-12-05 (decision 35).
+    notice_at: null,
+    window: null,
     ...change,
   };
 }
@@ -153,7 +155,7 @@ function clip(formatId, owner, leaderId, change = {}) {
     edit_status: [],
     edit_jobs: [],
     feedback: [],
-    version_window: { ...WINDOW },
+    version_window: null,
     ...change,
   };
 }
@@ -221,22 +223,19 @@ function baseSnapshot() {
 }
 
 function baseInputs() {
-  const delivery = (n) => ({ notice_at: NOTICE, gmail_message_id: `sample-message-${n}`, confirmed_at: CONFIRMED });
   const profile = { role: 'Sample Role', company: 'Sample Company', confirmed_at: CONFIRMED };
   return {
     schema_version: 1,
     people: {
-      [RETURNING]: { match: { public_leader_id: ROW_2025, confirmed_at: CONFIRMED }, delivery: delivery(1) },
+      [RETURNING]: { match: { public_leader_id: ROW_2025, confirmed_at: CONFIRMED } },
       [NEWCOMER]: {
         match: { public_leader_id: null, confirmed_at: CONFIRMED },
         profile: { ...profile },
-        delivery: delivery(2),
         headshot: { deliverable_id: SHOT_NEWCOMER, use_retouched: true },
       },
       [GUEST]: {
         match: { public_leader_id: null, confirmed_at: CONFIRMED },
         profile: { ...profile },
-        delivery: delivery(3),
         headshot: { deliverable_id: SHOT_GUEST, use_retouched: false },
       },
     },
@@ -302,7 +301,7 @@ function approveAll(snapshot, inputs) {
     }
   }
   for (const c of snapshot.clips) {
-    decisions.clips[c.format_id] = { decision: 'approve', decided_at: DECIDED, feedback_read: true, seen: seenClip(c) };
+    decisions.clips[c.format_id] = { decision: 'approve', decided_at: DECIDED, seen: seenClip(c) };
   }
   return decisions;
 }
@@ -343,12 +342,12 @@ function ledgerRow(change = {}) {
     public_clip_id: uuid(200),
     headshot_path: null,
     content_sha256: HASH,
-    permission_basis: 'participant_release',
-    consent_id: uuid(1),
+    permission_basis: PERMISSION_BASIS,
+    consent_id: null,
     exception_reference: null,
-    delivery_notice_at: NOTICE,
-    delivery_message_ref: 'sample-message-1',
-    window_closed_at: WINDOW.end,
+    delivery_notice_at: null,
+    delivery_message_ref: null,
+    window_closed_at: null,
     evidence: {},
     packet_id: 'sample-packet-0',
     approved_by: 'Sample Approver',
@@ -421,6 +420,9 @@ test('with nothing wrong, every person, clip and headshot is eligible', () => {
   assert.equal(result.headshots.length, 2);
   assert.deepEqual(result.summary.clips, { total: 3, eligible: 3, ready_for_packet: 3, live: 0 });
   assert.deepEqual(result.notes, []);
+  // The one warning in this world: a visitor is on camera in the group clip.
+  const warned = [...result.people, ...result.clips, ...result.headshots].filter((item) => item.warnings.length > 0);
+  assert.deepEqual(warned.map((item) => [item.format_id, item.warnings]), [[GROUP, ['others_on_camera']]]);
 });
 
 test('an eligible item carries what the publisher writes to the ledger', () => {
@@ -428,26 +430,21 @@ test('an eligible item carries what the publisher writes to the ledger', () => {
   const returning = personIn(result, RETURNING);
   assert.equal(returning.new_to_site, false);
   assert.equal(returning.publish_under, ROW_2025);
-  assert.deepEqual(returning.basis, {
-    permission_basis: 'participant_release',
-    consent_id: uuid(1),
-    exception_reference: null,
-    delivery_notice_at: NOTICE,
-    delivery_message_ref: 'sample-message-1',
-    window_start: WINDOW.start,
-    window_closed_at: WINDOW.end,
-  });
+  // Ford's own approval, as the owner of the footage, is the basis for everyone (decisions 33 and 34).
+  assert.deepEqual(returning.basis, { permission_basis: PERMISSION_BASIS });
+  assert.equal(PERMISSION_BASIS, 'owner_approval');
   const newcomer = personIn(result, NEWCOMER);
   assert.equal(newcomer.new_to_site, true);
   assert.equal(newcomer.publish_under, ROW_NEWCOMER);
   assert.deepEqual(newcomer.profile, { role: 'Sample Role', company: 'Sample Company' });
+  assert.deepEqual(newcomer.basis, { permission_basis: PERMISSION_BASIS });
 
   const group = clipIn(result, GROUP);
   assert.equal(group.public_kind, 'group');
   assert.equal(group.family, 'GS-1');
   assert.deepEqual(group.on_camera, [RETURNING, GUEST]);
+  assert.deepEqual(group.others, [{ label: 'Sample Visitor', cleared: true }]);
   assert.equal(group.publish_under, ROW_2025);
-  assert.equal(group.window_closed_at, WINDOW.end);
   assert.deepEqual(group.video, { asset_id: `asset-${GROUP}`, playback_id: `signed-${GROUP}`, policy: 'signed' });
   assert.deepEqual(group.approval, {
     source: 'packet',
@@ -460,31 +457,39 @@ test('an eligible item carries what the publisher writes to the ledger', () => {
     content_sha256: HASH,
   });
   assert.deepEqual(clipIn(result, SOLO).on_camera, [RETURNING]);
+  // Nothing about a review window, or about whether others on camera qualify, is carried any more.
+  for (const key of ['window_closed_at', 'on_camera_blocked']) assert.equal(Object.hasOwn(group, key), false, key);
 
   const shot = shotIn(result, NEWCOMER);
   assert.equal(shot.required, true);
   assert.equal(shot.file, `storage://sample-private/${SHOT_NEWCOMER}/retouched.jpg`);
   assert.equal(shotIn(result, GUEST).file, `storage://sample-private/${SHOT_GUEST}/original.jpg`);
+  assert.equal(Object.hasOwn(shot, 'window_closed_at'), false);
 });
 
 // ---------------------------------------------------------------------------------------------
 // People
 // ---------------------------------------------------------------------------------------------
 
-test('person not_participating: declined, withdrawn, or a status nobody has seen', () => {
+test('a portal status of declined, withdrawn or one nobody has seen is shown, and holds nothing back', () => {
   for (const status of ['declined', 'withdrawn', 'something-new']) {
     const result = judged({ before: ({ snapshot }) => { snapPerson(snapshot, RETURNING).status = status; } });
-    assert.deepEqual(personIn(result, RETURNING).reasons, ['not_participating']);
-    assert.equal(personIn(result, RETURNING).ready_for_packet, false);
+    const item = personIn(result, RETURNING);
+    assert.deepEqual(item.reasons, [], status);
+    assert.equal(item.eligible, true, status);
+    assert.deepEqual(item.warnings, ['portal_status'], status);
+    assert.match(item.warning_details.portal_status, new RegExp(`"${status}"`), status);
+    for (const formatId of [SOLO, GROUP]) assert.deepEqual(clipIn(result, formatId).reasons, [], `${status} ${formatId}`);
   }
   for (const status of ['paid', 'consented', 'onboarded', 'guest']) {
     const result = judged({ before: ({ snapshot }) => { snapPerson(snapshot, RETURNING).status = status; } });
-    assert.deepEqual(personIn(result, RETURNING).reasons, []);
+    assert.deepEqual(personIn(result, RETURNING).warnings, [], status);
   }
 });
 
-// Ford's decision of 2026-12-05: consent given at sign-up is enough, so a signed release is not required.
-test('sign-up consent is enough: nothing signed, an older version, or a grant the document does not mention', () => {
+// Decisions 33 and 34 (2026-12-05): Ford owns the footage, cleared every 2026 clip for release, and
+// no one's approval is needed. A signed release is not required and does not change the basis.
+test('no signed release is needed: whatever is or is not signed, the basis is Ford\'s approval', () => {
   const cases = {
     'nothing signed': (p) => { p.releases = []; },
     'only an older version': (p) => { p.releases = [release({ document_version: 'v1.3' })]; },
@@ -497,49 +502,19 @@ test('sign-up consent is enough: nothing signed, an older version, or a grant th
       p.releases = [];
       p.granted = { content_license: false, name_likeness: false };
     },
+    'the portal\'s own grant check gave no answer': (p) => { p.granted.content_license = null; },
   };
   for (const [name, change] of Object.entries(cases)) {
     const result = judged({ before: ({ snapshot }) => change(snapPerson(snapshot, RETURNING)) });
     const item = personIn(result, RETURNING);
     assert.deepEqual(item.reasons, [], name);
     assert.equal(item.eligible, true, name);
-    assert.deepEqual(
-      { permission_basis: item.basis.permission_basis, consent_id: item.basis.consent_id, exception_reference: item.basis.exception_reference },
-      { permission_basis: 'signup_consent', consent_id: null, exception_reference: null },
-      name,
-    );
-    assert.ok(!item.warnings.includes('written_exception'), name);
-  }
-  assert.equal(CURRENT_RELEASE_VERSION, 'v1.5');
-});
-
-test('sign-up consent does not cover someone who declined, withdrew or asked for a takedown', () => {
-  const unsigned = (change) => personIn(judged({ before: ({ snapshot }) => {
-    const p = snapPerson(snapshot, RETURNING);
-    p.releases = [];
-    change(p);
-  } }), RETURNING);
-  assert.ok(unsigned((p) => { p.status = 'declined'; }).reasons.includes('not_participating'));
-  assert.ok(unsigned((p) => { p.status = 'withdrawn'; }).reasons.includes('not_participating'));
-  const withdrawal = unsigned((p) => { p.revocations = [{ id: uuid(7), scope: 'clips', received_at: CONFIRMED, honor_by: CONFIRMED, honored_at: null, received_via: null }]; });
-  assert.ok(withdrawal.reasons.includes('takedown_requested'));
-  assert.equal(withdrawal.eligible, false);
-});
-
-test('the portal\'s own grant check is not read: a current signed release is the basis whatever it says', () => {
-  const cases = {
-    'it says a grant is not in force': (p) => { p.granted.name_likeness = false; },
-    'it gave no answer': (p) => { p.granted.content_license = null; },
-  };
-  for (const [name, change] of Object.entries(cases)) {
-    const item = personIn(judged({ before: ({ snapshot }) => change(snapPerson(snapshot, RETURNING)) }), RETURNING);
-    assert.deepEqual(item.reasons, [], name);
-    assert.equal(item.basis.permission_basis, 'participant_release', name);
-    assert.equal(item.basis.consent_id, uuid(1), name);
+    assert.deepEqual(item.basis, { permission_basis: PERMISSION_BASIS }, name);
+    assert.deepEqual(item.warnings, [], name);
   }
 });
 
-test('person release_refused: the latest signed release withholds a needed grant', () => {
+test('a signed release that withholds a grant is shown, and holds nothing back', () => {
   const refusing = (grants) => ({ content_license: true, name_likeness: true, recording: true, ...grants });
   const cases = {
     'the content licence is not granted': (p) => { p.releases[0].grants.content_license = false; },
@@ -559,104 +534,82 @@ test('person release_refused: the latest signed release withholds a needed grant
   for (const [name, change] of Object.entries(cases)) {
     const result = judged({ before: ({ snapshot }) => change(snapPerson(snapshot, RETURNING)) });
     const item = personIn(result, RETURNING);
-    assert.deepEqual(item.reasons, ['release_refused'], name);
-    assert.equal(item.eligible, false, name);
-    assert.equal(item.basis.permission_basis, null, name);
-    assert.match(item.details.release_refused, /does not grant (the content licence|name and likeness)/, name);
+    assert.deepEqual(item.reasons, [], name);
+    assert.equal(item.eligible, true, name);
+    assert.deepEqual(item.basis, { permission_basis: PERMISSION_BASIS }, name);
+    assert.deepEqual(item.warnings, ['release_says_no'], name);
+    assert.match(item.warning_details.release_says_no, /does not grant (the content licence|name and likeness)/, name);
+    assert.deepEqual(clipIn(result, SOLO).reasons, [], name);
   }
 });
 
-test('the latest signed release decides, whatever order the rows come in', () => {
-  const older = release({ consent_id: uuid(8), document_version: 'v1.3', signed_at: '2026-08-01T12:00:00Z' });
-  const newer = release({ consent_id: uuid(9), signed_at: '2026-09-15T12:00:00Z' });
-  for (const rows of [[older, newer], [newer, older]]) {
-    const result = judged({ before: ({ snapshot }) => { snapPerson(snapshot, RETURNING).releases = rows.map((row) => structuredClone(row)); } });
-    assert.deepEqual(personIn(result, RETURNING).reasons, []);
-    assert.equal(personIn(result, RETURNING).basis.permission_basis, 'participant_release');
-    assert.equal(personIn(result, RETURNING).basis.consent_id, uuid(9));
-  }
-  // A refusal signed before the current release no longer counts.
-  const result = judged({ before: ({ snapshot }) => {
-    snapPerson(snapshot, RETURNING).releases = [release({ consent_id: uuid(8), signed_at: '2026-08-01T12:00:00Z', grants: { content_license: false, name_likeness: false } }), release({ consent_id: uuid(9), signed_at: '2026-09-15T12:00:00Z' })];
+test('only the latest signed release is read for that warning, whatever order the rows come in', () => {
+  const refusal = { content_license: false, name_likeness: false, recording: true };
+  const olderNo = release({ consent_id: uuid(8), document_version: 'v1.3', signed_at: '2026-08-01T12:00:00Z', grants: refusal });
+  const newerYes = release({ consent_id: uuid(9), signed_at: '2026-09-15T12:00:00Z' });
+  const olderYes = release({ consent_id: uuid(8), signed_at: '2026-08-01T12:00:00Z' });
+  const newerNo = release({ consent_id: uuid(9), signed_at: '2026-09-15T12:00:00Z', grants: refusal });
+  const warningsFor = (rows) => personIn(judged({ before: ({ snapshot }) => {
+    snapPerson(snapshot, RETURNING).releases = rows.map((row) => structuredClone(row));
+  } }), RETURNING).warnings;
+  for (const rows of [[olderNo, newerYes], [newerYes, olderNo]]) assert.deepEqual(warningsFor(rows), []);
+  for (const rows of [[olderYes, newerNo], [newerNo, olderYes]]) assert.deepEqual(warningsFor(rows), ['release_says_no']);
+});
+
+test('a written exception or a delivery notice in the inputs file changes nothing', () => {
+  const extra = judged({ before: ({ inputs }) => {
+    inputs.people[RETURNING].exception = { reference: 'sample-exception-1', recorded_at: CONFIRMED };
+    inputs.people[RETURNING].delivery = { notice_at: NOTICE, gmail_message_id: 'sample-message-1', confirmed_at: CONFIRMED };
   } });
-  assert.deepEqual(personIn(result, RETURNING).reasons, []);
-  assert.equal(personIn(result, RETURNING).basis.consent_id, uuid(9));
+  assert.deepEqual(extra, judged());
 });
 
-test('a written exception is recorded in place of sign-up consent, overrides a refusal, and nothing else', () => {
-  const exception = { reference: 'sample-exception-1', recorded_at: CONFIRMED };
-  const withException = (extra = () => {}) => judged({ before: ({ snapshot, inputs }) => {
-    snapPerson(snapshot, RETURNING).releases = [];
-    inputs.people[RETURNING].exception = { ...exception };
-    extra({ snapshot, inputs });
-  } });
-
-  const item = personIn(withException(), RETURNING);
-  assert.deepEqual(item.reasons, []);
-  assert.equal(item.eligible, true);
-  assert.equal(item.basis.permission_basis, 'written_exception');
-  assert.equal(item.basis.exception_reference, 'sample-exception-1');
-  assert.equal(item.basis.consent_id, null);
-  assert.ok(item.warnings.includes('written_exception'));
-
-  // A signed release that says no: the exception stands, and the warning says what the release says.
-  const overriding = personIn(withException(({ snapshot }) => {
-    snapPerson(snapshot, RETURNING).releases = [release({ grants: { content_license: true, name_likeness: false } })];
-  }), RETURNING);
-  assert.deepEqual(overriding.reasons, []);
-  assert.equal(overriding.basis.permission_basis, 'written_exception');
-  assert.match(overriding.warning_details.written_exception, /does not grant name and likeness/);
-
-  // Every other rule still applies to them.
-  const stillBlocked = {
-    takedown_requested: ({ snapshot }) => { snapPerson(snapshot, RETURNING).revocations = [{ id: uuid(7), scope: 'all', received_at: CONFIRMED, honor_by: CONFIRMED, honored_at: null, received_via: null }]; },
-    no_delivery_evidence: ({ inputs }) => { delete inputs.people[RETURNING].delivery; },
-    no_portal_access: ({ snapshot }) => { snapPerson(snapshot, RETURNING).portal.owner_access = false; },
-    not_participating: ({ snapshot }) => { snapPerson(snapshot, RETURNING).status = 'declined'; },
-    match_unconfirmed: ({ inputs }) => { delete inputs.people[RETURNING].match; },
-  };
-  for (const [code, extra] of Object.entries(stillBlocked)) {
-    const blocked = personIn(withException(extra), RETURNING);
-    assert.ok(blocked.reasons.includes(code), code);
-    assert.ok(!blocked.reasons.includes('release_refused'), code);
-  }
-});
-
-test('a signed release is the basis even when an exception is also on file', () => {
-  const result = judged({ before: ({ inputs }) => { inputs.people[RETURNING].exception = { reference: 'sample-exception-1', recorded_at: CONFIRMED }; } });
-  const item = personIn(result, RETURNING);
-  assert.equal(item.basis.permission_basis, 'participant_release');
-  assert.equal(item.basis.exception_reference, null);
-  assert.ok(!item.warnings.includes('written_exception'));
-});
-
-test('person takedown_requested: any withdrawal on record in the portal', () => {
+test('a withdrawal on record in the portal is shown, and holds nothing back', () => {
   for (const scope of ['all', 'clips', 'introductions']) {
     const result = judged({ before: ({ snapshot }) => {
-      snapPerson(snapshot, RETURNING).revocations = [{ id: uuid(7), scope, received_at: CONFIRMED, honor_by: CONFIRMED, honored_at: CONFIRMED, received_via: null }];
+      snapPerson(snapshot, RETURNING).revocations = [{ id: uuid(7), scope, received_at: CONFIRMED, honor_by: CONFIRMED, honored_at: null, received_via: null }];
     } });
-    assert.deepEqual(personIn(result, RETURNING).reasons, ['takedown_requested'], scope);
-    assert.match(personIn(result, RETURNING).details.takedown_requested, new RegExp(scope));
+    const item = personIn(result, RETURNING);
+    assert.deepEqual(item.reasons, [], scope);
+    assert.deepEqual(item.warnings, ['withdrawal_on_record'], scope);
+    assert.match(item.warning_details.withdrawal_on_record, new RegExp(scope));
+    for (const formatId of [SOLO, GROUP]) assert.deepEqual(clipIn(result, formatId).reasons, [], `${scope} ${formatId}`);
   }
 });
 
-test('person takedown_requested: an item taken down at their own request keeps them out', () => {
-  const taken = (reason, change = {}) => judged({ before: ({ snapshot }) => {
-    snapshot.public_state.ledger.push(ledgerRow({ takedown_at: '2026-11-25T12:00:00Z', takedown_reason: reason, takedown_by: 'Sample Publisher', ...change }));
+// What Ford takes down stays down until he approves it again: a takedown voids an approval made
+// before it. DECIDED is 11:00, so a takedown at 11:30 came after the decision and one at 10:00 before.
+test('a takedown at their own request is shown, and voids their approval when it came after it', () => {
+  const taken = (reason, at, change = {}) => judged({ before: ({ snapshot }) => {
+    snapshot.public_state.ledger.push(ledgerRow({ takedown_at: at, takedown_reason: reason, takedown_by: 'Sample Publisher', ...change }));
   } });
-  assert.deepEqual(personIn(taken(TAKEDOWN_REASON_PERSON_REQUEST), RETURNING).reasons, ['takedown_requested']);
+  const after = personIn(taken(TAKEDOWN_REASON_PERSON_REQUEST, '2026-12-01T11:30:00Z'), RETURNING);
+  assert.deepEqual(after.reasons, ['approval_stale']);
+  assert.equal(after.ready_for_packet, true);
+  assert.match(after.details.approval_stale, /taken down at their request after this decision/);
+  assert.deepEqual(after.warnings, ['asked_for_takedown', 'taken_down_before']);
+  assert.match(after.warning_details.asked_for_takedown, /2026-12-01/);
+
+  const earlier = personIn(taken(TAKEDOWN_REASON_PERSON_REQUEST, '2026-12-01T10:00:00Z'), RETURNING);
+  assert.deepEqual(earlier.reasons, []);
+  assert.deepEqual(earlier.warnings, ['asked_for_takedown', 'taken_down_before']);
+
   // The reason can name someone other than the clip's owner.
-  const named = taken(`${TAKEDOWN_REASON_PERSON_REQUEST}:${GUEST}`);
-  assert.deepEqual(personIn(named, GUEST).reasons, ['takedown_requested']);
+  const named = taken(`${TAKEDOWN_REASON_PERSON_REQUEST}:${GUEST}`, '2026-12-01T11:30:00Z');
+  assert.deepEqual(personIn(named, GUEST).reasons, ['approval_stale']);
+  assert.deepEqual(personIn(named, GUEST).warnings, ['asked_for_takedown']);
   assert.deepEqual(personIn(named, RETURNING).reasons, []);
-  // Any other reason is a warning, not a block.
-  const replaced = personIn(taken('version_replaced'), RETURNING);
-  assert.deepEqual(replaced.reasons, []);
-  assert.ok(replaced.warnings.includes('taken_down_before'));
+  assert.deepEqual(personIn(named, RETURNING).warnings, ['taken_down_before']);
+  // Any other reason says nothing about the person. The clip itself stays down either way.
+  const replaced = taken('version_replaced', '2026-12-01T11:30:00Z');
+  assert.deepEqual(personIn(replaced, RETURNING).reasons, []);
+  assert.deepEqual(personIn(replaced, RETURNING).warnings, ['taken_down_before']);
+  assert.deepEqual(clipIn(replaced, SOLO).reasons, ['approval_stale']);
   // A drill row never counts against anyone.
-  const drill = personIn(taken(TAKEDOWN_REASON_PERSON_REQUEST, { is_drill: true }), RETURNING);
-  assert.deepEqual(drill.reasons, []);
-  assert.deepEqual(drill.warnings, []);
+  const drill = taken(TAKEDOWN_REASON_PERSON_REQUEST, '2026-12-01T11:30:00Z', { is_drill: true, permission_basis: 'drill' });
+  assert.deepEqual(personIn(drill, RETURNING).reasons, []);
+  assert.deepEqual(personIn(drill, RETURNING).warnings, []);
+  assert.deepEqual(clipIn(drill, SOLO).reasons, []);
 });
 
 test('person match_unconfirmed: Ford has not said whether they have a 2025 profile', () => {
@@ -701,71 +654,44 @@ test('person leader_row_unusable: two people cannot point at one profile', () =>
   assert.deepEqual(personIn(result, GUEST).reasons, []);
 });
 
-test('person no_delivery_evidence: no notice on file, or a notice the snapshot was not taken with', () => {
-  const missing = judged({ before: ({ inputs }) => { delete inputs.people[RETURNING].delivery; } });
-  assert.deepEqual(personIn(missing, RETURNING).reasons, ['no_delivery_evidence']);
-  assert.equal(personIn(missing, RETURNING).basis.delivery_notice_at, null);
-  assert.equal(personIn(missing, RETURNING).basis.delivery_message_ref, null);
-
-  const moved = judged({ before: ({ inputs }) => { inputs.people[RETURNING].delivery.notice_at = '2026-11-10T15:00:01Z'; } });
-  assert.deepEqual(personIn(moved, RETURNING).reasons, ['no_delivery_evidence']);
-
-  const untimed = judged({ before: ({ snapshot }) => {
-    const p = snapPerson(snapshot, NEWCOMER);
-    p.notice_at = null;
-    p.window = null;
-    snapClip(snapshot, NEW_SOLO).version_window = null;
-  } });
-  assert.deepEqual(personIn(untimed, NEWCOMER).reasons, ['no_delivery_evidence', 'window_open']);
-});
-
-test('person no_delivery_evidence: the same moment written in another zone is the same notice', () => {
-  const result = judged({ before: ({ inputs }) => { inputs.people[RETURNING].delivery.notice_at = '2026-11-10T10:00:00-05:00'; } });
-  assert.deepEqual(personIn(result, RETURNING).reasons, []);
-});
-
-test('person no_portal_access: no sign-in, or the portal does not say yes', () => {
-  const noSignIn = judged({ before: ({ snapshot }) => { snapPerson(snapshot, RETURNING).has_sign_in = false; } });
-  assert.deepEqual(personIn(noSignIn, RETURNING).reasons, ['no_portal_access']);
-  for (const answer of [false, null]) {
-    const result = judged({ before: ({ snapshot }) => { snapPerson(snapshot, RETURNING).portal.owner_access = answer; } });
-    assert.deepEqual(personIn(result, RETURNING).reasons, ['no_portal_access'], String(answer));
+// Decision 35 (2026-12-05): everything is staged privately and goes live only when Ford approves
+// it, so nobody waits out a review window and no delivery notice or portal access is needed.
+test('nothing waits on a delivery notice, portal access or a review window', () => {
+  const openWindow = { start: '2026-11-28T16:00:00Z', end: '2026-12-05T05:00:00Z' };
+  const cases = {
+    'no sign-in': ({ snapshot }) => { snapPerson(snapshot, RETURNING).has_sign_in = false; },
+    'the portal says no access': ({ snapshot }) => { snapPerson(snapshot, RETURNING).portal.owner_access = false; },
+    'the portal gave no answer on access': ({ snapshot }) => { snapPerson(snapshot, RETURNING).portal.owner_access = null; },
+    'access never switched on': ({ snapshot }) => { snapPerson(snapshot, RETURNING).portal.access_granted_at = null; },
+    'a review window that is still open': ({ snapshot }) => {
+      Object.assign(snapPerson(snapshot, RETURNING), { notice_at: '2026-11-28T15:00:00Z', window: { ...openWindow } });
+      for (const formatId of [SOLO, GROUP]) snapClip(snapshot, formatId).version_window = { ...openWindow };
+    },
+    'a version re-cut after delivery, its own window still open': ({ snapshot }) => {
+      Object.assign(snapPerson(snapshot, RETURNING), { notice_at: NOTICE, window: { ...WINDOW } });
+      snapClip(snapshot, GROUP).version_window = { ...WINDOW };
+      Object.assign(snapClip(snapshot, SOLO), { created_at: '2026-11-28T12:00:00Z', version_window: { start: '2026-11-28T12:00:00Z', end: '2026-12-05T05:00:00Z' } });
+    },
+    'the class review period still open': ({ snapshot }) => { snapshot.event.cohort_review_close_at = '2026-12-20T05:00:00Z'; },
+    'the portal set to another number of review days': ({ snapshot }) => { snapshot.event.cohort_review_window_days = 7; },
+  };
+  for (const [name, before] of Object.entries(cases)) {
+    const result = judged({ before });
+    assert.deepEqual(personIn(result, RETURNING).reasons, [], name);
+    assert.deepEqual(personIn(result, RETURNING).warnings, [], name);
+    for (const formatId of [SOLO, GROUP]) assert.deepEqual(clipIn(result, formatId).reasons, [], `${name} ${formatId}`);
+    assert.deepEqual(result.notes, [], name);
   }
 });
 
-test('person review_restricted: the portal marks their review as restricted', () => {
+test('a review marked restricted in the portal is shown, and holds nothing back', () => {
   const result = judged({ before: ({ snapshot }) => {
     snapPerson(snapshot, RETURNING).portal.restricted = true;
     snapPerson(snapshot, RETURNING).portal.owner_access = false;
   } });
-  assert.deepEqual(personIn(result, RETURNING).reasons, ['no_portal_access', 'review_restricted']);
-});
-
-test('person window_open: one second before the end it is open, at the end it is closed', () => {
-  const at = (captured, now) => {
-    const w = world({ before: ({ snapshot }) => { snapshot.captured_at = captured; } });
-    return evaluate({ snapshot: w.snapshot, inputs: w.inputs, decisions: null, now });
-  };
-  const before = at('2026-11-18T04:59:59Z', '2026-11-18T04:59:59Z');
-  assert.ok(personIn(before, RETURNING).reasons.includes('window_open'));
-  assert.match(personIn(before, RETURNING).details.window_open, /2026-11-18T05:00:00/);
-  const onTheDot = at('2026-11-18T05:00:00Z', '2026-11-18T05:00:00Z');
-  assert.ok(!personIn(onTheDot, RETURNING).reasons.includes('window_open'));
-});
-
-test('person window_open: a fast local clock cannot close a window the snapshot saw open', () => {
-  const w = world({ before: ({ snapshot }) => { snapshot.captured_at = '2026-11-17T12:00:00Z'; } });
-  const fastClock = evaluate({ snapshot: w.snapshot, inputs: w.inputs, decisions: null, now: '2026-12-25T12:00:00Z' });
-  assert.ok(personIn(fastClock, RETURNING).reasons.includes('window_open'));
-  assert.equal(fastClock.judged_at, '2026-11-17T12:00:00.000Z');
-  // And a clock that is behind the database is believed, which is the careful side.
-  const slowClock = evaluate({ snapshot: world().snapshot, inputs: w.inputs, decisions: null, now: '2026-11-17T12:00:00Z' });
-  assert.ok(personIn(slowClock, RETURNING).reasons.includes('window_open'));
-});
-
-test('person window_open: a window that starts before portal access was switched on is not trusted', () => {
-  const result = judged({ before: ({ snapshot }) => { snapPerson(snapshot, RETURNING).portal.access_granted_at = '2026-11-12T16:00:00Z'; } });
-  assert.deepEqual(personIn(result, RETURNING).reasons, ['window_open']);
+  assert.deepEqual(personIn(result, RETURNING).reasons, []);
+  assert.deepEqual(personIn(result, RETURNING).warnings, ['review_restricted']);
+  assert.deepEqual(clipIn(result, SOLO).reasons, []);
 });
 
 test('person profile_incomplete: new in 2026 with no confirmed role and company', () => {
@@ -848,12 +774,12 @@ test('person not_approved: no packet decision, a hold, or a decision dated in th
 // Clips
 // ---------------------------------------------------------------------------------------------
 
-test('clip owner_not_eligible: its owner fails any person rule', () => {
-  const result = judged({ before: ({ snapshot }) => { snapPerson(snapshot, RETURNING).has_sign_in = false; } });
+test('clip owner_not_eligible: its owner fails a rule that is not a decision', () => {
+  const result = judged({ before: ({ inputs }) => { delete inputs.people[RETURNING].match; } });
   for (const formatId of [SOLO, GROUP]) {
     assert.deepEqual(clipIn(result, formatId).reasons, ['owner_not_eligible'], formatId);
     assert.equal(clipIn(result, formatId).ready_for_packet, false);
-    assert.match(clipIn(result, formatId).details.owner_not_eligible, /no_portal_access/);
+    assert.match(clipIn(result, formatId).details.owner_not_eligible, /match_unconfirmed/);
   }
   assert.deepEqual(clipIn(result, NEW_SOLO).reasons, []);
 });
@@ -897,147 +823,130 @@ test('clip version_changed: an approved clip with no active landscape version le
   assert.equal(result.clips.length, 3);
 });
 
-test('clip version_window_open: a version re-cut after delivery waits out its own five days', () => {
-  const recut = (captured) => judged({ before: ({ snapshot }) => {
-    snapshot.captured_at = captured;
-    const c = snapClip(snapshot, SOLO);
-    c.created_at = '2026-11-28T12:00:00Z';
-    c.version_window = { start: '2026-11-28T12:00:00Z', end: '2026-12-05T05:00:00Z' };
-  } }, { now: captured });
-  const inside = clipIn(recut('2026-12-01T12:00:00Z'), SOLO);
-  assert.deepEqual(inside.reasons, ['version_window_open']);
-  assert.equal(inside.ready_for_packet, false);
-  assert.equal(inside.window_closed_at, '2026-12-05T05:00:00Z');
-  // Its owner's own window closed long ago, and their other clips are not held up.
-  const result = recut('2026-12-01T12:00:00Z');
-  assert.deepEqual(personIn(result, RETURNING).reasons, []);
-  assert.deepEqual(clipIn(result, GROUP).reasons, []);
-
-  const w = world({ before: ({ snapshot }) => {
-    snapshot.captured_at = '2026-12-05T05:00:00Z';
-    const c = snapClip(snapshot, SOLO);
-    c.created_at = '2026-11-28T12:00:00Z';
-    c.version_window = { start: '2026-11-28T12:00:00Z', end: '2026-12-05T05:00:00Z' };
-  }, after: ({ decisions }) => { for (const kind of ['people', 'clips', 'headshots']) for (const d of Object.values(decisions[kind])) d.decided_at = '2026-12-05T04:00:00Z'; } });
-  const after = evaluate({ ...w, now: '2026-12-05T05:00:00Z' });
-  assert.deepEqual(clipIn(after, SOLO).reasons, []);
-});
-
-test('clip open_hold: any hold note in the portal, or notes that cannot be read', () => {
-  const noted = judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).holds = ['Check the ending', 'Check the caption']; } });
-  assert.deepEqual(clipIn(noted, SOLO).reasons, ['open_hold']);
-  assert.match(clipIn(noted, SOLO).details.open_hold, /2 hold notes/);
+test('a hold note in the portal, or notes that cannot be read, are shown and hold nothing back', () => {
+  const noted = clipIn(judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).holds = ['Check the ending', 'Check the caption']; } }), SOLO);
+  assert.deepEqual(noted.reasons, []);
+  assert.equal(noted.eligible, true);
+  assert.deepEqual(noted.warnings, ['open_hold']);
+  assert.match(noted.warning_details.open_hold, /2 hold notes/);
   // The words of a hold note stay in the snapshot. They are not copied into the result.
-  assert.doesNotMatch(JSON.stringify(clipIn(noted, SOLO)), /Check the ending/);
-  const unreadable = judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).holds_readable = false; } });
-  assert.deepEqual(clipIn(unreadable, SOLO).reasons, ['open_hold']);
+  assert.doesNotMatch(JSON.stringify(noted), /Check the ending/);
+  const unreadable = clipIn(judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).holds_readable = false; } }), SOLO);
+  assert.deepEqual(unreadable.reasons, []);
+  assert.deepEqual(unreadable.warnings, ['open_hold']);
 });
 
-test('clip open_edit_request: queued, rendering, needs detail, retrying or awaiting clarification', () => {
+// An open edit request is shown and holds nothing back. Which requests count as open is still
+// worked out with care, so Ford sees the right ones.
+const editWarnings = (before) => {
+  const item = clipIn(judged({ before }), SOLO);
+  assert.deepEqual(item.reasons, []);
+  return item.warnings;
+};
+
+test('open edit request: queued, rendering, needs detail, retrying or awaiting clarification', () => {
   for (const state of ['queued', 'rendering', 'needs_detail', 'retry', 'clarify']) {
-    const viaJobs = judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).edit_jobs = [editJob(SOLO, state)]; } });
-    assert.deepEqual(clipIn(viaJobs, SOLO).reasons, ['open_edit_request'], `job ${state}`);
-    assert.equal(clipIn(viaJobs, SOLO).ready_for_packet, false);
-    const viaStatus = judged({ before: ({ snapshot }) => {
+    assert.deepEqual(editWarnings(({ snapshot }) => { snapClip(snapshot, SOLO).edit_jobs = [editJob(SOLO, state)]; }), ['open_edit_request'], `job ${state}`);
+    assert.deepEqual(editWarnings(({ snapshot }) => {
       snapClip(snapshot, SOLO).edit_status = [{ format_id: SOLO, parent: 'sample-parent', revision: 1, state, result_version: null }];
-    } });
-    assert.deepEqual(clipIn(viaStatus, SOLO).reasons, ['open_edit_request'], `status ${state}`);
+    }), ['open_edit_request'], `status ${state}`);
   }
 });
 
-test('clip open_edit_request: a state nobody has seen counts as open', () => {
+test('open edit request: a state nobody has seen counts as open', () => {
   for (const state of ['paused', 'READY', '']) {
-    const result = judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).edit_jobs = [editJob(SOLO, state || 'unheard-of')]; } });
-    assert.deepEqual(clipIn(result, SOLO).reasons, ['open_edit_request'], state);
+    assert.deepEqual(editWarnings(({ snapshot }) => { snapClip(snapshot, SOLO).edit_jobs = [editJob(SOLO, state || 'unheard-of')]; }), ['open_edit_request'], state);
   }
-  const noState = judged({ before: ({ snapshot }) => {
+  assert.deepEqual(editWarnings(({ snapshot }) => {
     snapClip(snapshot, SOLO).edit_status = [{ format_id: SOLO, parent: null, revision: null, state: null, result_version: null }];
-  } });
-  assert.deepEqual(clipIn(noState, SOLO).reasons, ['open_edit_request']);
+  }), ['open_edit_request']);
 });
 
-test('clip open_edit_request: ready is closed only when its result is the active version', () => {
-  const ready = (result) => judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).edit_jobs = [editJob(SOLO, 'ready', { result_version: result })]; } });
-  assert.deepEqual(clipIn(ready('v1'), SOLO).reasons, []);
-  assert.deepEqual(clipIn(ready('v0'), SOLO).reasons, ['open_edit_request']);
-  assert.deepEqual(clipIn(ready(null), SOLO).reasons, ['open_edit_request']);
+test('open edit request: ready is closed only when its result is the active version', () => {
+  const ready = (result) => editWarnings(({ snapshot }) => { snapClip(snapshot, SOLO).edit_jobs = [editJob(SOLO, 'ready', { result_version: result })]; });
+  assert.deepEqual(ready('v1'), []);
+  assert.deepEqual(ready('v0'), ['open_edit_request']);
+  assert.deepEqual(ready(null), ['open_edit_request']);
 });
 
-test('clip open_edit_request: acknowledged and superseded requests are closed', () => {
+test('open edit request: acknowledged and superseded requests are closed', () => {
   for (const state of ['acknowledged', 'superseded']) {
-    const result = judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).edit_jobs = [editJob(SOLO, state)]; } });
-    assert.deepEqual(clipIn(result, SOLO).reasons, [], state);
+    assert.deepEqual(editWarnings(({ snapshot }) => { snapClip(snapshot, SOLO).edit_jobs = [editJob(SOLO, state)]; }), [], state);
   }
 });
 
-test('clip open_edit_request: a request on the vertical version of the same moment counts too', () => {
+test('open edit request: a request on the vertical version of the same moment counts too', () => {
   const vertical = 'returning-solo-9x16';
-  const withSibling = (job) => judged({ before: ({ snapshot }) => {
+  const withSibling = (job) => editWarnings(({ snapshot }) => {
     const c = snapClip(snapshot, SOLO);
     c.siblings.push({ format_id: vertical, review_version: 'v3', aspect: '9x16', active: true });
     c.edit_jobs = [job];
-  } });
-  assert.deepEqual(clipIn(withSibling(editJob(vertical, 'clarify')), SOLO).reasons, ['open_edit_request']);
-  assert.deepEqual(clipIn(withSibling(editJob(vertical, 'ready', { result_version: 'v3' })), SOLO).reasons, []);
-  assert.deepEqual(clipIn(withSibling(editJob(vertical, 'ready', { result_version: 'v1' })), SOLO).reasons, ['open_edit_request']);
+  });
+  assert.deepEqual(withSibling(editJob(vertical, 'clarify')), ['open_edit_request']);
+  assert.deepEqual(withSibling(editJob(vertical, 'ready', { result_version: 'v3' })), []);
+  assert.deepEqual(withSibling(editJob(vertical, 'ready', { result_version: 'v1' })), ['open_edit_request']);
 });
 
-test('clip unread_feedback: a note on the current version needs Ford\'s tick', () => {
+test('feedback on the current version is shown and counted, and needs no tick from Ford', () => {
   const withNote = { before: ({ snapshot }) => { snapClip(snapshot, SOLO).feedback = [feedbackRow(SOLO, 'v1')]; } };
-  // Ticked in the packet that showed this note.
-  assert.deepEqual(clipIn(judged(withNote), SOLO).reasons, []);
-  assert.deepEqual(clipIn(judged(withNote), SOLO).feedback, { current: 1, earlier: 0, sha256: feedbackFingerprint([feedbackRow(SOLO, 'v1')]) });
-
-  const unticked = judged({ ...withNote, after: ({ decisions }) => { decisions.clips[SOLO].feedback_read = false; } });
-  assert.deepEqual(clipIn(unticked, SOLO).reasons, ['unread_feedback']);
-  assert.equal(clipIn(unticked, SOLO).ready_for_packet, true);
-
-  // Before any packet, the note does not keep the clip out of one.
+  const item = clipIn(judged(withNote), SOLO);
+  assert.deepEqual(item.reasons, []);
+  assert.equal(item.eligible, true);
+  assert.deepEqual(item.warnings, ['feedback_on_clip']);
+  assert.match(item.warning_details.feedback_on_clip, /^1 note on the current version/);
+  assert.deepEqual(item.feedback, { current: 1, earlier: 0, sha256: feedbackFingerprint([feedbackRow(SOLO, 'v1')]) });
+  // A note added, or changed, after Ford decided does not void his approval.
+  const later = clipIn(judged({ ...withNote, after: ({ snapshot }) => {
+    snapClip(snapshot, SOLO).feedback.push(feedbackRow(SOLO, 'v1', { revision: 2, note: 'Please do not use this one.', saved_at: '2026-12-01T11:30:00Z' }));
+  } }), SOLO);
+  assert.deepEqual(later.reasons, []);
+  assert.match(later.warning_details.feedback_on_clip, /^2 notes/);
+  // The words of a note are not copied into the result.
+  assert.doesNotMatch(JSON.stringify(later), /Please do not use this one/);
+  const edited = clipIn(judged({ ...withNote, after: ({ snapshot }) => { snapClip(snapshot, SOLO).feedback[0].note = 'A different note.'; } }), SOLO);
+  assert.deepEqual(edited.reasons, []);
+  // Before any packet, feedback does not stand in the way of one.
   const w = world(withNote);
-  const undecided = evaluate({ snapshot: w.snapshot, inputs: w.inputs, decisions: null, now: NOW });
-  assert.ok(clipIn(undecided, SOLO).reasons.includes('unread_feedback'));
-  assert.equal(clipIn(undecided, SOLO).ready_for_packet, true);
+  const undecided = clipIn(evaluate({ snapshot: w.snapshot, inputs: w.inputs, decisions: null, now: NOW }), SOLO);
+  assert.deepEqual(undecided.reasons, ['owner_not_eligible', 'not_approved']);
+  assert.equal(undecided.ready_for_packet, true);
 });
 
-test('clip unread_feedback: a note added after the packet is not covered by the earlier tick', () => {
-  const later = judged({
-    before: ({ snapshot }) => { snapClip(snapshot, SOLO).feedback = [feedbackRow(SOLO, 'v1')]; },
-    after: ({ snapshot }) => { snapClip(snapshot, SOLO).feedback.push(feedbackRow(SOLO, 'v1', { revision: 2, note: 'Please do not use this one.', saved_at: '2026-12-01T11:30:00Z' })); },
-  });
-  assert.deepEqual(clipIn(later, SOLO).reasons, ['unread_feedback']);
-  assert.match(clipIn(later, SOLO).details.unread_feedback, /changed after/);
-  const first = judged({ after: ({ snapshot }) => { snapClip(snapshot, SOLO).feedback = [feedbackRow(SOLO, 'v1')]; } });
-  assert.deepEqual(clipIn(first, SOLO).reasons, ['unread_feedback']);
-  const edited = judged({
-    before: ({ snapshot }) => { snapClip(snapshot, SOLO).feedback = [feedbackRow(SOLO, 'v1')]; },
-    after: ({ snapshot }) => { snapClip(snapshot, SOLO).feedback[0].note = 'A different note.'; },
-  });
-  assert.deepEqual(clipIn(edited, SOLO).reasons, ['unread_feedback']);
-});
-
-test('clip unread_feedback: notes on the vertical version count, notes on an older version only warn', () => {
+test('feedback on the vertical version counts as current, feedback on an older version is counted apart', () => {
   const vertical = 'returning-solo-9x16';
-  const sibling = judged({
-    before: ({ snapshot }) => {
-      const c = snapClip(snapshot, SOLO);
-      c.siblings.push({ format_id: vertical, review_version: 'v3', aspect: '9x16', active: true });
-      c.feedback = [feedbackRow(vertical, 'v3')];
-    },
-    after: ({ decisions }) => { decisions.clips[SOLO].feedback_read = false; },
-  });
-  assert.deepEqual(clipIn(sibling, SOLO).reasons, ['unread_feedback']);
+  const sibling = clipIn(judged({ before: ({ snapshot }) => {
+    const c = snapClip(snapshot, SOLO);
+    c.siblings.push({ format_id: vertical, review_version: 'v3', aspect: '9x16', active: true });
+    c.feedback = [feedbackRow(vertical, 'v3')];
+  } }), SOLO);
+  assert.deepEqual(sibling.warnings, ['feedback_on_clip']);
+  assert.equal(sibling.feedback.current, 1);
 
-  const older = judged({
-    before: ({ snapshot }) => {
-      const c = snapClip(snapshot, SOLO);
-      c.siblings.unshift({ format_id: SOLO, review_version: 'v0', aspect: '16x9', active: false });
-      c.feedback = [feedbackRow(SOLO, 'v0')];
-    },
-    after: ({ decisions }) => { decisions.clips[SOLO].feedback_read = false; },
-  });
-  assert.deepEqual(clipIn(older, SOLO).reasons, []);
-  assert.ok(clipIn(older, SOLO).warnings.includes('earlier_feedback'));
-  assert.deepEqual(clipIn(older, SOLO).feedback.current, 0);
+  const older = clipIn(judged({ before: ({ snapshot }) => {
+    const c = snapClip(snapshot, SOLO);
+    c.siblings.unshift({ format_id: SOLO, review_version: 'v0', aspect: '16x9', active: false });
+    c.feedback = [feedbackRow(SOLO, 'v0')];
+  } }), SOLO);
+  assert.deepEqual(older.reasons, []);
+  assert.deepEqual(older.warnings, ['earlier_feedback']);
+  assert.deepEqual([older.feedback.current, older.feedback.earlier], [0, 1]);
+});
+
+test('clip approval_stale: taken down after Ford approved it, it stays down until he approves it again', () => {
+  const down = (at) => judged({ before: ({ snapshot }) => {
+    snapshot.public_state.ledger.push(ledgerRow({ takedown_at: at, takedown_reason: 'sample_reason', takedown_by: 'Sample Publisher' }));
+  } });
+  const after = clipIn(down('2026-12-01T11:30:00Z'), SOLO);
+  assert.deepEqual(after.reasons, ['approval_stale']);
+  assert.match(after.details.approval_stale, /taken down after the decision/);
+  assert.equal(after.ready_for_packet, true);
+  assert.deepEqual(after.warnings, ['taken_down_before']);
+  // Approved again after the takedown, it may go back up.
+  const earlier = clipIn(down('2026-12-01T10:00:00Z'), SOLO);
+  assert.deepEqual(earlier.reasons, []);
+  assert.deepEqual(earlier.warnings, ['taken_down_before']);
+  // Only that clip: its owner's other clips are not held back.
+  assert.deepEqual(clipIn(down('2026-12-01T11:30:00Z'), GROUP).reasons, []);
 });
 
 const boundary = (change = {}) => ({
@@ -1052,114 +961,117 @@ const rightsHold = (change = {}) => ({
 const binding = (change = {}) => ({ source_id: SOURCE, root_media_id: ROOT, root_offset_ms: 0, verified_at: '2026-11-01T10:00:00Z', revoked_at: null, ...change });
 const fromSource = (start, end) => ({ source_id: SOURCE, root_media_id: null, window: start === null ? null : { start_ms: start, end_ms: end, basis: 'sample' } });
 
-test('clip sensitive_range: it overlaps a recorded boundary on its own recording', () => {
-  const at = (start, end, sensitive = { operator_boundaries: [boundary()] }) => judged({ before: ({ snapshot }) => {
+// A recorded sensitive range is shown to Ford and never holds a clip back (decision 34). Where it
+// applies is still worked out with care, so he sees the right ones.
+test('sensitive range: a clip that overlaps a recorded boundary on its own recording is flagged', () => {
+  const at = (start, end, sensitive = { operator_boundaries: [boundary()] }) => clipIn(judged({ before: ({ snapshot }) => {
     snapClip(snapshot, SOLO).source = fromSource(start, end);
     Object.assign(snapshot.sensitive, sensitive);
-  } });
-  assert.deepEqual(clipIn(at(94000, 120000), SOLO).reasons, ['sensitive_range']);
-  assert.equal(clipIn(at(94000, 120000), SOLO).ready_for_packet, false);
+  } }), SOLO);
+  const overlapping = at(94000, 120000);
+  assert.deepEqual(overlapping.warnings, ['sensitive_range']);
+  assert.deepEqual(overlapping.reasons, []);
+  assert.equal(overlapping.eligible, true);
+  assert.match(overlapping.warning_details.sensitive_range, /overlaps a recorded sensitive range/);
   // Touching the edge is not overlapping.
-  assert.deepEqual(clipIn(at(95000, 120000), SOLO).reasons, []);
-  assert.deepEqual(clipIn(at(30000, 90000), SOLO).reasons, []);
+  assert.deepEqual(at(95000, 120000).warnings, []);
+  assert.deepEqual(at(30000, 90000).warnings, []);
   // The earlier dropped range counts as well.
-  assert.deepEqual(clipIn(at(20500, 30000), SOLO).reasons, ['sensitive_range']);
+  assert.deepEqual(at(20500, 30000).warnings, ['sensitive_range']);
   // A boundary that was withdrawn does not.
-  assert.deepEqual(clipIn(at(94000, 120000, { operator_boundaries: [boundary({ revoked_at: CONFIRMED })] }), SOLO).reasons, []);
-  assert.deepEqual(clipIn(at(30000, 90000), SOLO).warnings, []);
+  assert.deepEqual(at(94000, 120000, { operator_boundaries: [boundary({ revoked_at: CONFIRMED })] }).warnings, []);
 });
 
-test('clip sensitive_range: a rights hold on the root recording reaches the clip through its source', () => {
-  const at = (start, end, offset = 0, change = {}) => judged({ before: ({ snapshot }) => {
+test('sensitive range: a rights hold on the root recording reaches the clip through its source', () => {
+  const at = (start, end, offset = 0, change = {}) => clipIn(judged({ before: ({ snapshot }) => {
     snapClip(snapshot, SOLO).source = fromSource(start, end);
     snapshot.sensitive.rights_holds = [rightsHold()];
     snapshot.sensitive.source_bindings = [binding({ root_offset_ms: offset, ...change })];
-  } });
-  assert.deepEqual(clipIn(at(94000, 120000), SOLO).reasons, ['sensitive_range']);
-  assert.deepEqual(clipIn(at(96000, 120000), SOLO).reasons, []);
+  } }), SOLO).warnings;
+  assert.deepEqual(at(94000, 120000), ['sensitive_range']);
+  assert.deepEqual(at(96000, 120000), []);
   // The source starts 80 seconds into the root, so 12 to 20 seconds of it is 92 to 100 of the root.
-  assert.deepEqual(clipIn(at(12000, 20000, 80000), SOLO).reasons, ['sensitive_range']);
-  assert.deepEqual(clipIn(at(16000, 20000, 80000), SOLO).reasons, []);
-  // A link that was withdrawn still says which recording it is, but not where: that blocks.
-  assert.deepEqual(clipIn(at(96000, 120000, 0, { revoked_at: CONFIRMED }), SOLO).reasons, ['sensitive_range']);
+  assert.deepEqual(at(12000, 20000, 80000), ['sensitive_range']);
+  assert.deepEqual(at(16000, 20000, 80000), []);
+  // A link that was withdrawn still says which recording it is, but not where.
+  assert.deepEqual(at(96000, 120000, 0, { revoked_at: CONFIRMED }), ['sensitive_range']);
 });
 
-test('clip sensitive_range: on a recording with a range, a clip with no known place is blocked', () => {
-  const unplaced = judged({ before: ({ snapshot }) => {
+test('sensitive range: on a recording with a range, a clip with no known place is flagged', () => {
+  const unplaced = clipIn(judged({ before: ({ snapshot }) => {
     snapClip(snapshot, SOLO).source = fromSource(null);
     snapshot.sensitive.operator_boundaries = [boundary()];
-  } });
-  assert.deepEqual(clipIn(unplaced, SOLO).reasons, ['sensitive_range']);
-  assert.match(clipIn(unplaced, SOLO).details.sensitive_range, /place in that recording is not on record/);
+  } }), SOLO);
+  assert.deepEqual(unplaced.warnings, ['sensitive_range']);
+  assert.deepEqual(unplaced.reasons, []);
+  assert.match(unplaced.warning_details.sensitive_range, /place in that recording is not on record/);
 
-  const garbled = judged({ before: ({ snapshot }) => {
+  const garbled = clipIn(judged({ before: ({ snapshot }) => {
     snapClip(snapshot, SOLO).source = { source_id: SOURCE, root_media_id: null, window: { start_ms: '94000', end_ms: null, basis: 'sample' } };
     snapshot.sensitive.operator_boundaries = [boundary()];
-  } });
-  assert.deepEqual(clipIn(garbled, SOLO).reasons, ['sensitive_range']);
+  } }), SOLO);
+  assert.deepEqual(garbled.warnings, ['sensitive_range']);
 
-  const namedRoot = judged({ before: ({ snapshot }) => {
+  const namedRoot = clipIn(judged({ before: ({ snapshot }) => {
     snapClip(snapshot, SOLO).source = { source_id: null, root_media_id: ROOT, window: { start_ms: 94000, end_ms: 99000, basis: 'sample' } };
     snapshot.sensitive.rights_holds = [rightsHold()];
-  } });
-  assert.deepEqual(clipIn(namedRoot, SOLO).reasons, ['sensitive_range']);
+  } }), SOLO);
+  assert.deepEqual(namedRoot.warnings, ['sensitive_range']);
 });
 
-test('clip sensitive_range: the verified place of a clip in its source is checked too', () => {
-  const result = judged({ before: ({ snapshot }) => {
+test('sensitive range: the verified place of a clip in its source is checked too', () => {
+  const item = clipIn(judged({ before: ({ snapshot }) => {
     snapClip(snapshot, SOLO).membership = { source_id: SOURCE, start_ms: 94000, end_ms: 99000, verified_at: CONFIRMED, revoked_at: null };
     snapshot.sensitive.operator_boundaries = [boundary()];
-  } });
-  assert.deepEqual(clipIn(result, SOLO).reasons, ['sensitive_range']);
+  } }), SOLO);
+  assert.deepEqual(item.warnings, ['sensitive_range']);
+  assert.deepEqual(item.reasons, []);
 });
 
-test('clip sensitive_range: with no recording on record, a range against the same person blocks, otherwise it warns', () => {
-  const stranger = judged({ before: ({ snapshot }) => { snapshot.sensitive.operator_boundaries = [boundary()]; } });
-  assert.deepEqual(clipIn(stranger, SOLO).reasons, []);
-  assert.ok(clipIn(stranger, SOLO).warnings.includes('sensitive_check_not_run'));
+test('sensitive range: with no recording on record, only a range against someone in the clip is flagged', () => {
+  const stranger = clipIn(judged({ before: ({ snapshot }) => { snapshot.sensitive.operator_boundaries = [boundary()]; } }), SOLO);
+  assert.deepEqual(stranger.warnings, []);
 
   const samePerson = judged({ before: ({ snapshot }) => { snapshot.sensitive.operator_boundaries = [boundary({ participant_id: RETURNING })]; } });
-  assert.deepEqual(clipIn(samePerson, SOLO).reasons, ['sensitive_range']);
-  assert.deepEqual(clipIn(samePerson, NEW_SOLO).reasons, []);
+  assert.deepEqual(clipIn(samePerson, SOLO).warnings, ['sensitive_range']);
+  assert.deepEqual(clipIn(samePerson, SOLO).reasons, []);
+  assert.match(clipIn(samePerson, SOLO).warning_details.sensitive_range, /recorded against someone in it/);
+  assert.deepEqual(clipIn(samePerson, NEW_SOLO).warnings, []);
 
   const sameRow = judged({ before: ({ snapshot }) => { snapshot.sensitive.rights_holds = [rightsHold({ leader_id: ROW_RETURNING })]; } });
-  assert.deepEqual(clipIn(sameRow, SOLO).reasons, ['sensitive_range']);
+  assert.deepEqual(clipIn(sameRow, SOLO).warnings, ['sensitive_range']);
 });
 
-test('clip sensitive_range: a range against the 2025 profile someone is matched to counts as theirs', () => {
+test('sensitive range: a range against the 2025 profile someone is matched to counts as theirs', () => {
   const hold = rightsHold({ leader_id: ROW_2025, root_media_id: uuid(601) });
   const held = judged({ before: ({ snapshot }) => { snapshot.sensitive.rights_holds = [hold]; } });
-  // The person is told about it and is not blocked by it.
   assert.deepEqual(personIn(held, RETURNING).reasons, []);
-  assert.ok(personIn(held, RETURNING).warnings.includes('rights_hold_on_profile'));
-  // Their clips cannot be placed against it, so they wait.
-  assert.deepEqual(clipIn(held, SOLO).reasons, ['sensitive_range']);
-  assert.equal(clipIn(held, SOLO).ready_for_packet, false);
-  assert.match(clipIn(held, SOLO).details.sensitive_range, /recorded against someone in it/);
-  assert.deepEqual(clipIn(held, GROUP).reasons, ['sensitive_range']);
-  // A clip that shows nobody the hold is about only carries the warning.
-  assert.deepEqual(clipIn(held, NEW_SOLO).reasons, []);
-  assert.ok(clipIn(held, NEW_SOLO).warnings.includes('sensitive_check_not_run'));
-  // Once the clip's recording is on record and clear of the hold, it passes.
+  assert.deepEqual(personIn(held, RETURNING).warnings, ['rights_hold_on_profile']);
+  assert.deepEqual(clipIn(held, SOLO).reasons, []);
+  assert.deepEqual(clipIn(held, SOLO).warnings, ['sensitive_range']);
+  assert.deepEqual(clipIn(held, GROUP).warnings, ['sensitive_range', 'others_on_camera']);
+  // A clip that shows nobody the hold is about says nothing.
+  assert.deepEqual(clipIn(held, NEW_SOLO).warnings, []);
+  // Once the clip's recording is on record and clear of the hold, nothing is said.
   const placed = judged({ before: ({ snapshot }) => {
     snapshot.sensitive.rights_holds = [hold];
     snapClip(snapshot, SOLO).source = { source_id: uuid(600), root_media_id: null, window: null };
   } });
-  assert.deepEqual(clipIn(placed, SOLO).reasons, []);
   assert.deepEqual(clipIn(placed, SOLO).warnings, []);
 });
 
-test('clip sensitive_range: a range against anyone else on camera counts for a group clip', () => {
+test('sensitive range: a range against anyone else on camera counts for a group clip', () => {
   const result = judged({ before: ({ snapshot }) => { snapshot.sensitive.operator_boundaries = [boundary({ participant_id: GUEST })]; } });
-  assert.deepEqual(clipIn(result, GROUP).reasons, ['sensitive_range']);
+  assert.deepEqual(clipIn(result, GROUP).warnings, ['sensitive_range', 'others_on_camera']);
+  assert.deepEqual(clipIn(result, GROUP).reasons, []);
   // The owner's solo clip does not show that person.
-  assert.deepEqual(clipIn(result, SOLO).reasons, []);
+  assert.deepEqual(clipIn(result, SOLO).warnings, []);
   const byRow = judged({ before: ({ snapshot }) => { snapshot.sensitive.rights_holds = [rightsHold({ leader_id: ROW_GUEST })]; } });
-  assert.deepEqual(clipIn(byRow, GROUP).reasons, ['sensitive_range']);
-  assert.deepEqual(clipIn(byRow, SOLO).reasons, []);
+  assert.deepEqual(clipIn(byRow, GROUP).warnings, ['sensitive_range', 'others_on_camera']);
+  assert.deepEqual(clipIn(byRow, SOLO).warnings, []);
 });
 
-test('clip sensitive_range: a clip from a recording with no recorded range is clear and carries no warning', () => {
+test('sensitive range: a clip from a recording with no recorded range carries no warning', () => {
   const result = judged({ before: ({ snapshot }) => {
     snapClip(snapshot, SOLO).source = { source_id: uuid(600), root_media_id: null, window: null };
     snapshot.sensitive.operator_boundaries = [boundary()];
@@ -1210,73 +1122,72 @@ test('clip no_transcript: no caption file, or an empty one', () => {
   assert.deepEqual(clipIn(asText, SOLO).reasons, []);
 });
 
-test('clip group_roster_missing: a group clip, or a kind nobody has seen, with no on-camera list', () => {
+test('a group clip with no on-camera list is shown, and holds nothing back', () => {
   const noRoster = judged({ before: ({ inputs }) => { inputs.group_rosters = {}; } });
-  assert.deepEqual(clipIn(noRoster, GROUP).reasons, ['group_roster_missing']);
-  assert.equal(clipIn(noRoster, GROUP).on_camera, null);
-  assert.equal(clipIn(noRoster, GROUP).ready_for_packet, false);
-  assert.deepEqual(clipIn(noRoster, SOLO).reasons, []);
+  const group = clipIn(noRoster, GROUP);
+  assert.deepEqual(group.reasons, []);
+  assert.equal(group.eligible, true);
+  assert.deepEqual(group.warnings, ['cast_unknown']);
+  assert.equal(group.on_camera, null);
+  assert.deepEqual(clipIn(noRoster, SOLO).warnings, []);
 
   for (const kind of [null, 'panel']) {
-    const result = judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).kind = kind; } });
-    assert.deepEqual(clipIn(result, SOLO).reasons, ['group_roster_missing'], String(kind));
-    assert.equal(clipIn(result, SOLO).public_kind, 'group');
+    const item = clipIn(judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).kind = kind; } }), SOLO);
+    assert.deepEqual(item.reasons, [], String(kind));
+    assert.deepEqual(item.warnings, ['cast_unknown'], String(kind));
+    assert.equal(item.public_kind, 'group');
   }
 });
 
-test('clip group_roster_missing: a list for that one clip is enough, and wins over the session list', () => {
-  const override = judged({ before: ({ inputs }) => {
+test('an on-camera list for that one clip is enough, and wins over the session list', () => {
+  const override = clipIn(judged({ before: ({ inputs }) => {
     inputs.group_rosters = {};
     inputs.on_camera_overrides[GROUP] = { participants: [NEWCOMER], confirmed_at: CONFIRMED };
-  } });
-  assert.deepEqual(clipIn(override, GROUP).reasons, []);
-  assert.deepEqual(clipIn(override, GROUP).on_camera, [RETURNING, NEWCOMER]);
+  } }), GROUP);
+  assert.deepEqual(override.warnings, []);
+  assert.deepEqual(override.on_camera, [RETURNING, NEWCOMER]);
 
-  const both = judged({ before: ({ inputs }) => { inputs.on_camera_overrides[GROUP] = { participants: [RETURNING], confirmed_at: CONFIRMED }; } });
-  assert.deepEqual(clipIn(both, GROUP).on_camera, [RETURNING]);
+  const both = clipIn(judged({ before: ({ inputs }) => { inputs.on_camera_overrides[GROUP] = { participants: [RETURNING], confirmed_at: CONFIRMED }; } }), GROUP);
+  assert.deepEqual(both.on_camera, [RETURNING]);
   // The session list still says who else, outside the class, is in the room.
-  assert.deepEqual(clipIn(both, GROUP).others, [{ label: 'Sample Visitor', cleared: true }]);
+  assert.deepEqual(both.others, [{ label: 'Sample Visitor', cleared: true }]);
+  const three = clipIn(judged({ before: ({ inputs }) => { inputs.group_rosters['GS-1'].participants = [RETURNING, GUEST, NEWCOMER]; } }), GROUP);
+  assert.deepEqual(three.on_camera, [RETURNING, NEWCOMER, GUEST]);
 });
 
-test('clip group_member_not_eligible: a group clip clears only when every person on camera clears', () => {
-  const blocked = judged({ before: ({ snapshot }) => { snapPerson(snapshot, GUEST).revocations = [{ id: uuid(7), scope: 'clips', received_at: CONFIRMED, honor_by: CONFIRMED, honored_at: null, received_via: null }]; } });
-  const item = clipIn(blocked, GROUP);
-  assert.deepEqual(item.reasons, ['group_member_not_eligible']);
-  assert.deepEqual(item.on_camera_blocked, [GUEST]);
-  assert.equal(item.ready_for_packet, false);
-  assert.match(item.details.group_member_not_eligible, /1 of the 1 other person/);
-  // The owner and their solo clip are not held up by it.
-  assert.deepEqual(personIn(blocked, RETURNING).reasons, []);
-  assert.deepEqual(clipIn(blocked, SOLO).reasons, []);
-
-  // Three on camera: one failing person is enough, and it clears once all three clear.
-  const three = (before = () => {}) => judged({ before: (w) => { w.inputs.group_rosters['GS-1'].participants = [RETURNING, GUEST, NEWCOMER]; before(w); } });
-  assert.deepEqual(clipIn(three(), GROUP).reasons, []);
-  assert.deepEqual(clipIn(three(), GROUP).on_camera, [RETURNING, NEWCOMER, GUEST]);
-  const oneOut = clipIn(three(({ snapshot }) => { snapPerson(snapshot, NEWCOMER).has_sign_in = false; }), GROUP);
-  assert.deepEqual(oneOut.reasons, ['group_member_not_eligible']);
-  assert.deepEqual(oneOut.on_camera_blocked, [NEWCOMER]);
+// Decision 34: no one's approval is needed, including that of the others on camera in a group clip.
+test('a group clip is not held back by anyone else on camera', () => {
+  const withdrawal = [{ id: uuid(7), scope: 'clips', received_at: CONFIRMED, honor_by: CONFIRMED, honored_at: null, received_via: null }];
+  const cases = {
+    'a withdrawal on record': { before: ({ snapshot }) => { snapPerson(snapshot, GUEST).revocations = withdrawal; } },
+    'declined in the portal': { before: ({ snapshot }) => { snapPerson(snapshot, GUEST).status = 'declined'; } },
+    'not matched yet': { before: ({ inputs }) => { delete inputs.people[GUEST].match; } },
+    'held in the packet': { after: ({ decisions }) => { decisions.people[GUEST].decision = 'hold'; } },
+    'not in the snapshot': { before: ({ inputs }) => { inputs.group_rosters['GS-1'].participants.push(OUTSIDER); } },
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    const result = judged(change);
+    const item = clipIn(result, GROUP);
+    assert.deepEqual(item.reasons, [], name);
+    assert.equal(item.eligible, true, name);
+    assert.deepEqual(item.warnings, ['others_on_camera'], name);
+    assert.equal(Object.hasOwn(item, 'on_camera_blocked'), false, name);
+    // Nor are its owner and the owner's solo clip.
+    assert.deepEqual(personIn(result, RETURNING).reasons, [], name);
+    assert.deepEqual(clipIn(result, SOLO).reasons, [], name);
+  }
+  assert.deepEqual(clipIn(judged(cases['not in the snapshot']), GROUP).on_camera, [RETURNING, GUEST, OUTSIDER]);
 });
 
-test('clip group_member_not_eligible: someone on camera who is not in the snapshot counts as not cleared', () => {
-  const result = judged({ before: ({ inputs }) => { inputs.group_rosters['GS-1'].participants.push(OUTSIDER); } });
-  assert.deepEqual(clipIn(result, GROUP).reasons, ['group_member_not_eligible']);
-  assert.deepEqual(clipIn(result, GROUP).on_camera_blocked, [OUTSIDER]);
-  assert.equal(clipIn(result, GROUP).ready_for_packet, false);
-});
-
-test('clip group_member_not_eligible: a member who only waits on Ford does not keep the clip out of a packet', () => {
-  const result = judged({ after: ({ decisions }) => { decisions.people[GUEST].decision = 'hold'; } });
-  assert.deepEqual(clipIn(result, GROUP).reasons, ['group_member_not_eligible']);
-  assert.equal(clipIn(result, GROUP).eligible, false);
-  assert.equal(clipIn(result, GROUP).ready_for_packet, true);
-});
-
-test('clip others_not_cleared: someone on camera from outside the class has not been cleared', () => {
-  const result = judged({ before: ({ inputs }) => { inputs.group_rosters['GS-1'].others.push({ label: 'Second Visitor', cleared: false }); } });
-  assert.deepEqual(clipIn(result, GROUP).reasons, ['others_not_cleared']);
-  assert.equal(clipIn(result, GROUP).ready_for_packet, false);
-  assert.match(clipIn(result, GROUP).details.others_not_cleared, /^1 person/);
+test('someone on camera from outside the class is shown, cleared or not', () => {
+  const one = clipIn(judged(), GROUP);
+  assert.deepEqual(one.warnings, ['others_on_camera']);
+  assert.equal(one.warning_details.others_on_camera, '1 person on camera is not a participant.');
+  const two = clipIn(judged({ before: ({ inputs }) => { inputs.group_rosters['GS-1'].others.push({ label: 'Second Visitor', cleared: false }); } }), GROUP);
+  assert.deepEqual(two.reasons, []);
+  assert.equal(two.eligible, true);
+  assert.equal(two.warning_details.others_on_camera, '2 people on camera are not participants.');
+  assert.deepEqual(two.others, [{ label: 'Sample Visitor', cleared: true }, { label: 'Second Visitor', cleared: false }]);
 });
 
 test('clip approval_stale: what Ford approved is no longer what the portal holds', () => {
@@ -1324,13 +1235,11 @@ test('clip not_approved: no decision, a hold, or a decision dated in the future'
 // Headshots
 // ---------------------------------------------------------------------------------------------
 
-test('headshot headshot_unusable: not on file, replaced, never delivered, or no usable version', () => {
+test('headshot headshot_unusable: not on file, replaced, or no usable version', () => {
   const cases = {
     'not among their files': ({ inputs }) => { inputs.people[NEWCOMER].headshot.deliverable_id = uuid(77); },
     'replaced by a newer file': ({ snapshot }) => { snapPerson(snapshot, NEWCOMER).headshots[0].superseded_at = CONFIRMED; },
-    'never delivered to them': ({ snapshot }) => { snapPerson(snapshot, NEWCOMER).headshots[0].delivered_at = null; },
     'no retouched version': ({ snapshot }) => { snapPerson(snapshot, NEWCOMER).headshots[0].retouched_url = null; },
-    'retouched version not reviewed': ({ snapshot }) => { snapPerson(snapshot, NEWCOMER).headshots[0].retouched_reviewed_at = null; },
   };
   for (const [name, before] of Object.entries(cases)) {
     const result = judged({ before });
@@ -1343,12 +1252,27 @@ test('headshot headshot_unusable: not on file, replaced, never delivered, or no 
   // The original is fine without a retouched version when the original is the one chosen.
   const original = judged({ before: ({ snapshot }) => { Object.assign(snapPerson(snapshot, GUEST).headshots[0], { retouched_url: null, retouched_reviewed_at: null }); } });
   assert.deepEqual(shotIn(original, GUEST).reasons, []);
+  assert.deepEqual(shotIn(original, GUEST).warnings, []);
+});
+
+test('a headshot never delivered in the portal, or a retouch not reviewed there, is shown and holds nothing back', () => {
+  const undelivered = judged({ before: ({ snapshot }) => { snapPerson(snapshot, NEWCOMER).headshots[0].delivered_at = null; } });
+  assert.deepEqual(shotIn(undelivered, NEWCOMER).reasons, []);
+  assert.deepEqual(shotIn(undelivered, NEWCOMER).warnings, ['headshot_not_delivered']);
+  assert.deepEqual(personIn(undelivered, NEWCOMER).reasons, []);
+  const unreviewed = judged({ before: ({ snapshot }) => { snapPerson(snapshot, NEWCOMER).headshots[0].retouched_reviewed_at = null; } });
+  assert.deepEqual(shotIn(unreviewed, NEWCOMER).reasons, []);
+  assert.deepEqual(shotIn(unreviewed, NEWCOMER).warnings, ['retouch_not_reviewed']);
+  // An unreviewed retouch says nothing when the original is the one chosen.
+  const original = judged({ before: ({ snapshot }) => { snapPerson(snapshot, GUEST).headshots[0].retouched_reviewed_at = null; } });
+  assert.deepEqual(shotIn(original, GUEST).warnings, []);
 });
 
 test('headshot owner_not_eligible: the person fails a rule of their own', () => {
-  const result = judged({ before: ({ snapshot }) => { snapPerson(snapshot, NEWCOMER).has_sign_in = false; } });
+  const result = judged({ before: ({ inputs }) => { delete inputs.people[NEWCOMER].profile; } });
   assert.deepEqual(shotIn(result, NEWCOMER).reasons, ['owner_not_eligible']);
   assert.equal(shotIn(result, NEWCOMER).ready_for_packet, false);
+  assert.match(shotIn(result, NEWCOMER).details.owner_not_eligible, /profile_incomplete/);
   // Waiting on each other is not a reason: before any packet, both are ready for one.
   const w = world();
   const undecided = evaluate({ snapshot: w.snapshot, inputs: w.inputs, decisions: null, now: NOW });
@@ -1407,21 +1331,51 @@ test('warnings are shown and never block', () => {
     snapPerson(snapshot, RETURNING).portal.review_opened_at = null;
     snapPerson(snapshot, RETURNING).match_hint.candidate_count = 0;
     snapPerson(snapshot, NEWCOMER).match_hint.candidate_count = 2;
-    snapPerson(snapshot, NEWCOMER).headshots[0].delivered_at = '2026-11-14T12:00:00Z';
-    snapshot.event.cohort_review_close_at = '2026-12-20T05:00:00Z';
+    snapPerson(snapshot, NEWCOMER).headshots[0].delivered_at = null;
   } });
   assert.deepEqual(clipIn(result, SOLO).reasons, []);
-  assert.deepEqual(clipIn(result, SOLO).warnings, ['private_draft_label', 'finishing_held', 'sensitive_check_not_run', 'playback_not_signed']);
+  assert.deepEqual(clipIn(result, SOLO).warnings, ['private_draft_label', 'finishing_held', 'playback_not_signed']);
   assert.deepEqual(personIn(result, RETURNING).reasons, []);
-  assert.deepEqual(personIn(result, RETURNING).warnings, ['portal_never_opened', 'portal_has_no_match', 'cohort_review_open']);
-  assert.deepEqual(personIn(result, NEWCOMER).warnings, ['portal_suggests_match', 'cohort_review_open']);
-  assert.deepEqual(shotIn(result, NEWCOMER).warnings, ['headshot_delivered_late']);
+  assert.deepEqual(personIn(result, RETURNING).warnings, ['portal_never_opened', 'portal_has_no_match']);
+  assert.deepEqual(personIn(result, NEWCOMER).warnings, ['portal_suggests_match']);
+  assert.deepEqual(shotIn(result, NEWCOMER).warnings, ['headshot_not_delivered']);
   for (const item of [...result.people, ...result.clips, ...result.headshots]) {
     assert.equal(item.eligible, true);
     assert.deepEqual(Object.keys(item.warning_details), item.warnings);
   }
   const draftStage = judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).labels.stage_state = 'PRIVATE_REVISED_DRAFT'; } });
   assert.ok(clipIn(draftStage, SOLO).warnings.includes('private_draft_label'));
+});
+
+// Decision 34 (2026-12-05), all at once: Ford cleared every 2026 clip for release, and no one's
+// approval is needed. Everything the portal records about wishes and privacy is shown, and none of it blocks.
+test('everything about wishes and privacy at once is shown, and holds nothing back', () => {
+  const result = judged({ before: ({ snapshot, inputs }) => {
+    const p = snapPerson(snapshot, RETURNING);
+    p.status = 'withdrawn';
+    p.releases = [release({ grants: { content_license: false, name_likeness: false, recording: true } })];
+    p.revocations = [{ id: uuid(7), scope: 'all', received_at: CONFIRMED, honor_by: CONFIRMED, honored_at: null, received_via: null }];
+    p.has_sign_in = false;
+    p.portal.owner_access = false;
+    p.portal.restricted = true;
+    p.portal.review_opened_at = null;
+    snapPerson(snapshot, GUEST).status = 'declined';
+    const c = snapClip(snapshot, SOLO);
+    c.holds = ['A note'];
+    c.edit_jobs = [editJob(SOLO, 'clarify')];
+    c.feedback = [feedbackRow(SOLO, 'v1')];
+    snapshot.sensitive.operator_boundaries = [boundary({ participant_id: RETURNING })];
+    inputs.group_rosters['GS-1'].others.push({ label: 'Second Visitor', cleared: false });
+  } });
+  for (const item of [personIn(result, RETURNING), personIn(result, GUEST), clipIn(result, SOLO), clipIn(result, GROUP)]) {
+    assert.deepEqual(item.reasons, [], JSON.stringify(item.details));
+    assert.equal(item.eligible, true);
+  }
+  assert.deepEqual(personIn(result, RETURNING).warnings, ['portal_status', 'release_says_no', 'withdrawal_on_record', 'review_restricted', 'portal_never_opened']);
+  assert.deepEqual(personIn(result, GUEST).warnings, ['portal_status']);
+  assert.deepEqual(clipIn(result, SOLO).warnings, ['open_hold', 'open_edit_request', 'feedback_on_clip', 'sensitive_range']);
+  assert.deepEqual(clipIn(result, GROUP).warnings, ['sensitive_range', 'others_on_camera']);
+  assert.deepEqual(publishItems(result).clips.map((item) => item.format_id), [SOLO, NEW_SOLO, GROUP]);
 });
 
 test('warnings from the video host: downloadable files, or a record that was not read', () => {
@@ -1433,12 +1387,6 @@ test('warnings from the video host: downloadable files, or a record that was not
   assert.deepEqual(clipIn(result, SOLO).reasons, []);
   // Without host records nothing is said about the host either way.
   assert.ok(!clipIn(run(w), SOLO).warnings.some((code) => code === 'downloads_enabled' || code === 'video_host_not_checked'));
-});
-
-test('notes: the portal\'s own review setting, when it differs from five business days', () => {
-  const result = judged({ before: ({ snapshot }) => { snapshot.event.cohort_review_window_days = 7; } });
-  assert.deepEqual(result.notes.map((note) => note.code), ['review_window_setting']);
-  assert.match(result.notes[0].text, /7 days.*5 business days/);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1466,16 +1414,23 @@ test('someone already public keeps their approval, bound to the version that is 
   assert.equal(item.approval.source, 'ledger');
   assert.equal(item.approval.content_sha256, HASH);
   // Their other clips were never approved.
-  assert.deepEqual(clipIn(result, GROUP).reasons, ['group_member_not_eligible', 'not_approved']);
+  assert.deepEqual(clipIn(result, GROUP).reasons, ['not_approved']);
   assert.equal(result.summary.clips.live, 1);
 });
 
-test('a live clip stops qualifying when the rules stop holding', () => {
+test('appearing on camera in someone else\'s live clip gives no standing approval of one\'s own', () => {
+  const result = liveWorld((s) => { s.public_state.ledger[0].on_camera_participant_ids = [RETURNING, GUEST]; });
+  assert.equal(personIn(result, GUEST).live, false);
+  assert.equal(personIn(result, GUEST).approval, null);
+  assert.deepEqual(personIn(result, GUEST).reasons, ['no_headshot', 'not_approved']);
+  assert.deepEqual(clipIn(result, SOLO).reasons, []);
+});
+
+test('a live clip stops qualifying when a fact a public page needs stops holding', () => {
   const cases = {
     version_changed: (s) => { snapClip(s, SOLO).review_version = 'v2'; snapClip(s, SOLO).video.review_version = 'v2'; snapClip(s, SOLO).siblings[0].review_version = 'v2'; },
-    open_hold: (s) => { snapClip(s, SOLO).holds = ['A new note']; },
-    owner_not_eligible: (s) => { snapPerson(s, RETURNING).revocations = [{ id: uuid(7), scope: 'all', received_at: CONFIRMED, honor_by: CONFIRMED, honored_at: null, received_via: null }]; },
-    unread_feedback: (s) => { snapClip(s, SOLO).feedback = [feedbackRow(SOLO, 'v1', { saved_at: '2026-11-28T10:00:00Z' })]; },
+    owner_not_eligible: (s) => { snapLeader(s, ROW_2025).visibility = 'private'; },
+    no_transcript: (s) => { snapClip(s, SOLO).captions.bytes = 0; },
     approval_stale: (s) => { s.public_state.clips[0].fingerprint_ok = false; },
   };
   for (const [code, change] of Object.entries(cases)) {
@@ -1499,21 +1454,22 @@ test('a live clip stops qualifying when the rules stop holding', () => {
   assert.match(otherCaptions.details.approval_stale, /caption file changed after it was published/);
 });
 
-test('a live clip: feedback from before it was published is settled, later feedback is not', () => {
-  const before = clipIn(liveWorld((s) => { snapClip(s, SOLO).feedback = [feedbackRow(SOLO, 'v1', { saved_at: '2026-11-15T10:00:00Z' })]; }), SOLO);
-  assert.deepEqual(before.reasons, []);
-  // When the ledger kept the hash Ford saw, that decides instead of the clock.
-  const note = feedbackRow(SOLO, 'v1', { saved_at: '2026-11-15T10:00:00Z' });
-  const kept = clipIn(liveWorld((s) => {
-    snapClip(s, SOLO).feedback = [note];
-    s.public_state.ledger[0].evidence = { seen: { feedback_sha256: feedbackFingerprint([note]) } };
-  }), SOLO);
-  assert.deepEqual(kept.reasons, []);
-  const changed = clipIn(liveWorld((s) => {
-    snapClip(s, SOLO).feedback = [{ ...note, note: 'Edited later.' }];
-    s.public_state.ledger[0].evidence = { seen: { feedback_sha256: feedbackFingerprint([note]) } };
-  }), SOLO);
-  assert.deepEqual(changed.reasons, ['unread_feedback']);
+test('a live clip stays up through a hold note, a withdrawal or later feedback, and shows them', () => {
+  const withdrawal = (s) => { snapPerson(s, RETURNING).revocations = [{ id: uuid(7), scope: 'all', received_at: CONFIRMED, honor_by: CONFIRMED, honored_at: null, received_via: null }]; };
+  const cases = {
+    'a new hold note': [(s) => { snapClip(s, SOLO).holds = ['A new note']; }, ['open_hold']],
+    'a withdrawal': [withdrawal, []],
+    'feedback after it was published': [(s) => { snapClip(s, SOLO).feedback = [feedbackRow(SOLO, 'v1', { saved_at: '2026-11-28T10:00:00Z' })]; }, ['feedback_on_clip']],
+  };
+  for (const [name, [change, warnings]] of Object.entries(cases)) {
+    const result = liveWorld(change);
+    const item = clipIn(result, SOLO);
+    assert.deepEqual(item.reasons, [], name);
+    assert.equal(item.eligible, true, name);
+    assert.deepEqual(item.warnings, warnings, name);
+    assert.deepEqual(liveFindings(result).clips, [], name);
+  }
+  assert.deepEqual(personIn(liveWorld(withdrawal), RETURNING).warnings, ['withdrawal_on_record']);
 });
 
 test('a live clip with no active landscape version left is reported', () => {
@@ -1623,9 +1579,9 @@ test('a live headshot with no file chosen, or of someone outside the snapshot, i
   assert.deepEqual(personIn(unchosen, NEWCOMER).reasons, []);
   assert.deepEqual(publishItems(unchosen).headshots, []);
 
-  const lost = withLiveHeadshot(({ snapshot, inputs }) => {
+  const lost = withLiveHeadshot(({ inputs }) => {
     delete inputs.people[NEWCOMER].headshot;
-    snapPerson(snapshot, NEWCOMER).has_sign_in = false;
+    delete inputs.people[NEWCOMER].profile;
   });
   assert.deepEqual(shotIn(lost, NEWCOMER).reasons, ['owner_not_eligible']);
   // Nothing here can be decided in a packet.
@@ -1644,7 +1600,23 @@ test('a live headshot with no file chosen, or of someone outside the snapshot, i
   assert.equal(liveFindings(scoped).not_checked, 1);
 });
 
-test('a live clip is also judged against the people the ledger recorded on camera', () => {
+test('headshot approval_stale: taken down after Ford approved it, it stays down until he approves it again', () => {
+  const down = (at) => judged({ before: ({ snapshot }) => {
+    snapshot.public_state.ledger.push(headshotRow({ takedown_at: at, takedown_reason: 'sample_reason', takedown_by: 'Sample Publisher' }));
+  } });
+  const after = down('2026-12-01T11:30:00Z');
+  assert.deepEqual(shotIn(after, NEWCOMER).reasons, ['approval_stale']);
+  assert.match(shotIn(after, NEWCOMER).details.approval_stale, /taken down after this decision/);
+  assert.deepEqual(shotIn(after, NEWCOMER).warnings, ['taken_down_before']);
+  // Without an approved headshot they wait as well, on a decision only.
+  assert.deepEqual(personIn(after, NEWCOMER).reasons, ['no_headshot']);
+  assert.equal(personIn(after, NEWCOMER).ready_for_packet, true);
+  const earlier = down('2026-12-01T10:00:00Z');
+  assert.deepEqual(shotIn(earlier, NEWCOMER).reasons, []);
+  assert.deepEqual(personIn(earlier, NEWCOMER).reasons, []);
+});
+
+test('a live clip is checked for sensitive ranges against the people the ledger recorded on camera', () => {
   // The solo clip went public with the guest recorded on camera. Nothing lists the guest now.
   const liveWith = (change = () => {}) => run(world({
     before: ({ snapshot }) => {
@@ -1654,23 +1626,28 @@ test('a live clip is also judged against the people the ledger recorded on camer
     },
     after: ({ decisions }) => { delete decisions.clips[SOLO]; },
   }));
-  assert.deepEqual(clipIn(liveWith(), SOLO).reasons, []);
-  const lost = liveWith((s) => { snapPerson(s, GUEST).has_sign_in = false; });
-  assert.deepEqual(clipIn(lost, SOLO).reasons, ['group_member_not_eligible']);
-  assert.deepEqual(clipIn(lost, SOLO).on_camera, [RETURNING]);
-  assert.deepEqual(clipIn(lost, SOLO).on_camera_blocked, [GUEST]);
-  assert.match(clipIn(lost, SOLO).details.group_member_not_eligible, /1 of the 1 other person on camera does not qualify/);
-  assert.deepEqual(liveFindings(lost).clips.map((found) => found.format_id), [SOLO]);
+  assert.deepEqual(clipIn(liveWith(), SOLO).warnings, []);
+  const flagged = liveWith((s) => { s.sensitive.operator_boundaries = [boundary({ participant_id: GUEST })]; });
+  assert.deepEqual(clipIn(flagged, SOLO).reasons, []);
+  assert.deepEqual(clipIn(flagged, SOLO).warnings, ['sensitive_range']);
+  assert.deepEqual(clipIn(flagged, SOLO).on_camera, [RETURNING]);
+  // Someone recorded on camera who has since withdrawn does not take it down.
+  const withdrawn = liveWith((s) => { snapPerson(s, GUEST).status = 'withdrawn'; });
+  assert.deepEqual(clipIn(withdrawn, SOLO).reasons, []);
+  assert.deepEqual(liveFindings(withdrawn).clips, []);
 });
 
 test('liveFindings lists every live item that no longer passes, with why', () => {
   const clean = liveWorld();
   assert.deepEqual(liveFindings(clean), { clips: [], headshots: [], not_checked: 0 });
 
-  const held = liveWorld((s) => { snapClip(s, SOLO).holds = ['A new note']; });
-  assert.deepEqual(liveFindings(held).clips, [{
-    format_id: SOLO, ledger_id: uuid(100), reasons: ['open_hold'], details: { open_hold: 'The portal shows 1 hold note on this clip.' },
+  const emptied = liveWorld((s) => { snapClip(s, SOLO).captions.bytes = 0; });
+  assert.deepEqual(liveFindings(emptied).clips, [{
+    format_id: SOLO, ledger_id: uuid(100), reasons: ['no_transcript'], details: { no_transcript: 'The caption file is empty or its size is not on record.' },
   }]);
+  // A warning is never a finding.
+  const held = liveWorld((s) => { snapClip(s, SOLO).holds = ['A new note']; });
+  assert.deepEqual(liveFindings(held).clips, []);
 
   // A clip that is live and has no active landscape version left.
   const missing = liveWorld((s) => { s.clips = s.clips.filter((c) => c.format_id !== SOLO); });
@@ -1685,14 +1662,14 @@ test('liveFindings lists every live item that no longer passes, with why', () =>
   const both = withLiveHeadshot(({ snapshot, inputs }) => {
     snapPerson(snapshot, NEWCOMER).headshots.push(headshotFile(uuid(78)));
     inputs.people[NEWCOMER].headshot.deliverable_id = uuid(78);
-    snapPerson(snapshot, NEWCOMER).has_sign_in = false;
+    delete inputs.people[NEWCOMER].profile;
   });
   assert.deepEqual(shotIn(both, NEWCOMER).reasons, ['owner_not_eligible', 'not_approved']);
   assert.deepEqual(liveFindings(both).headshots.map((found) => found.reasons), [['owner_not_eligible']]);
   assert.deepEqual(Object.keys(liveFindings(both).headshots[0].details), ['owner_not_eligible']);
 
   // Things that are not live are not findings, whatever is wrong with them.
-  const notLive = judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).holds = ['A note']; } });
+  const notLive = judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).captions.bytes = 0; } });
   assert.deepEqual(liveFindings(notLive), { clips: [], headshots: [], not_checked: 0 });
 
   throwsCode(() => liveFindings({ ...clean }), 'CV_NOT_AN_EVALUATION');
@@ -1702,7 +1679,7 @@ test('liveFindings lists every live item that no longer passes, with why', () =>
     for (const l of snapshot.site.leaders) delete l.headshot_path;
   } });
   throwsCode(() => liveFindings(run(partial)), 'CV_SNAPSHOT_PARTIAL');
-  assert.throws(() => { liveFindings(held).clips.push({}); }, TypeError);
+  assert.throws(() => { liveFindings(emptied).clips.push({}); }, TypeError);
 });
 
 test('a person who is live under one profile and now matched to another is flagged', () => {
@@ -1715,7 +1692,7 @@ test('a person who is live under one profile and now matched to another is flagg
 // ---------------------------------------------------------------------------------------------
 
 test('packetItems returns what is ready for a decision and nothing else', () => {
-  const w = world({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).holds = ['A note']; } });
+  const w = world({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).captions = null; } });
   const undecided = evaluate({ snapshot: w.snapshot, inputs: w.inputs, decisions: null, now: NOW });
   const items = packetItems(undecided);
   assert.deepEqual(items.people.map((item) => item.participant_id), [RETURNING, NEWCOMER, GUEST]);
@@ -1725,13 +1702,13 @@ test('packetItems returns what is ready for a decision and nothing else', () => 
 });
 
 test('packetItems refuses any item that is not ready for a packet', () => {
-  const w = world({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).holds = ['A note']; } });
+  const w = world({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).captions = null; } });
   const undecided = evaluate({ snapshot: w.snapshot, inputs: w.inputs, decisions: null, now: NOW });
   assert.deepEqual(packetItems(undecided, { clips: [GROUP] }).clips.map((item) => item.format_id), [GROUP]);
   assert.throws(() => packetItems(undecided, { clips: [GROUP, SOLO] }), (error) => {
     assert.equal(error.code, 'CV_NOT_ELIGIBLE');
-    assert.deepEqual(error.items, [{ kind: 'clips', id: SOLO, reasons: ['owner_not_eligible', 'open_hold', 'not_approved'] }]);
-    assert.match(error.message, /open_hold/);
+    assert.deepEqual(error.items, [{ kind: 'clips', id: SOLO, reasons: ['owner_not_eligible', 'no_transcript', 'not_approved'] }]);
+    assert.match(error.message, /no_transcript/);
     return true;
   });
   throwsCode(() => packetItems(undecided, { clips: ['no-such-clip'] }), 'CV_NOT_ELIGIBLE');
@@ -1741,7 +1718,7 @@ test('packetItems refuses any item that is not ready for a packet', () => {
 });
 
 test('publishItems returns only what is eligible', () => {
-  const result = judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).holds = ['A note']; } });
+  const result = judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).captions = null; } });
   const items = publishItems(result);
   assert.deepEqual(items.people.map((item) => item.participant_id), [RETURNING, NEWCOMER, GUEST]);
   assert.deepEqual(items.clips.map((item) => item.format_id), [NEW_SOLO, GROUP]);
@@ -1750,13 +1727,13 @@ test('publishItems returns only what is eligible', () => {
 });
 
 test('publishItems refuses any item that is not marked eligible', () => {
-  const result = judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).holds = ['A note']; } });
+  const result = judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).captions = null; } });
   assert.deepEqual(publishItems(result, { people: [RETURNING], clips: [GROUP] }).clips.map((item) => item.format_id), [GROUP]);
   // An item named twice comes back once.
   assert.deepEqual(publishItems(result, { clips: [GROUP, GROUP] }).clips.map((item) => item.format_id), [GROUP]);
   assert.throws(() => publishItems(result, { people: [RETURNING], clips: [SOLO, GROUP] }), (error) => {
     assert.equal(error.code, 'CV_NOT_ELIGIBLE');
-    assert.deepEqual(error.items, [{ kind: 'clips', id: SOLO, reasons: ['open_hold'] }]);
+    assert.deepEqual(error.items, [{ kind: 'clips', id: SOLO, reasons: ['no_transcript'] }]);
     return true;
   });
   // Ready for a packet is not eligible.
@@ -1786,7 +1763,7 @@ test('both doors refuse anything that evaluate did not return in this run', () =
 });
 
 test('a result cannot be edited into saying yes', () => {
-  const result = judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).holds = ['A note']; } });
+  const result = judged({ before: ({ snapshot }) => { snapClip(snapshot, SOLO).captions = null; } });
   const item = clipIn(result, SOLO);
   assert.throws(() => { item.eligible = true; }, TypeError);
   assert.throws(() => { item.reasons.length = 0; }, TypeError);
@@ -1882,6 +1859,8 @@ test('evaluate accepts a Date and a timestamp for the same moment', () => {
   assert.deepEqual(run(w, { now: new Date(NOW) }), run(w, { now: NOW }));
   assert.equal(run(w).now, '2026-12-01T12:05:00.000Z');
   assert.equal(run(w).snapshot.age_ms, 5 * 60 * 1000);
+  // The facts are judged as of the earlier of the two times: here, the snapshot's.
+  assert.equal(run(w).judged_at, '2026-12-01T12:00:00.000Z');
 });
 
 test('names in the data cannot reach built-in properties', () => {
@@ -1893,7 +1872,8 @@ test('names in the data cannot reach built-in properties', () => {
     c.moment_id = 'toString';
   } });
   const item = clipIn(result, 'constructor');
-  assert.deepEqual(item.reasons, ['group_roster_missing']);
+  assert.deepEqual(item.reasons, []);
+  assert.deepEqual(item.warnings, ['cast_unknown']);
   assert.equal(item.on_camera, null);
 });
 
@@ -1911,7 +1891,8 @@ test('validateDecisions names each problem by its field and never repeats a valu
   refused((d) => { d.clips[SOLO].decision = 'maybe'; }, `decisions.clips.${SOLO}.decision: must be one of: approve, hold, confidential`);
   refused((d) => { d.people[RETURNING].decision = 'confidential'; }, `decisions.people.${RETURNING}.decision: must be one of: approve, hold`);
   refused((d) => { d.clips[SOLO].decided_at = '2026-12-01'; }, `decisions.clips.${SOLO}.decided_at: not a timestamp with a zone`);
-  refused((d) => { delete d.clips[SOLO].feedback_read; }, `decisions.clips.${SOLO}.feedback_read: missing`);
+  // The feedback tick is gone (decision 34), so an old decisions file that carries one is refused.
+  refused((d) => { d.clips[SOLO].feedback_read = true; }, `decisions.clips.${SOLO}.feedback_read: unknown field`);
   refused((d) => { d.clips[SOLO].stale = 'no'; }, `decisions.clips.${SOLO}.stale: not true or false`);
   refused((d) => { delete d.clips[SOLO].seen; }, `decisions.clips.${SOLO}.seen: missing (an approval records what was shown)`);
   refused((d) => { d.clips[SOLO].seen.content_sha256 = 'ABC'; }, `decisions.clips.${SOLO}.seen.content_sha256: not a 64-character hex hash`);
@@ -1924,7 +1905,7 @@ test('validateDecisions names each problem by its field and never repeats a valu
   refused((d) => { d.people[RETURNING] = 'approve'; }, `decisions.people.${RETURNING}: not an object`);
   assert.deepEqual(validateDecisions(null), { ok: false, errors: ['decisions: not an object'] });
   // A hold needs no record of what was shown, and notes are free text.
-  assert.equal(check((d) => { d.clips[SOLO] = { decision: 'hold', decided_at: DECIDED, feedback_read: false, notes: 'Ask about the ending.' }; }).ok, true);
+  assert.equal(check((d) => { d.clips[SOLO] = { decision: 'hold', decided_at: DECIDED, notes: 'Ask about the ending.' }; }).ok, true);
   assert.equal(check((d) => { d.people = {}; d.clips = {}; d.headshots = {}; }).ok, true);
 });
 
@@ -1932,11 +1913,15 @@ test('validateDecisions names each problem by its field and never repeats a valu
 // The code lists
 // ---------------------------------------------------------------------------------------------
 
-test('every code in the plan is here, in a fixed order, with a plain sentence', () => {
-  const planPerson = ['release_refused', 'takedown_requested', 'match_unconfirmed', 'no_delivery_evidence', 'no_portal_access', 'window_open', 'profile_incomplete', 'no_headshot', 'not_approved', 'not_participating'];
-  const planClip = ['owner_not_eligible', 'version_changed', 'version_window_open', 'open_hold', 'open_edit_request', 'unread_feedback', 'sensitive_range', 'client_confidential', 'no_captioned_landscape_video', 'no_transcript', 'group_roster_missing', 'group_member_not_eligible', 'others_not_cleared', 'approval_stale', 'not_approved'];
-  for (const code of planPerson) assert.ok(PERSON_CODES.includes(code), code);
-  for (const code of planClip) assert.ok(CLIP_CODES.includes(code), code);
+test('every code is here, in a fixed order, with a plain sentence', () => {
+  assert.deepEqual(PERSON_CODES, ['match_unconfirmed', 'leader_row_unusable', 'profile_incomplete', 'no_headshot', 'approval_stale', 'not_approved']);
+  assert.deepEqual(CLIP_CODES, ['owner_not_eligible', 'leader_row_mismatch', 'version_changed', 'client_confidential', 'no_captioned_landscape_video', 'no_transcript', 'approval_stale', 'not_approved']);
+  assert.deepEqual(HEADSHOT_CODES, ['owner_not_eligible', 'headshot_unusable', 'approval_stale', 'not_approved']);
+  // Since 2026-12-05 (decisions 34 and 35) nothing about permission, privacy or a review window
+  // blocks. What used to block is a warning now, or gone.
+  const retired = ['not_participating', 'release_refused', 'takedown_requested', 'no_delivery_evidence', 'no_portal_access', 'review_restricted', 'window_open', 'version_window_open', 'open_hold', 'open_edit_request', 'unread_feedback', 'sensitive_range', 'group_roster_missing', 'group_member_not_eligible', 'others_not_cleared'];
+  for (const code of retired) assert.ok(![...PERSON_CODES, ...CLIP_CODES, ...HEADSHOT_CODES].includes(code), code);
+  for (const code of ['review_restricted', 'open_hold', 'open_edit_request', 'sensitive_range']) assert.ok(WARNING_CODES.includes(code), code);
   assert.deepEqual(PERSON_CODES, Object.keys(PERSON_REASONS));
   assert.deepEqual(CLIP_CODES, Object.keys(CLIP_REASONS));
   assert.deepEqual(HEADSHOT_CODES, Object.keys(HEADSHOT_REASONS));
@@ -1948,14 +1933,16 @@ test('every code in the plan is here, in a fixed order, with a plain sentence', 
   }
 });
 
-test('reasons come out in the listed order, each with its sentence', () => {
+test('reasons and warnings come out in the listed order, each with its sentence', () => {
   const result = judged({ before: ({ snapshot, inputs }) => {
     const p = snapPerson(snapshot, NEWCOMER);
     p.status = 'declined';
     p.releases[0].grants.content_license = false;
-    p.has_sign_in = false;
+    p.headshots[0].superseded_at = CONFIRMED;
+    snapLeader(snapshot, ROW_NEWCOMER).attached.quotes = 1;
     delete inputs.people[NEWCOMER].profile;
     const c = snapClip(snapshot, NEW_SOLO);
+    c.leader_id = ROW_GUEST;
     c.holds = ['A note'];
     c.captions = null;
     c.video = null;
@@ -1964,12 +1951,15 @@ test('reasons come out in the listed order, each with its sentence', () => {
     decisions.clips[NEW_SOLO].decision = 'hold';
   } });
   const who = personIn(result, NEWCOMER);
-  assert.deepEqual(who.reasons, ['not_participating', 'release_refused', 'no_portal_access', 'profile_incomplete', 'not_approved']);
+  assert.deepEqual(who.reasons, ['leader_row_unusable', 'profile_incomplete', 'no_headshot', 'not_approved']);
+  assert.deepEqual(who.warnings, ['portal_status', 'release_says_no']);
   assert.deepEqual(Object.keys(who.details), who.reasons);
   const what = clipIn(result, NEW_SOLO);
-  assert.deepEqual(what.reasons, ['owner_not_eligible', 'open_hold', 'no_captioned_landscape_video', 'no_transcript', 'not_approved']);
+  assert.deepEqual(what.reasons, ['owner_not_eligible', 'leader_row_mismatch', 'no_captioned_landscape_video', 'no_transcript', 'not_approved']);
+  assert.deepEqual(what.warnings, ['open_hold']);
   assert.deepEqual(Object.keys(what.details), what.reasons);
-  for (const text of [...Object.values(who.details), ...Object.values(what.details)]) assert.ok(text.endsWith('.'), text);
+  const texts = [who, what].flatMap((item) => [...Object.values(item.details), ...Object.values(item.warning_details)]);
+  for (const text of texts) assert.ok(text.endsWith('.'), text);
 });
 
 // ---------------------------------------------------------------------------------------------

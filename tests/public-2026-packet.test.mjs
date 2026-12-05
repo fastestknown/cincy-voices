@@ -140,13 +140,12 @@ test('an exported choices file round-trips, validates, and makes the approved it
 
   const judged = evaluate({ snapshot: w.snapshot, inputs: w.inputs, decisions: reread, now: LATER });
   const eligible = (list, key, id) => list.find((item) => item[key] === id).eligible;
-  for (const id of [N1, N2, N3, N4, R1]) assert.equal(eligible(judged.clips, 'format_id', id), true, id);
+  // The group clip goes up too: the guest on camera, who is not in this packet, holds nothing
+  // back (decision 34).
+  for (const id of [N1, N2, N3, N4, R1, RG]) assert.equal(eligible(judged.clips, 'format_id', id), true, id);
   assert.equal(eligible(judged.people, 'participant_id', NEWCOMER), true);
   assert.equal(eligible(judged.people, 'participant_id', RETURNING), true);
   assert.equal(eligible(judged.headshots, 'participant_id', NEWCOMER), true);
-  // The group clip still waits on the guest, who is not in this packet.
-  const group = judged.clips.find((item) => item.format_id === RG);
-  assert.deepEqual(group.reasons, ['group_member_not_eligible']);
 });
 
 for (const [what, change, pattern] of [
@@ -219,16 +218,23 @@ test('the packet follows the July packets\' field names and records what it was 
   assert.equal(packet.sources.snapshot_captured_at, CAPTURED);
 });
 
-test('each person shows their permission basis in words, and who has no signed release stands out', () => {
-  const w = batch();
+test('the page says no signed release or other approval is needed, and shows no permission details (decision 34)', () => {
+  // The visitor on camera in the group clip is not marked cleared. Nothing says so.
+  const w = batch((b) => { b.inputs.group_rosters['GS-1'].others[0].cleared = false; });
   const packet = build(w);
-  assert.equal(personIn(packet, RETURNING).permission.basis, 'participant_release');
-  assert.match(personIn(packet, RETURNING).permission.words, /^Signed the participant release \(v1\.5\) on Sep 1, 2026\.$/);
-  assert.equal(personIn(packet, NEWCOMER).permission.basis, 'signup_consent');
-  assert.equal(personIn(packet, NEWCOMER).permission.signed_release, false);
-  assert.equal(personIn(packet, NEWCOMER).permission.words, 'Consent given at sign-up. Nothing signed is on file.');
+  for (const person of packet.people) {
+    assert.equal(Object.hasOwn(person, 'permission'), false);
+    assert.equal(Object.hasOwn(person, 'delivery'), false);
+    for (const clip of person.clips) {
+      assert.equal(Object.hasOwn(clip, 'window_closed_at'), false);
+      for (const other of clip.others) assert.deepEqual(Object.keys(other), ['label']);
+    }
+  }
   const html = render(packet);
-  assert.equal(html.match(/No signed release<\/span>/g).length, 1);
+  assert.match(html, /You cleared all of this content for release on Dec 5, 2026, so neither a signed release nor anyone else's approval is needed\./);
+  assert.match(html, /What is listed under <strong>Worth knowing<\/strong> is for your information and holds nothing back\./);
+  assert.match(html, /On camera: Robin Returning, Gus Guest; also Sample Visitor<\/p>/);
+  assert.doesNotMatch(html, /No signed release|Delivery notice|Review window|<dt>Permission|not cleared/);
 });
 
 test('proposed clips come first, swaps after, and a returning leader sees today\'s profile beside the proposal', () => {
@@ -257,7 +263,7 @@ test('people outside the packet are listed with why they wait', () => {
   assert.deepEqual(packet.waiting.map((p) => [p.name, p.status]), [['Gus Guest', 'Ready for a packet, but not proposed in this one.']]);
 });
 
-test('feedback on the current version is shown, and an approval without the tick is pointed out', () => {
+test('feedback on the current version is shown for information, with nothing to tick, and holds nothing back', () => {
   const w = batch((b) => {
     b.snapshot.clips.find((c) => c.format_id === N2).feedback = [
       { format_id: N2, review_version: 'v1', revision: 1, note: 'Please cut the last sentence.', in_ms: 50000, out_ms: 61000, saved_at: '2026-11-12T12:00:00Z' },
@@ -271,10 +277,16 @@ test('feedback on the current version is shown, and an approval without the tick
   const html = render(packet);
   assert.match(html, /Please cut the last sentence\. <span class="small">\(Nov 12, 2026 at 0:50 to 1:01\)<\/span>/);
   assert.doesNotMatch(html, /An older note/);
-  assert.match(html, /I have read their feedback on this version/);
-  const choices = approveEverything(packet, { [itemIdOf.clip(N2)]: { decision: 'approve', decided_at: DECIDED, notes: '', feedback_read: false } });
-  const { report } = readChoices(w, packet, choices);
-  assert.ok(report.warnings.some((line) => /"Cash is a story about timing" is approved, and their feedback on it is not marked read/.test(line)));
+  assert.doesNotMatch(html, /feedback-read|I have read their feedback|Tick the feedback box|class="warn/);
+  const { decisions, report } = readChoices(w, packet, approveEverything(packet));
+  assert.equal(decisions.clips[N2].decision, 'approve');
+  assert.equal(Object.hasOwn(decisions.clips[N2], 'feedback_read'), false);
+  assert.ok(!report.warnings.some((line) => /feedback/.test(line)), 'no warning about feedback');
+  // Approved, the clip is eligible: their feedback is a warning, never a hold (decision 34).
+  const judged = evaluate({ snapshot: w.snapshot, inputs: w.inputs, decisions, now: LATER });
+  const item = judged.clips.find((clip) => clip.format_id === N2);
+  assert.equal(item.eligible, true, item.reasons.join(', '));
+  assert.ok(item.warnings.includes('feedback_on_clip'));
 });
 
 test('names, titles and transcripts are escaped on the page', () => {
@@ -304,8 +316,16 @@ test('the page carries the packet hash its choices must repeat', () => {
 // ---------------------------------------------------------------------------------------------
 
 test('a proposed person who is not ready for a decision is refused, with the reason', () => {
-  const w = batch((b) => { b.snapshot.people.find((p) => p.participant_id === NEWCOMER).status = 'withdrawn'; });
+  const w = batch((b) => { delete b.inputs.people[NEWCOMER].profile; });
   refusedWith(() => build(w), /not ready for a packet/);
+});
+
+test('someone the portal lists as withdrawn is still in the packet, with that under Worth knowing (decision 34)', () => {
+  const w = batch((b) => { b.snapshot.people.find((p) => p.participant_id === NEWCOMER).status = 'withdrawn'; });
+  const packet = build(w);
+  const warning = personIn(packet, NEWCOMER).warnings.find((row) => row.code === 'portal_status');
+  assert.equal(warning.text, 'Their status in the portal is "withdrawn".');
+  assert.ok(render(packet).includes('Their status in the portal is &quot;withdrawn&quot;.'));
 });
 
 test('a ready clip of a proposed person with no title is refused', () => {
@@ -354,9 +374,9 @@ test('the proposals can be checked before any preview link is signed', () => {
   assert.match(problems[0], /lead_quote\.text: not word for word in the transcript of its clip/);
   assert.match(problems[1], /a ready clip \("Portal working title 6"\) has no title/);
   // Someone not ready is named with the reason, as a problem rather than a crash.
-  const withdrawn = check(batch((b) => { b.snapshot.people.find((p) => p.participant_id === NEWCOMER).status = 'withdrawn'; }));
-  assert.equal(withdrawn.length, 1);
-  assert.match(withdrawn[0], /not ready for a packet/);
+  const unready = check(batch((b) => { delete b.inputs.people[NEWCOMER].profile; }));
+  assert.equal(unready.length, 1);
+  assert.match(unready[0], /not ready for a packet/);
   assert.throws(() => packetProblems({ batchId: 'Not A Batch' }), /not a batch id/);
 });
 
@@ -378,10 +398,13 @@ test('a choices file is checked field by field, without repeating notes', () => 
   const good = approveEverything(packet);
   const secret = 'a private note that must not be echoed';
   const bad = structuredClone(good);
-  bad.choices['clip:not-in-this-packet'] = { decision: 'approve', decided_at: DECIDED, notes: '', feedback_read: true };
+  bad.choices['clip:not-in-this-packet'] = { decision: 'approve', decided_at: DECIDED, notes: '' };
   bad.choices[itemIdOf.person(NEWCOMER)] = { decision: 'confidential', decided_at: DECIDED, notes: secret };
   bad.choices[itemIdOf.headshot(NEWCOMER)] = { decision: 'approve', decided_at: null, notes: '', feedback_read: true };
   bad.choices[itemIdOf.clip(N1)] = { decision: 'hold', decided_at: DECIDED, notes: 'x'.repeat(NOTES_MAX + 1) };
+  // The feedback tick is gone (decision 34): a choices file that still carries one is refused.
+  bad.choices[itemIdOf.clip(N2)] = { decision: 'approve', decided_at: DECIDED, notes: '', feedback_read: true };
+  bad.choices[itemIdOf.clip(N3)] = { decision: 'approve', decided_at: DECIDED };
   bad.extra = true;
   const result = parseChoices(bad, packet);
   assert.equal(result.ok, false);
@@ -391,7 +414,8 @@ test('a choices file is checked field by field, without repeating notes', () => 
   assert.match(text, new RegExp(`person:${NEWCOMER}: decision must be approve, hold or null`));
   assert.match(text, new RegExp(`headshot:${NEWCOMER}: unknown field feedback_read`));
   assert.match(text, new RegExp(`headshot:${NEWCOMER}: decided_at must be a timestamp`));
-  assert.match(text, new RegExp(`clip:${N1}: feedback_read is missing`));
+  assert.match(text, new RegExp(`clip:${N2}: unknown field feedback_read`));
+  assert.match(text, new RegExp(`clip:${N3}: notes is missing`));
   assert.match(text, new RegExp(`clip:${N1}: notes must be text of at most ${NOTES_MAX} characters`));
   assert.ok(!text.includes(secret));
   assert.ok(!text.includes('not-in-this-packet'));
@@ -402,7 +426,7 @@ test('choices made on another build of the packet, or dated in the future, are r
   const packet = build(w);
   const other = { ...approveEverything(packet), packet_sha256: 'cd'.repeat(32) };
   refusedWith(() => readChoices(w, packet, other), /made on a different build of this packet/);
-  const future = approveEverything(packet, { [itemIdOf.clip(N1)]: { decision: 'approve', decided_at: '2026-12-02T00:00:00Z', notes: '', feedback_read: true } });
+  const future = approveEverything(packet, { [itemIdOf.clip(N1)]: { decision: 'approve', decided_at: '2026-12-02T00:00:00Z', notes: '' } });
   refusedWith(() => readChoices(w, packet, future), /dated in the future/);
 });
 
@@ -429,9 +453,9 @@ test('holds, confidential marks, notes and undecided items are recorded as given
   const w = batch();
   const packet = build(w);
   const choices = approveEverything(packet, {
-    [itemIdOf.clip(N3)]: { decision: 'confidential', decided_at: DECIDED, notes: 'Names a client.', feedback_read: false },
-    [itemIdOf.clip(N4)]: { decision: null, decided_at: null, notes: 'Maybe later.', feedback_read: false },
-    [itemIdOf.clip(R1)]: { decision: 'hold', decided_at: DECIDED, notes: '', feedback_read: false },
+    [itemIdOf.clip(N3)]: { decision: 'confidential', decided_at: DECIDED, notes: 'Names a client.' },
+    [itemIdOf.clip(N4)]: { decision: null, decided_at: null, notes: 'Maybe later.' },
+    [itemIdOf.clip(R1)]: { decision: 'hold', decided_at: DECIDED, notes: '' },
   });
   delete choices.choices[itemIdOf.clip(RG)];
   const { decisions, report } = readChoices(w, packet, choices);
@@ -450,7 +474,7 @@ test('combinations worth a second look are reported, and read back in plain sent
   const w = batch();
   const packet = build(w);
   const choices = approveEverything(packet, {
-    [itemIdOf.clip(N1)]: { decision: 'hold', decided_at: DECIDED, notes: '', feedback_read: false },
+    [itemIdOf.clip(N1)]: { decision: 'hold', decided_at: DECIDED, notes: '' },
     [itemIdOf.person(RETURNING)]: { decision: 'hold', decided_at: DECIDED, notes: 'Waiting on a new role.' },
   });
   const { report } = readChoices(w, packet, choices);
