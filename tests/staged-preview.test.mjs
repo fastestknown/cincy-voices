@@ -1,0 +1,281 @@
+// The private preview of the staged site (plan decisions 36 and 37): its links and cookie, the
+// shape check on the database's answer, and how staged rows are laid over live ones.
+// Everything here is made up, including both settings.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import {
+  MIN_SECRET_LENGTH,
+  PREVIEW_COOKIE_MAX_MS,
+  PREVIEW_LINK_MAX_MS,
+  previewCookieFor,
+  signPreviewLink,
+  verifyPreviewCookie,
+  verifyPreviewLink,
+} from '../lib/preview-token.ts';
+import {
+  mergeClipRows,
+  overlayLeaders,
+  parseStagedPreview,
+  sortLeadersByName,
+} from '../lib/staged-preview-merge.ts';
+import { PUBLIC_CLIP_COLUMNS } from '../lib/clips.ts';
+import { PUBLIC_LEADER_COLUMNS } from '../lib/public-leader-columns.ts';
+
+const SECRET = 'made-up-preview-setting-for-tests-0001';
+const OTHER = 'made-up-preview-setting-for-tests-0002';
+const NOW = Date.UTC(2026, 11, 5, 12);
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
+
+// ── Links ─────────────────────────────────────────────
+
+test('a link made with the setting opens until it expires', async () => {
+  const { exp, sig } = await signPreviewLink(SECRET, NOW + DAY, NOW);
+  assert.equal(exp, String(NOW + DAY));
+  assert.match(sig, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(await verifyPreviewLink(SECRET, exp, sig, NOW), true);
+  assert.equal(await verifyPreviewLink(SECRET, exp, sig, NOW + DAY - 1), true);
+  assert.equal(await verifyPreviewLink(SECRET, exp, sig, NOW + DAY), false);
+  assert.equal(await verifyPreviewLink(SECRET, exp, sig, NOW + 2 * DAY), false);
+});
+
+test('a link fails under another setting, or with its expiry or signature changed', async () => {
+  const { exp, sig } = await signPreviewLink(SECRET, NOW + DAY, NOW);
+  assert.equal(await verifyPreviewLink(OTHER, exp, sig, NOW), false);
+  assert.equal(await verifyPreviewLink(SECRET, String(NOW + DAY + 1), sig, NOW), false);
+  const changed = (sig[0] === 'A' ? 'B' : 'A') + sig.slice(1);
+  assert.equal(await verifyPreviewLink(SECRET, exp, changed, NOW), false);
+  assert.equal(await verifyPreviewLink(SECRET, exp, sig.slice(0, -1), NOW), false);
+});
+
+test('a signature has one spelling only', async () => {
+  const { exp, sig } = await signPreviewLink(SECRET, NOW + DAY, NOW);
+  // The last of 43 characters carries 4 bits; the 2 spare bits must be zero.
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const last = alphabet.indexOf(sig.at(-1));
+  for (let spare = 1; spare < 4; spare += 1) {
+    const respelled = sig.slice(0, -1) + alphabet[last | spare];
+    assert.equal(await verifyPreviewLink(SECRET, exp, respelled, NOW), false);
+  }
+});
+
+test('a link lasts at most 14 days, and none is made already expired', async () => {
+  await assert.rejects(signPreviewLink(SECRET, NOW + PREVIEW_LINK_MAX_MS + 1, NOW));
+  await assert.rejects(signPreviewLink(SECRET, NOW, NOW));
+  await assert.rejects(signPreviewLink(SECRET, NOW - 1, NOW));
+  await assert.rejects(signPreviewLink(SECRET, NOW + 0.5, NOW));
+  const longest = await signPreviewLink(SECRET, NOW + PREVIEW_LINK_MAX_MS, NOW);
+  assert.equal(await verifyPreviewLink(SECRET, longest.exp, longest.sig, NOW), true);
+  // Made under a clock 10 days ahead, this link reads here as lasting 20 days, and is refused.
+  const ahead = await signPreviewLink(SECRET, NOW + 20 * DAY, NOW + 10 * DAY);
+  assert.equal(await verifyPreviewLink(SECRET, ahead.exp, ahead.sig, NOW), false);
+});
+
+test('a malformed link is refused without an error', async () => {
+  const { exp, sig } = await signPreviewLink(SECRET, NOW + DAY, NOW);
+  const cases = [
+    [null, sig], [exp, null], [undefined, undefined], ['', sig], [exp, ''],
+    [`${exp} `, sig], [`+${exp}`, sig], [exp.slice(0, 10), sig], [`${exp}0`, sig], ['1e12', sig],
+    [exp, `${sig}=`], [exp, `+${sig.slice(1)}`], [exp, `${sig}AAAA`], [exp, `${sig}.`],
+  ];
+  for (const [e, s] of cases) {
+    assert.equal(await verifyPreviewLink(SECRET, e, s, NOW), false, `exp=${e}`);
+  }
+});
+
+test('a setting shorter than 32 characters signs nothing and opens nothing', async () => {
+  const short = 'x'.repeat(MIN_SECRET_LENGTH - 1);
+  await assert.rejects(signPreviewLink(short, NOW + DAY, NOW));
+  await assert.rejects(previewCookieFor(short, NOW + DAY, NOW));
+  const anySig = 'A'.repeat(43);
+  for (const setting of [short, '', null, undefined]) {
+    assert.equal(await verifyPreviewLink(setting, String(NOW + DAY), anySig, NOW), false);
+    assert.equal(await verifyPreviewCookie(setting, `${NOW + HOUR}.${anySig}`, NOW), false);
+  }
+});
+
+// ── The cookie a good link sets ───────────────────────
+
+test('the cookie lasts at most 12 hours, and never past its link', async () => {
+  const short = await previewCookieFor(SECRET, NOW + HOUR, NOW);
+  assert.equal(short.expires.getTime(), NOW + HOUR);
+  assert.match(short.value, new RegExp(`^${NOW + HOUR}\\.[A-Za-z0-9_-]{43}$`));
+  const long = await previewCookieFor(SECRET, NOW + 5 * DAY, NOW);
+  assert.equal(long.expires.getTime(), NOW + PREVIEW_COOKIE_MAX_MS);
+  await assert.rejects(previewCookieFor(SECRET, NOW, NOW));
+});
+
+test('a cookie opens the preview until it expires, and only under its own setting', async () => {
+  const { value } = await previewCookieFor(SECRET, NOW + DAY, NOW);
+  assert.equal(await verifyPreviewCookie(SECRET, value, NOW), true);
+  assert.equal(await verifyPreviewCookie(SECRET, value, NOW + PREVIEW_COOKIE_MAX_MS - 1), true);
+  assert.equal(await verifyPreviewCookie(SECRET, value, NOW + PREVIEW_COOKIE_MAX_MS), false);
+  assert.equal(await verifyPreviewCookie(OTHER, value, NOW), false);
+  const [expiry, sig] = value.split('.');
+  assert.equal(await verifyPreviewCookie(SECRET, `${Number(expiry) + 1}.${sig}`, NOW), false);
+  for (const bad of ['', '.', expiry, `${expiry}.`, `.${sig}`, `${expiry}.${sig}.x`, `${expiry}.${sig.slice(1)}`, null]) {
+    assert.equal(await verifyPreviewCookie(SECRET, bad, NOW), false, String(bad));
+  }
+});
+
+test('a cookie from a server clock up to a minute ahead still opens; one made further ahead does not', async () => {
+  const { value } = await previewCookieFor(SECRET, NOW + DAY, NOW);
+  assert.equal(await verifyPreviewCookie(SECRET, value, NOW - 30 * 1000), true);
+  assert.equal(await verifyPreviewCookie(SECRET, value, NOW - 2 * HOUR), false);
+});
+
+test('a link signature never passes as a cookie, nor a cookie signature as a link', async () => {
+  const link = await signPreviewLink(SECRET, NOW + HOUR, NOW);
+  assert.equal(await verifyPreviewCookie(SECRET, `${link.exp}.${link.sig}`, NOW), false);
+  const cookie = await previewCookieFor(SECRET, NOW + HOUR, NOW);
+  const [expiry, sig] = cookie.value.split('.');
+  assert.equal(expiry, link.exp);
+  assert.notEqual(sig, link.sig);
+  assert.equal(await verifyPreviewLink(SECRET, expiry, sig, NOW), false);
+});
+
+// ── The database's answer ─────────────────────────────
+
+const leader = (patch = {}) => ({
+  id: 'leader-new', name: 'Sample Newcomer', slug: 'sample-newcomer', role: 'A made-up role',
+  company: null, headshot_drive_folder_id: null, bio_summary: null, expertise_tags: [],
+  hero_quote: null, hero_segment_id: null, micro_clip_url: null, website_url: null,
+  linkedin_url: null, created_at: '2026-01-01T00:00:00+00:00', downloads_enabled: false,
+  cohort: 'round_two', headshot_path: null, ...patch,
+});
+
+const clip = (patch = {}) => ({
+  id: 'clip-1', leader_id: 'leader-new', event_year: 2026, kind: 'solo', title: 'A made-up title',
+  transcript: 'A made-up transcript.', duration_ms: 42000, mux_playback_id: 'stagedplayback1',
+  topic_id: null, display_order: 1, published_at: '2026-12-01T10:00:00+00:00', ...patch,
+});
+
+const parse = value => parseStagedPreview(value, PUBLIC_LEADER_COLUMNS, PUBLIC_CLIP_COLUMNS);
+
+test('the preview answer is read in exactly the shape the site reads live rows', () => {
+  // The made-up rows carry exactly the columns the site reads, so these tests follow the lists.
+  assert.deepEqual(Object.keys(leader()).sort(), PUBLIC_LEADER_COLUMNS.split(',').sort());
+  assert.deepEqual(Object.keys(clip()).sort(), PUBLIC_CLIP_COLUMNS.split(',').sort());
+  const good = {
+    leaders: [leader()],
+    clips: [clip(), clip({ id: 'clip-2', kind: 'group', topic_id: 'topic-1', display_order: 2 })],
+  };
+  assert.deepEqual(parse(good), good);
+  assert.deepEqual(parse({ leaders: [], clips: [] }), { leaders: [], clips: [] });
+});
+
+test('any other answer is an error for the owner, never half a preview', () => {
+  const { id: _dropped, ...noId } = leader();
+  const bad = [
+    null, [], 'text', {},
+    { leaders: [leader()] },
+    { leaders: [leader()], clips: [], extra: true },
+    { leaders: {}, clips: [] },
+    { leaders: [{ ...leader(), visibility: 'public' }], clips: [] },
+    { leaders: [{ ...leader(), vault_token: 'made-up' }], clips: [] },
+    { leaders: [noId], clips: [] },
+    { leaders: [leader({ id: 7 })], clips: [] },
+    { leaders: [leader({ cohort: null })], clips: [] },
+    { leaders: [leader(), leader()], clips: [] },
+    { leaders: [leader()], clips: [{ ...clip(), extra: 1 }] },
+    { leaders: [leader()], clips: [clip({ kind: 'other' })] },
+    { leaders: [leader()], clips: [clip({ event_year: 2026.5 })] },
+    { leaders: [leader()], clips: [clip({ duration_ms: '42000' })] },
+    { leaders: [leader()], clips: [clip({ topic_id: 3 })] },
+    { leaders: [leader()], clips: [clip({ mux_playback_id: null })] },
+    { leaders: [leader()], clips: [clip({ leader_id: 'someone-not-listed' })] },
+    { leaders: [], clips: [clip()] },
+  ];
+  for (const value of bad) assert.equal(parse(value), null, JSON.stringify(value));
+});
+
+// ── Laying staged rows over live ones ─────────────────
+
+test('with no preview the live rows come back untouched', () => {
+  const live = [leader({ id: 'a', name: 'Avery' })];
+  assert.equal(overlayLeaders(live, null), live);
+  assert.equal(overlayLeaders(live, null, () => true), live);
+  const rows = [clip()];
+  assert.equal(mergeClipRows(rows, null), rows);
+  assert.equal(mergeClipRows(rows, { leaders: [], clips: [] }), rows);
+});
+
+test('a staged row replaces the live one; a new person is added only where the page asks', () => {
+  const live = [leader({ id: 'a', name: 'Avery' }), leader({ id: 'b', name: 'Blair' })];
+  const preview = {
+    leaders: [leader({ id: 'b', name: 'Blair', role: 'A new role' }), leader({ id: 'c', name: 'Casey', slug: 'casey' })],
+    clips: [],
+  };
+  assert.deepEqual(overlayLeaders(live, preview).map(r => [r.id, r.role]), [['a', 'A made-up role'], ['b', 'A new role']]);
+  assert.deepEqual(overlayLeaders(live, preview, () => true).map(r => r.id), ['a', 'b', 'c']);
+  assert.deepEqual(overlayLeaders(live, preview, l => l.slug === 'nobody').map(r => r.id), ['a', 'b']);
+  assert.equal(live[1].role, 'A made-up role');
+});
+
+test('a list the preview adds to is sorted by name, leaving the given list as it was', () => {
+  const rows = [{ name: 'Casey' }, { name: 'Avery' }, { name: 'Blair' }];
+  assert.deepEqual(sortLeadersByName(rows).map(r => r.name), ['Avery', 'Blair', 'Casey']);
+  assert.deepEqual(rows.map(r => r.name), ['Casey', 'Avery', 'Blair']);
+});
+
+test('staged clips join the live ones in the order the database reads them', () => {
+  const live = [
+    clip({ id: 'live-1', display_order: 1, published_at: '2026-06-01T00:00:00+00:00' }),
+    clip({ id: 'live-2', display_order: 3 }),
+  ];
+  const preview = {
+    leaders: [],
+    clips: [
+      clip({ id: 'staged-1', display_order: 2 }),
+      clip({ id: 'live-1', display_order: 9, title: 'Not this one' }),
+      clip({ id: 'staged-0', display_order: 1, published_at: '2026-05-01T00:00:00+00:00' }),
+    ],
+  };
+  const merged = mergeClipRows(live, preview);
+  assert.deepEqual(merged.map(r => r.id), ['staged-0', 'live-1', 'staged-1', 'live-2']);
+  assert.equal(merged.find(r => r.id === 'live-1').title, 'A made-up title');
+});
+
+// ── Where the preview must never reach ────────────────
+
+const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
+
+test('the sitemap, share images and vault pages never read staged items', () => {
+  assert.match(read('app/sitemap.ts'), /hasPublic2026\(\{ preview: false \}\)/);
+  for (const path of [
+    'app/(site)/leaders/[slug]/opengraph-image.tsx',
+    'app/vault/[slug]/page.tsx',
+    'app/vault/[slug]/clip/[segmentId]/page.tsx',
+  ]) {
+    const source = read(path);
+    assert.match(source, /getLeaderBySlug\(slug, \{ preview: false \}\)/, path);
+    assert.doesNotMatch(source, /getLeaderBySlug\(slug\)/, path);
+  }
+});
+
+test('draft mode is checked before any cookie is read, and the setting is read on the server only', () => {
+  const source = read('lib/staged-preview.ts');
+  const draft = source.indexOf('if (!draftModeOn())');
+  assert.ok(draft > 0 && draft < source.indexOf('cookies().get('), 'draft mode must be checked first');
+
+  // No browser-side file reaches the module that holds the setting.
+  const files = [];
+  const walk = dir => {
+    for (const entry of readdirSync(new URL(`../${dir}`, import.meta.url), { withFileTypes: true })) {
+      const path = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) walk(path);
+      else if (/\.(ts|tsx)$/.test(entry.name)) files.push(path);
+    }
+  };
+  walk('app');
+  walk('components');
+  walk('lib');
+  const users = files.filter(path => /process\.env\.STAGED_PREVIEW_SECRET/.test(read(path)));
+  assert.deepEqual(users, ['lib/staged-preview.ts']);
+  for (const path of files) {
+    const source = read(path);
+    if (!/^\s*['"]use client['"]/m.test(source)) continue;
+    assert.doesNotMatch(source, /staged-preview|preview-token|lib\/queries/, `${path} runs in the browser`);
+  }
+});

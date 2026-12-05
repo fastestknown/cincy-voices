@@ -13,6 +13,9 @@ import {
   yearMark,
 } from './clips';
 import type { Clip } from './clips';
+import { getStagedPreview } from './staged-preview';
+import { mergeClipRows, overlayLeaders, sortLeadersByName } from './staged-preview-merge';
+import type { StagedPreview } from './staged-preview-merge';
 import type { Leader, Topic, Segment, Quote, LeaderWithTopics, PublicClipRow, ThreadItemWithContent, TopicWithStats, VaultSegment, VaultSource } from './types';
 
 // Live stream footage doesn't always show people -- exclude from video display
@@ -22,11 +25,23 @@ const LIVE_STREAM_SOURCE_ID = '4a9daf4b-35ff-4529-b72d-7ced6245ffdb';
 // carries this filter, and a quote taken from such a clip is dropped with it.
 const WITHHELD = 'withheld';
 
+// ── The private preview ───────────────────────────────
+
+// When the owner's private preview is on, pages show the staged items laid over what is live
+// (lib/staged-preview.ts says when that is). For every visitor `preview` is null and each read
+// below returns exactly what it did before. The sitemap, share images and the vault pass
+// { preview: false }: they never show staged items, even to the owner.
+type ReadOptions = { preview?: boolean };
+
+async function previewFor(options?: ReadOptions): Promise<StagedPreview | null> {
+  return options?.preview === false ? null : getStagedPreview();
+}
+
 // ── 2026 public clips ─────────────────────────────────
 
 // Every caller reads the table the same way, so identical requests are shared.
 // A failed read is logged and treated as "no 2026 clips", so 2025 content still renders.
-async function getPublicClipRows(): Promise<PublicClipRow[]> {
+async function getPublicClipRows(preview: StagedPreview | null): Promise<PublicClipRow[]> {
   const { data, error } = await supabase
     .from('cincy_voices_public_clips')
     .select(PUBLIC_CLIP_COLUMNS)
@@ -35,15 +50,15 @@ async function getPublicClipRows(): Promise<PublicClipRow[]> {
 
   if (error) {
     console.error('Could not read 2026 public clips:', error.message);
-    return [];
+    return mergeClipRows([], preview);
   }
-  return (data ?? []) as PublicClipRow[];
+  return mergeClipRows((data ?? []) as PublicClipRow[], preview);
 }
 
 // True once any 2026 clip is live. Until then the site shows no year marks,
 // no homepage strip and no /2026 page.
-export async function hasPublic2026(): Promise<boolean> {
-  return (await getPublicClipRows()).length > 0;
+export async function hasPublic2026(options?: ReadOptions): Promise<boolean> {
+  return (await getPublicClipRows(await previewFor(options))).length > 0;
 }
 
 // The IDs go in the request address, so they are asked for in parts of this size.
@@ -89,13 +104,16 @@ async function withShowableLead<T extends Pick<Leader, 'hero_segment_id' | 'hero
 // ── Homepage ──────────────────────────────────────────
 
 export async function getLeadersWithTopics(): Promise<LeaderWithTopics[]> {
+  const preview = await getStagedPreview();
   const { data } = await supabase
     .from('cincy_voices_leaders')
     .select(PUBLIC_LEADER_COLUMNS)
     .order('name');
 
-  if (!data?.length) return [];
-  const leaders = await withShowableLead(data as Leader[]);
+  // In the preview, everyone the go-live makes public joins the list.
+  const rows = overlayLeaders((data ?? []) as Leader[], preview, () => true);
+  if (!rows.length) return [];
+  const leaders = await withShowableLead(preview ? sortLeadersByName(rows) : rows);
 
   // Get each leader's topic threads via thread_items
   const { data: threadItems } = await supabase
@@ -107,7 +125,7 @@ export async function getLeadersWithTopics(): Promise<LeaderWithTopics[]> {
     .select('id, slug, name, color')
     .order('sort_order');
 
-  const publicClips = await getPublicClipRows();
+  const publicClips = await getPublicClipRows(preview);
   const siteHas2026 = publicClips.length > 0;
 
   const topicMap = new Map(topics?.map(t => [t.id, t]) ?? []);
@@ -152,7 +170,7 @@ export async function getTopicsWithStats(): Promise<TopicWithStats[]> {
   const hiddenQuoteIds = new Set(allQuotes.filter(q => !shownQuoteIds.has(q.id)).map(q => q.id));
   const quoteMap = new Map(shownQuotes.map(q => [q.id, q.quote_text]));
 
-  const publicClips = await getPublicClipRows();
+  const publicClips = await getPublicClipRows(await getStagedPreview());
 
   return topics.map(topic => {
     const items = threadItems?.filter(ti => ti.topic_id === topic.id) ?? [];
@@ -171,15 +189,18 @@ export async function getTopicsWithStats(): Promise<TopicWithStats[]> {
 
 // ── Leader Profile ────────────────────────────────────
 
-export async function getLeaderBySlug(slug: string): Promise<Leader | null> {
+export async function getLeaderBySlug(slug: string, options?: ReadOptions): Promise<Leader | null> {
+  const preview = await previewFor(options);
   const { data } = await supabase
     .from('cincy_voices_leaders')
     .select(PUBLIC_LEADER_COLUMNS)
     .eq('slug', slug)
     .single();
 
-  if (!data) return null;
-  return (await withShowableLead([data as Leader]))[0];
+  // In the preview, someone the go-live makes public has a profile already.
+  const [leader] = overlayLeaders(data ? [data as Leader] : [], preview, staged => staged.slug === slug);
+  if (!leader) return null;
+  return (await withShowableLead([leader]))[0];
 }
 
 export async function getLeaderSegments(leaderId: string): Promise<Segment[]> {
@@ -202,7 +223,7 @@ export async function getLeaderSegments(leaderId: string): Promise<Segment[]> {
 export async function getLeaderClips(leaderId: string): Promise<Clip[]> {
   const [segments, publicClips] = await Promise.all([
     getLeaderSegments(leaderId),
-    getPublicClipRows(),
+    getStagedPreview().then(getPublicClipRows),
   ]);
   return clipsFromSources(segments, publicClips.filter(clip => clip.leader_id === leaderId));
 }
@@ -243,7 +264,7 @@ export async function getRelatedLeaders(leaderId: string): Promise<{ leader: Lea
     .from('cincy_voices_leaders')
     .select(PUBLIC_LEADER_COLUMNS)
     .in('id', uniqueLeaderIds);
-  const leaders = await withShowableLead((leaderRows ?? []) as Leader[]);
+  const leaders = await withShowableLead(overlayLeaders((leaderRows ?? []) as Leader[], await getStagedPreview()));
 
   const { data: sources } = await supabase
     .from('cincy_voices_sources')
@@ -267,7 +288,7 @@ export async function getLeaderTopicCounts(leaderId: string): Promise<{ topic: T
     .select('topic_id')
     .eq('leader_id', leaderId);
 
-  const leaderClips = (await getPublicClipRows()).filter(clip => clip.leader_id === leaderId);
+  const leaderClips = (await getPublicClipRows(await getStagedPreview())).filter(clip => clip.leader_id === leaderId);
   const counts = mergeTopicCounts(
     (items ?? []).map(i => i.topic_id),
     leaderClips.map(clip => clip.topic_id)
@@ -308,7 +329,7 @@ export async function getLeaderStats(leaderId: string): Promise<{ clipCount: num
     .neq('usage_rights', WITHHELD)
     .gte('clip_quality_score', 5);
 
-  const leaderClips = (await getPublicClipRows()).filter(clip => clip.leader_id === leaderId);
+  const leaderClips = (await getPublicClipRows(await getStagedPreview())).filter(clip => clip.leader_id === leaderId);
   return mergeClipStats(
     (data ?? []).map(s => s.duration_ms),
     leaderClips.map(clip => clip.duration_ms)
@@ -354,7 +375,7 @@ export async function getThreadItems(topicId: string): Promise<ThreadItemWithCon
 
   const segMap = new Map((segments as Segment[]).map(s => [s.id, s]));
   const quoteMap = new Map(shownQuotes.map(q => [q.id, q]));
-  const leaders = await withShowableLead(leaderRows as Leader[]);
+  const leaders = await withShowableLead(overlayLeaders(leaderRows as Leader[], await getStagedPreview()));
   const leaderMap = new Map(leaders.map(l => [l.id, l]));
 
   return items
@@ -381,7 +402,8 @@ export async function getTopicLeaders(topicId: string): Promise<Leader[]> {
     .eq('topic_id', topicId);
 
   // Leaders in the 2025 conversation, plus anyone with a 2026 clip filed under the topic
-  const clipsOnTopic = (await getPublicClipRows()).filter(clip => clip.topic_id === topicId);
+  const preview = await getStagedPreview();
+  const clipsOnTopic = (await getPublicClipRows(preview)).filter(clip => clip.topic_id === topicId);
   const uniqueIds = Array.from(new Set([
     ...(items ?? []).map(i => i.leader_id),
     ...clipsOnTopic.map(clip => clip.leader_id),
@@ -395,19 +417,24 @@ export async function getTopicLeaders(topicId: string): Promise<Leader[]> {
     .in('id', uniqueIds)
     .order('name');
 
-  return withShowableLead((leaders ?? []) as Leader[]);
+  const rows = overlayLeaders((leaders ?? []) as Leader[], preview, staged => uniqueIds.includes(staged.id));
+  return withShowableLead(preview ? sortLeadersByName(rows) : rows);
 }
 
 // 2026 clips filed under a topic, each with its leader. Shown after the 2025 conversation.
 export async function getTopicPublicClips(topicId: string): Promise<{ clip: Clip; leader: Leader }[]> {
-  const rows = (await getPublicClipRows()).filter(row => row.topic_id === topicId);
+  const preview = await getStagedPreview();
+  const rows = (await getPublicClipRows(preview)).filter(row => row.topic_id === topicId);
   if (!rows.length) return [];
 
+  const leaderIds = Array.from(new Set(rows.map(row => row.leader_id)));
   const { data: leaderRows } = await supabase
     .from('cincy_voices_leaders')
     .select(PUBLIC_LEADER_COLUMNS)
-    .in('id', Array.from(new Set(rows.map(row => row.leader_id))));
-  const leaders = await withShowableLead((leaderRows ?? []) as Leader[]);
+    .in('id', leaderIds);
+  const leaders = await withShowableLead(
+    overlayLeaders((leaderRows ?? []) as Leader[], preview, staged => leaderIds.includes(staged.id))
+  );
 
   const leaderMap = new Map(leaders.map(l => [l.id, l]));
 
@@ -421,7 +448,10 @@ export async function getTopicPublicClips(topicId: string): Promise<{ clip: Clip
 
 // The public leaders who took part in a given year, as leader cards.
 export async function getYearLeaders(year: number): Promise<LeaderWithTopics[]> {
-  const [leaders, publicClips] = await Promise.all([getLeadersWithTopics(), getPublicClipRows()]);
+  const [leaders, publicClips] = await Promise.all([
+    getLeadersWithTopics(),
+    getStagedPreview().then(getPublicClipRows),
+  ]);
 
   return leaders.filter(leader => {
     const clipYears = publicClips.filter(clip => clip.leader_id === leader.id).map(clip => clip.event_year);
@@ -472,14 +502,23 @@ export async function getBrollPlaybackIds(): Promise<string[]> {
 // ── Global stats ─────────────────────────────────────
 
 export async function getGlobalStats(): Promise<{ leaders: number; clips: number; quotes: number; topics: number }> {
+  const preview = await getStagedPreview();
   const [leaders, clips, quotes, topics, quotesFromClips, publicClips] = await Promise.all([
     supabase.from('cincy_voices_leaders').select('id', { count: 'exact', head: true }),
     supabase.from('cincy_voices_segments').select('id', { count: 'exact', head: true }).not('mux_playback_id', 'is', null).neq('source_id', LIVE_STREAM_SOURCE_ID).neq('usage_rights', WITHHELD).gte('clip_quality_score', 5),
     supabase.from('cincy_voices_quotes').select('id', { count: 'exact', head: true }),
     supabase.from('cincy_voices_topics').select('id', { count: 'exact', head: true }),
     supabase.from('cincy_voices_quotes').select('id, segment_id').not('segment_id', 'is', null),
-    getPublicClipRows(),
+    getPublicClipRows(preview),
   ]);
+
+  // In the preview, everyone the go-live makes public is counted too.
+  let newLeaders = 0;
+  if (preview?.leaders.length) {
+    const { data: liveLeaders } = await supabase.from('cincy_voices_leaders').select('id');
+    const live = new Set((liveLeaders ?? []).map(l => l.id as string));
+    newLeaders = preview.leaders.filter(leader => !live.has(leader.id)).length;
+  }
 
   // A quote taken from a withheld clip is not shown, so it is not counted
   const linked = quotesFromClips.data ?? [];
@@ -487,7 +526,7 @@ export async function getGlobalStats(): Promise<{ leaders: number; clips: number
   const hiddenQuotes = linked.length - shownLinked.length;
 
   return {
-    leaders: leaders.count ?? 0,
+    leaders: (leaders.count ?? 0) + newLeaders,
     clips: (clips.count ?? 0) + publicClips.length,
     quotes: Math.max(0, (quotes.count ?? 0) - hiddenQuotes),
     topics: topics.count ?? 0,
@@ -514,7 +553,12 @@ export async function getFeaturedQuotes(): Promise<{ quote_text: string; leader_
     .select('id, name, slug')
     .in('id', leaderIds);
 
-  const leaderMap = new Map(leaders?.map(l => [l.id, l]) ?? []);
+  // In the preview, a staged name or address replaces the live one.
+  const staged = (await getStagedPreview())?.leaders ?? [];
+  const leaderMap = new Map<string, { name: string; slug: string }>([
+    ...(leaders ?? []).map(l => [l.id, l] as [string, { name: string; slug: string }]),
+    ...staged.filter(l => leaderIds.includes(l.id)).map(l => [l.id, l] as [string, { name: string; slug: string }]),
+  ]);
 
   return shown
     .filter(q => q.quote_text.length >= 40 && q.quote_text.length <= 160)

@@ -10,7 +10,8 @@ export const revalidate = 3600;
 
 // The leader the address names, and the clip only if it is that leader's and may be shown.
 async function loadSharedClip(slug: string, segmentId: string) {
-  const leader = await getLeaderBySlug(slug);
+  // The vault is a leader's own page and never shows staged items.
+  const leader = await getLeaderBySlug(slug, { preview: false });
   const segment = leader ? await getSegmentById(segmentId, leader.id) : null;
   return { leader, segment };
 }

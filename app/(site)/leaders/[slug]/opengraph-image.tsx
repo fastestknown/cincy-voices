@@ -8,7 +8,8 @@ export const contentType = 'image/png';
 
 export default async function Image({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
-  const leader = await getLeaderBySlug(slug);
+  // A share image never shows staged items, even in the owner's private preview.
+  const leader = await getLeaderBySlug(slug, { preview: false });
   if (!leader) return new Response('Not found', { status: 404 });
 
   return new ImageResponse(

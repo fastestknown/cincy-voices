@@ -65,7 +65,8 @@ export default async function VaultPage({ params, searchParams }: {
     redirect('/vault/invalid');
   }
 
-  const leader = await getLeaderBySlug(slug);
+  // The vault is a leader's own page and never shows staged items.
+  const leader = await getLeaderBySlug(slug, { preview: false });
   if (!leader) redirect('/vault/invalid');
 
   const downloadsEnabled = (leader as unknown as { downloads_enabled: boolean }).downloads_enabled ?? false;

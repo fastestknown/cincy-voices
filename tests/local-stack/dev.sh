@@ -29,8 +29,11 @@ value() { sed -n "s/^$1=//p" "$envfile" | head -n 1; }
 URL="$(value NEXT_PUBLIC_SUPABASE_URL)"
 ANON="$(value NEXT_PUBLIC_SUPABASE_ANON_KEY)"
 SVC="$(value LOCALSTACK_SERVICE_ROLE_KEY)"
+PREVIEW="$(value STAGED_PREVIEW_SECRET)"
 { [ -n "$URL" ] && [ -n "$ANON" ] && [ -n "$SVC" ]; } \
   || fail "$envfile lacks a value. Run: bash tests/local-stack/up.sh"
+[[ "$PREVIEW" =~ ^[0-9a-f]{64}$ ]] \
+  || fail "$envfile has no preview setting. Run: bash tests/local-stack/up.sh"
 case "$URL" in
   http://127.0.0.1:*|http://localhost:*) ;;
   *) fail "refusing to start: $URL is not a local address" ;;
@@ -50,6 +53,9 @@ fi
 export NEXT_PUBLIC_SUPABASE_URL="$URL"
 export NEXT_PUBLIC_SUPABASE_ANON_KEY="$ANON"
 export SUPABASE_SERVICE_ROLE_KEY="$SVC"
+# The preview setting up.sh made for this stack (the database holds only its hash), so the
+# private preview can be tried here. It is not the live site's setting.
+export STAGED_PREVIEW_SECRET="$PREVIEW"
 
 # Everything else the app reads, blank or off, so nothing real can come in from .env.local.
 export RECOMMENDATIONS_ENABLED=false

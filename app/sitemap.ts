@@ -6,7 +6,8 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const [leaderSlugs, topicSlugs, has2026] = await Promise.all([
     getAllLeaderSlugs(),
     getAllTopicSlugs(),
-    hasPublic2026(),
+    // Never the staged items, even in the owner's private preview.
+    hasPublic2026({ preview: false }),
   ]);
 
   const staticRoutes: MetadataRoute.Sitemap = [
