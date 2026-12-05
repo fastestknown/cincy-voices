@@ -1,10 +1,12 @@
 #!/usr/bin/env node
-// Command line for the public-2026 tools. No command here talks to the database or writes to
-// any outside system. Queries are written to the batch folder and run through the Supabase
-// connector in the session; results come back as files. `assets` only downloads private files
+// Command line for the public-2026 tools. No command here talks to the database. Queries and
+// writes are written to the batch folder and run through the Supabase connector in the session;
+// results come back as files or values passed back in. `assets` only downloads private files
 // (caption files and chosen headshots), with the service key read from a local env file, and
 // `packet` signs 72-hour preview links with the video host's signing key, read the same way.
-// Neither key is ever printed.
+// The publishing commands (lib/publish-commands.mjs, listed there) also add and remove public
+// video IDs at the video host and files in the public headshot bucket, with keys read the same
+// way, and write each call down first. No key is ever printed.
 //
 //   node scripts/public-2026/cli.mjs snapshot-sql    --batch <id> [--participants <id,id>] [--public-state skip]
 //   node scripts/public-2026/cli.mjs snapshot-save   --batch <id> --from <saved result> [--allow-partial] [--remove-source]
@@ -12,6 +14,7 @@
 //   node scripts/public-2026/cli.mjs proposals-check --batch <id>
 //   node scripts/public-2026/cli.mjs packet          --batch <id> --env-file <portal env file> [--sequence <n>]
 //   node scripts/public-2026/cli.mjs decisions       --batch <id> --packet <packet id> --choices <file> --approved-by <name> [--replace]
+//   node scripts/public-2026/cli.mjs stage-plan ...  and the other publishing commands, in lib/publish-commands.mjs
 //
 // Everything is written under docs/review-packets/public-2026/<batch>/, which git ignores:
 //   snapshot-<time>.json      the newest one is what the steps below read
@@ -22,13 +25,12 @@
 //   <packet id>-decisions.json
 // The inputs file is docs/review-packets/public-2026/inputs.json (see lib/inputs.mjs).
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { evaluate, packetItems } from './lib/eligibility.mjs';
 import { readEnvFile } from './lib/env-file.mjs';
-import { emptyInputs, isUuid, noticeValues, parseInputs } from './lib/inputs.mjs';
+import { isUuid, noticeValues } from './lib/inputs.mjs';
 import {
   buildPacket,
   currentContent,
@@ -39,8 +41,32 @@ import {
   packetProblems,
   renderPacketHtml,
 } from './lib/packet.mjs';
-import { REPO_ROOT, batchDir, outputRoot, readPrivateFile, resolveInBatch, writePrivateFile } from './lib/paths.mjs';
+import {
+  ET_DATE,
+  HEADSHOTS_FILE,
+  MUX_KEY_ID,
+  MUX_PRIVATE_KEY,
+  PROPOSALS_FILE,
+  SERVICE_KEY,
+  SUPABASE_URL,
+  TRANSCRIPTS_FILE,
+  UsageError,
+  clockNow,
+  existsInBatch,
+  judge,
+  loadInputs,
+  loadPacketFiles,
+  loadSnapshot,
+  need,
+  parseArgs,
+  people,
+  plural,
+  readBatchJson,
+  sha256Bytes,
+} from './lib/cli-support.mjs';
+import { REPO_ROOT, batchDir, readPrivateFile, resolveInBatch, writePrivateFile } from './lib/paths.mjs';
 import { decodeSigningKey, previewLinks } from './lib/preview-links.mjs';
+import { PUBLISH_COMMANDS } from './lib/publish-commands.mjs';
 import { CAPTION_MAX_BYTES, captionObject, fetchPrivateObject, headshotObject, srtToText } from './lib/private-assets.mjs';
 import { proposalsSha256 } from './lib/proposals.mjs';
 import {
@@ -50,131 +76,14 @@ import {
   makeStamp,
   readSnapshotResult,
   sha256Hex,
-  validateSnapshot,
 } from './lib/snapshot.mjs';
 
-const INPUTS_FILE = 'inputs.json';
 const SQL_FILE = 'snapshot.sql';
 const REQUEST_FILE = 'snapshot.request.json';
-const PROPOSALS_FILE = 'proposals.json';
-const TRANSCRIPTS_FILE = 'assets/transcripts.json';
-const HEADSHOTS_FILE = 'assets/headshots.json';
 const HEADSHOT_MAX_BYTES = 25 * 1024 * 1024;
 const PREVIEW_MAX_PIXELS = 640;
 const SIPS = '/usr/bin/sips';
 const HLS_FILE = path.join(REPO_ROOT, 'node_modules', 'hls.js', 'dist', 'hls.min.js');
-
-// The settings read from the portal's env file. The names are the ones the portal itself uses.
-const SUPABASE_URL = 'NEXT_PUBLIC_SUPABASE_URL';
-const SERVICE_KEY = 'SUPABASE_SERVICE_ROLE_KEY';
-const MUX_KEY_ID = 'MUX_SIGNING_KEY_ID';
-const MUX_PRIVATE_KEY = 'MUX_SIGNING_PRIVATE_KEY';
-
-const ET_DATE = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' });
-
-class UsageError extends Error {}
-
-function parseArgs(argv, { values = [], flags = [] }) {
-  const out = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (!arg.startsWith('--')) throw new UsageError(`unexpected argument ${arg}`);
-    const name = arg.slice(2);
-    if (flags.includes(name)) out[name] = true;
-    else if (values.includes(name)) {
-      if (argv[i + 1] === undefined || argv[i + 1].startsWith('--')) throw new UsageError(`--${name} needs a value`);
-      out[name] = argv[i + 1];
-      i += 1;
-    } else throw new UsageError(`unknown option --${name}`);
-  }
-  return out;
-}
-
-function need(args, name) {
-  if (args[name] === undefined) throw new UsageError(`--${name} is required`);
-  return args[name];
-}
-
-const sha256Bytes = (bytes) => createHash('sha256').update(bytes).digest('hex');
-// The time to work with. A test passes `now`; otherwise it is the clock.
-const clockNow = (opts) => (opts.now === undefined ? new Date() : new Date(opts.now));
-const plural = (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}`;
-const people = (count) => `${count} ${count === 1 ? 'person' : 'people'}`;
-
-// The inputs file lives at the top of the output folder, beside the batches. It is read only
-// when it is a plain file there: a link could point at anything.
-function loadInputs(opts) {
-  const file = path.join(outputRoot(opts), INPUTS_FILE);
-  const found = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (!found) return { inputs: emptyInputs(), found: false, sha256: null };
-  if (!found.isFile()) throw new Error(`${file} is not a plain file (a link or a folder is not read)`);
-  const text = fs.readFileSync(file, 'utf8');
-  return { inputs: parseInputs(text), found: true, sha256: sha256Hex(text) };
-}
-
-// A JSON file in the batch folder. When it is not there, `fallback` if one is given.
-function readBatchJson(batch, rel, opts, fallback) {
-  let raw;
-  try {
-    raw = readPrivateFile(batch, rel, opts);
-  } catch (error) {
-    if (error?.code !== 'ENOENT') throw error;
-    if (fallback !== undefined) return { value: fallback, sha256: null };
-    throw new Error(`${rel} is not in ${batchDir(batch, opts)}`);
-  }
-  try {
-    return { value: JSON.parse(raw.toString('utf8')), sha256: sha256Bytes(raw) };
-  } catch {
-    throw new Error(`${rel} in ${batchDir(batch, opts)} is not valid JSON`);
-  }
-}
-
-const existsInBatch = (batch, rel, opts) => fs.existsSync(resolveInBatch(batch, rel, opts));
-
-// The newest snapshot saved in the batch folder, once it is clear that it is still the file that
-// snapshot-save wrote: its hash must match the stamp saved beside it.
-function loadSnapshot(batch, opts, { allowPartial = false } = {}) {
-  const dir = batchDir(batch, opts);
-  let names;
-  try {
-    names = fs.readdirSync(dir);
-  } catch {
-    throw new Error(`there is no batch folder ${dir}. Run snapshot-sql and snapshot-save first.`);
-  }
-  const labels = names.map((name) => /^snapshot-(\d{8}T\d{6}Z)\.json$/.exec(name)?.[1]).filter(Boolean).sort();
-  if (labels.length === 0) throw new Error(`there is no saved snapshot in ${dir}. Run snapshot-sql and snapshot-save first.`);
-  const file = `snapshot-${labels.at(-1)}.json`;
-  const text = readPrivateFile(batch, file, opts).toString('utf8');
-  const stamp = readBatchJson(batch, file.replace(/\.json$/, '.stamp.json'), opts).value;
-  const sha = sha256Hex(text);
-  if (stamp?.snapshot_sha256 !== sha) throw new Error(`${file} does not match its stamp: it was changed after it was saved`);
-  let doc;
-  try {
-    doc = JSON.parse(text);
-  } catch {
-    throw new Error(`${file} is not valid JSON`);
-  }
-  const checked = validateSnapshot(doc);
-  if (!checked.ok) throw new Error(`${file} is not in the expected shape:\n  ${checked.errors.join('\n  ')}`);
-  if (doc.partial && !allowPartial) throw new Error(`${file} is partial (it has no record of what is public). Take a full snapshot first.`);
-  return { doc, sha256: sha, file };
-}
-
-// Everything a packet is built from, as saved in the batch folder.
-function loadPacketFiles(batch, opts, { allowPartial = false } = {}) {
-  const snapshot = loadSnapshot(batch, opts, { allowPartial });
-  const inputs = loadInputs(opts);
-  return {
-    snapshot,
-    inputs,
-    proposals: readBatchJson(batch, PROPOSALS_FILE, opts),
-    transcripts: readBatchJson(batch, TRANSCRIPTS_FILE, opts, {}),
-    headshots: readBatchJson(batch, HEADSHOTS_FILE, opts, {}),
-  };
-}
-
-// What evaluate() says about the snapshot now, from the ledger alone: no decisions file counts.
-const judge = (files, now) => evaluate({ snapshot: files.snapshot.doc, inputs: files.inputs.inputs, decisions: null, now: now.toISOString() });
 
 // The format ids a proposals file names, proposed or to swap in. The file itself is checked when
 // the packet is built.
@@ -560,6 +469,7 @@ const COMMANDS = {
   'proposals-check': proposalsCheck,
   packet,
   decisions,
+  ...PUBLISH_COMMANDS,
 };
 
 // Runs one command. A command that downloads returns a promise; the others finish before this

@@ -1,0 +1,434 @@
+// Going live (decision 36, gate G12). The owner reviews the staged site; their go-live yes
+// publishes everything staged, apart from what they name to hold. One database block withdraws
+// the holds, records the yes with the exact items and fingerprints it covers, and publishes
+// them. Its read-back proves each one.
+//
+//   sortStaged(...)   what would go live now and what would stay staged, and why
+//   goLiveBrief(...)  the text the go-live question is asked with
+//   buildGoLive(...)  the plan, once the owner has said yes
+//   goLiveSql(plan)   its block, or the dry run of it, and the read-back
+//
+// The approval of each item is rebuilt from what was staged: the facts a staged item records are
+// the facts the preview showed. The rules then judge everything again on a fresh snapshot, so
+// anything that changed after staging stays behind, with the reason.
+//
+// Pure: no files, network, environment or clock.
+import { isDeepStrictEqual } from 'node:util';
+import { CLOCK_SKEW_ALLOWED_MS, DECISIONS_SCHEMA_VERSION, WARNINGS, evaluate, validateDecisions } from './eligibility.mjs';
+import { isUuid } from './inputs.mjs';
+import {
+  doBlock,
+  dryRunProof,
+  dryRunRaise,
+  readBackOf,
+  readBackSql,
+  sqlJsonb,
+  sqlText,
+  sqlTimestamp,
+  sqlUuid,
+  sqlUuidArray,
+} from './sql.mjs';
+import { PLAN_SCHEMA_VERSION, leaderValue, leftOutside, requireFreshSnapshot, withdrawStatements } from './stage-plan.mjs';
+
+export const GO_LIVE_PLAN_KIND = 'cv-public-2026-go-live-plan';
+export const HOLD_REASON = 'held at the go-live';
+const KIND_ORDER = { profile: 1, headshot: 2, clip: 3 };
+const NONCE = /^[0-9a-f]{32}$/;
+// Stands in for a go-live that does not exist yet, in the brief.
+const BRIEF_GO_LIVE_ID = '00000000-0000-4000-8000-000000000000';
+const PROFILE_WORDS = {
+  name: 'name', role: 'role', company: 'company', bio_summary: 'bio', hero_quote: 'lead quote',
+  expertise_tags: 'expertise tags', hero_segment_id: '2025 hero video', micro_clip_url: '2025 card video',
+  website_url: 'website', linkedin_url: 'LinkedIn', downloads_enabled: 'downloads',
+  headshot_drive_folder_id: '2025 headshot folder', visibility: 'listed publicly',
+};
+
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const filled = (value) => typeof value === 'string' && value.trim() !== '' && value === value.trim();
+const isTimestamp = (value) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value) && !Number.isNaN(Date.parse(value));
+const toIso = (now) => (now instanceof Date ? now.toISOString() : now);
+const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+function refuse(message, extra = {}) {
+  const error = new Error(message);
+  error.code = 'CV_GO_LIVE_REFUSED';
+  Object.assign(error, extra);
+  return error;
+}
+
+// The staged items a go-live can cover: staged now, and not a drill's.
+export const stagedNow = (snapshot) => snapshot.public_state.staged.filter((row) => row.status === 'staged' && !row.is_drill);
+
+// ---------------------------------------------------------------------------------------------
+// Holds
+// ---------------------------------------------------------------------------------------------
+
+// A hold as the owner names it, put into one of these forms by the session:
+//   person:<participant id>    everything of theirs
+//   profile:<participant id>   their profile only
+//   headshot:<participant id>  their headshot only
+//   clip:<format id>           one clip
+//   <staged item id>           one staged item
+export function parseHold(text) {
+  if (typeof text !== 'string' || text.trim() === '') throw refuse('a hold names something');
+  const value = text.trim();
+  if (isUuid(value)) return { kind: 'item', id: value, text: value };
+  const colon = value.indexOf(':');
+  const kind = colon < 0 ? '' : value.slice(0, colon);
+  const id = colon < 0 ? '' : value.slice(colon + 1);
+  if (['person', 'profile', 'headshot'].includes(kind) && isUuid(id)) return { kind, id, text: value };
+  if (kind === 'clip' && id !== '' && id === id.trim()) return { kind, id, text: value };
+  throw refuse(`"${value}" is not a hold. Use person:<participant id>, profile:<participant id>, headshot:<participant id>, clip:<format id> or a staged item id.`);
+}
+
+function holdMatches(hold, row) {
+  if (hold.kind === 'item') return row.id === hold.id;
+  if (hold.kind === 'person') return row.participant_id === hold.id;
+  if (hold.kind === 'clip') return row.item_kind === 'clip' && row.format_id === hold.id;
+  return row.item_kind === hold.kind && row.participant_id === hold.id;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The approvals a go-live yes stands for
+// ---------------------------------------------------------------------------------------------
+
+// One approval per staged item, from the facts it records. A person's approval comes from their
+// newest staged item, so it describes them as they were last staged.
+export function decisionsFromStaged(rows, { approvedBy, approvedAt, goLiveId }) {
+  const people = {};
+  const clips = {};
+  const headshots = {};
+  const approve = (seen) => ({ decision: 'approve', decided_at: approvedAt, seen: { ...seen } });
+  const ordered = [...rows].sort((a, b) => compare(a.staged_at, b.staged_at) || compare(a.id, b.id));
+  for (const row of ordered) {
+    const evidence = isObject(row.evidence) ? row.evidence : {};
+    const person = isObject(evidence.person) ? evidence.person : null;
+    if (person && person.participant_id === row.participant_id && isObject(person.seen)) people[row.participant_id] = approve(person.seen);
+    if (row.item_kind === 'clip' && isObject(evidence.seen)) clips[row.format_id] = approve(evidence.seen);
+    if (row.item_kind === 'headshot' && isObject(evidence.seen)) headshots[row.participant_id] = approve(evidence.seen);
+  }
+  const decisions = {
+    schema_version: DECISIONS_SCHEMA_VERSION,
+    packet_id: `go-live-${goLiveId}`,
+    approved_by: approvedBy,
+    people,
+    clips,
+    headshots,
+  };
+  const checked = validateDecisions(decisions);
+  if (!checked.ok) {
+    throw refuse(`the staged items do not record their facts in the form these tools write:\n  ${checked.errors.slice(0, 10).join('\n  ')}`);
+  }
+  return decisions;
+}
+
+// ---------------------------------------------------------------------------------------------
+// What goes and what stays
+// ---------------------------------------------------------------------------------------------
+
+function clipProblems(row, item) {
+  if (!item) return ['the clip is not in this snapshot'];
+  const why = [];
+  if (!item.eligible) why.push(`it does not qualify now (${item.reasons.join(', ')})`);
+  if (item.live) why.push('a version of it is live; take that down first (G9)');
+  if (item.review_version !== row.review_version) why.push('a newer version replaced the one staged');
+  if ((item.video?.asset_id ?? null) !== row.mux_asset_id) why.push('its video is not the one staged');
+  if (row.fingerprint_ok !== true) why.push('its staged record does not match its own fingerprint');
+  return why;
+}
+
+function headshotProblems(row, item) {
+  if (!item) return ['no headshot is chosen for them now'];
+  const seen = isObject(row.evidence?.seen) ? row.evidence.seen : {};
+  const why = [];
+  if (!item.eligible) why.push(`it does not qualify now (${item.reasons.join(', ')})`);
+  if (item.deliverable_id !== row.source_deliverable_id) why.push('another headshot is chosen now');
+  else if (item.use_retouched !== seen.use_retouched || item.file !== seen.file) why.push('the chosen file changed after staging');
+  if (item.live) why.push('a headshot of theirs is live; take it down first (G9)');
+  return why;
+}
+
+function profileProblems(row, personDecision, leader) {
+  const why = [];
+  if (!personDecision || !isDeepStrictEqual(row.evidence?.seen, personDecision.seen)) {
+    why.push('their details changed after the profile was staged; stage it again');
+  }
+  if (!leader) why.push('their profile row is not in the snapshot');
+  else {
+    const before = isObject(row.evidence?.before) ? row.evidence.before : {};
+    const moved = Object.keys(isObject(row.leader_values) ? row.leader_values : {})
+      .filter((key) => !isDeepStrictEqual(leaderValue(leader, key), before[key] ?? null));
+    if (moved.length > 0) why.push(`their profile row changed after staging (${moved.join(', ')}); stage it again`);
+  }
+  return why;
+}
+
+// Every staged item judged again, with holds taken out first. Returns
+//   { evaluation, decisions, held: [rows], goes: [rows], stays: [{ row, why }] }
+export function sortStaged({ snapshot, inputs, now, approvedAt, approvedBy, goLiveId, holds = [] } = {}) {
+  requireFreshSnapshot(snapshot, now);
+  const staged = stagedNow(snapshot);
+  const parsed = holds.map(parseHold);
+  const heldIds = new Set();
+  const unmatched = [];
+  for (const hold of parsed) {
+    const hits = staged.filter((row) => holdMatches(hold, row));
+    if (hits.length === 0) unmatched.push(`"${hold.text}"`);
+    for (const row of hits) heldIds.add(row.id);
+  }
+  if (unmatched.length > 0) throw refuse(`nothing staged matches ${unmatched.join(', ')}. Check the brief and name it again.`);
+
+  const candidates = staged.filter((row) => !heldIds.has(row.id));
+  const decisions = decisionsFromStaged(candidates, { approvedBy, approvedAt, goLiveId });
+  const evaluation = evaluate({ snapshot, inputs, decisions, now });
+  const people = new Map(evaluation.people.map((item) => [item.participant_id, item]));
+  const clips = new Map(evaluation.clips.map((item) => [item.format_id, item]));
+  const shots = new Map(evaluation.headshots.filter((item) => item.chosen).map((item) => [item.participant_id, item]));
+  const leaders = new Map(snapshot.site.leaders.map((leader) => [leader.id, leader]));
+  const approvedMs = Date.parse(approvedAt);
+
+  const verdicts = candidates.map((row) => {
+    const why = [];
+    if (Date.parse(row.staged_at) > approvedMs) why.push('it was staged after the go-live yes');
+    const person = people.get(row.participant_id) ?? null;
+    if (!person) why.push('they are not in this snapshot');
+    else {
+      if (!person.eligible) why.push(`they do not qualify now (${person.reasons.join(', ')})`);
+      if (person.publish_under !== row.leader_id) why.push('it was staged under a different profile row than theirs now');
+    }
+    if (row.item_kind === 'clip') why.push(...clipProblems(row, clips.get(row.format_id)));
+    else if (row.item_kind === 'headshot') why.push(...headshotProblems(row, shots.get(row.participant_id)));
+    else why.push(...profileProblems(row, decisions.people[row.participant_id], leaders.get(row.leader_id)));
+    return { row, why };
+  });
+
+  // Someone whose profile is not public yet goes public all at once: their profile and a
+  // headshot (this one, or one already live) together, or nothing of theirs, as at staging. A
+  // held headshot holds them all.
+  const liveShots = new Set(snapshot.public_state.ledger
+    .filter((row) => row.item_kind === 'headshot' && row.takedown_at === null && !row.is_drill)
+    .map((row) => row.leader_id));
+  const byPerson = new Map();
+  for (const verdict of verdicts) {
+    if (!byPerson.has(verdict.row.participant_id)) byPerson.set(verdict.row.participant_id, []);
+    byPerson.get(verdict.row.participant_id).push(verdict);
+  }
+  for (const group of byPerson.values()) {
+    const leaderId = group[0].row.leader_id;
+    const leader = leaders.get(leaderId);
+    if (!leader || leaderValue(leader, 'visibility') === 'public') continue;
+    const going = (kind) => group.some((verdict) => verdict.row.item_kind === kind && verdict.why.length === 0);
+    const missing = !group.some((verdict) => verdict.row.item_kind === 'profile')
+      ? 'their profile is not public and is not going live with them, so nothing of theirs would show'
+      : !going('profile') || !(going('headshot') || liveShots.has(leaderId))
+        ? 'they are new to the site, and their profile or headshot is not going live with them'
+        : null;
+    if (missing) for (const verdict of group) if (!verdict.why.includes(missing)) verdict.why.push(missing);
+  }
+
+  return {
+    evaluation,
+    decisions,
+    held: staged.filter((row) => heldIds.has(row.id)),
+    goes: verdicts.filter((verdict) => verdict.why.length === 0).map((verdict) => verdict.row),
+    stays: verdicts.filter((verdict) => verdict.why.length > 0),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// The brief
+// ---------------------------------------------------------------------------------------------
+
+const duration = (ms) => {
+  const seconds = Math.round(ms / 1000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+};
+
+function worthKnowing(item) {
+  if (!item) return [];
+  return item.warnings.map((code) => `${WARNINGS[code] ?? code}${item.warning_details?.[code] ? `: ${item.warning_details[code]}` : ''}`);
+}
+
+function itemLine(row, leader) {
+  if (row.item_kind === 'profile') {
+    const values = isObject(row.leader_values) ? row.leader_values : {};
+    const changed = Object.keys(values).filter((key) => !isDeepStrictEqual(leaderValue(leader, key), values[key]));
+    return `Profile: ${changed.length > 0 ? changed.map((key) => PROFILE_WORDS[key] ?? key).join(', ') : 'no change from the site'}`;
+  }
+  if (row.item_kind === 'headshot') return 'Headshot';
+  return `Clip "${row.title}" (${row.kind}, ${duration(row.duration_ms)})`;
+}
+
+// The text the go-live question is asked with: everything staged, grouped by person, with what
+// is worth knowing, and what would stay staged and why. It names people, so it is written to the
+// batch folder only.
+export function goLiveBrief({ snapshot, inputs, now } = {}) {
+  const at = toIso(now);
+  const { evaluation, goes, stays } = sortStaged({ snapshot, inputs, now, approvedAt: at, approvedBy: 'the owner', goLiveId: BRIEF_GO_LIVE_ID });
+  const people = new Map(evaluation.people.map((item) => [item.participant_id, item]));
+  const clips = new Map(evaluation.clips.map((item) => [item.format_id, item]));
+  const shots = new Map(evaluation.headshots.filter((item) => item.chosen).map((item) => [item.participant_id, item]));
+  const leaders = new Map(snapshot.site.leaders.map((leader) => [leader.id, leader]));
+  const nameOf = (participantId) => people.get(participantId)?.name ?? 'Someone not in the snapshot';
+  const order = (a, b) => KIND_ORDER[a.item_kind] - KIND_ORDER[b.item_kind] || compare(a.staged_at, b.staged_at) || compare(a.id, b.id);
+
+  const lines = ['# Going live: what is staged', ''];
+  lines.push(`Snapshot taken ${snapshot.captured_at}. ${goes.length + stays.length} item${goes.length + stays.length === 1 ? '' : 's'} staged.`, '');
+  lines.push(`## Would go live with a yes (${goes.length})`, '');
+  const groups = new Map();
+  for (const row of [...goes].sort(order)) {
+    if (!groups.has(row.participant_id)) groups.set(row.participant_id, []);
+    groups.get(row.participant_id).push(row);
+  }
+  const sortedGroups = [...groups].sort(([a], [b]) => compare(nameOf(a), nameOf(b)) || compare(a, b));
+  for (const [participantId, rows] of sortedGroups) {
+    const person = people.get(participantId);
+    const leader = leaders.get(rows[0].leader_id);
+    const newcomer = leader && leaderValue(leader, 'visibility') !== 'public';
+    lines.push(`### ${nameOf(participantId)} (${newcomer ? 'new to the site' : 'already on the site'}) [person:${participantId}]`);
+    const notes = [...worthKnowing(person)];
+    for (const row of rows) {
+      lines.push(`- ${itemLine(row, leader)} [${row.item_kind === 'clip' ? `clip:${row.format_id}` : `${row.item_kind}:${participantId}`}]`);
+      if (row.item_kind === 'clip') notes.push(...worthKnowing(clips.get(row.format_id)).map((note) => `"${row.title}": ${note}`));
+      if (row.item_kind === 'headshot') notes.push(...worthKnowing(shots.get(participantId)).map((note) => `Headshot: ${note}`));
+    }
+    for (const note of notes) lines.push(`- Worth knowing: ${note}`);
+    lines.push('');
+  }
+  if (goes.length === 0) lines.push('Nothing.', '');
+  lines.push(`## Would stay staged (${stays.length})`, '');
+  for (const { row, why } of [...stays].sort((a, b) => compare(nameOf(a.row.participant_id), nameOf(b.row.participant_id)) || order(a.row, b.row))) {
+    lines.push(`- ${nameOf(row.participant_id)}, ${itemLine(row, leaders.get(row.leader_id))}: ${why.join('; ')} [${row.id}]`);
+  }
+  if (stays.length === 0) lines.push('Nothing.');
+  lines.push('', '## Holding something back', '');
+  lines.push('A hold is passed as person:<participant id>, profile:<participant id>, headshot:<participant id>,');
+  lines.push('clip:<format id>, or a staged item id. A held item is withdrawn in the same step as the go-live.');
+  return { text: `${lines.join('\n')}\n`, goes: goes.length, stays: stays.length };
+}
+
+// ---------------------------------------------------------------------------------------------
+// The plan
+// ---------------------------------------------------------------------------------------------
+
+// approvedWords   the owner's go-live yes, word for word; the database keeps it with the record
+// approvedAt      when they gave it
+// holds           what they named to hold, in the forms parseHold reads
+export function buildGoLive({
+  snapshot, snapshotSha256 = null, inputs, now, approvedBy, approvedWords, approvedAt, recordedBy, publishedBy, holds = [], goLiveId, nonce,
+} = {}) {
+  for (const [name, value] of Object.entries({ approvedBy, approvedWords, recordedBy, publishedBy })) {
+    if (!filled(value)) throw refuse(`buildGoLive: ${name} must be filled-in text`);
+  }
+  if (!isTimestamp(approvedAt)) throw refuse('buildGoLive: approvedAt must be a timestamp with a zone');
+  const nowIso = toIso(now);
+  if (Date.parse(approvedAt) > Date.parse(nowIso) + CLOCK_SKEW_ALLOWED_MS) throw refuse('the go-live yes cannot come after now');
+  if (!isUuid(goLiveId)) throw refuse('buildGoLive: the go-live needs an id');
+  if (typeof nonce !== 'string' || !NONCE.test(nonce)) throw refuse('buildGoLive: the nonce must be 32 hex characters');
+
+  const { evaluation, held, goes, stays } = sortStaged({ snapshot, inputs, now, approvedAt, approvedBy, goLiveId, holds });
+  if (goes.length === 0) {
+    throw refuse(`nothing would go live:\n  ${stays.map(({ row, why }) => `${row.item_kind} ${row.id}: ${why.join('; ')}`).join('\n  ') || 'nothing is staged'}`);
+  }
+  const names = Object.fromEntries(evaluation.people.map((item) => [item.participant_id, item.name]));
+  const order = (a, b) => KIND_ORDER[a.item_kind] - KIND_ORDER[b.item_kind] || compare(a.staged_at, b.staged_at) || compare(a.id, b.id);
+  const items = [...goes].sort(order).map((row) => ({
+    id: row.id,
+    item_kind: row.item_kind,
+    participant_id: row.participant_id,
+    leader_id: row.leader_id,
+    format_id: row.format_id ?? null,
+    title: row.title ?? null,
+    content_sha256: row.content_sha256,
+  }));
+  const count = (kind) => items.filter((item) => item.item_kind === kind).length;
+  const involved = new Set([...items, ...held, ...stays.map((stay) => stay.row)].map((row) => row.participant_id));
+  return {
+    kind: GO_LIVE_PLAN_KIND,
+    schema_version: PLAN_SCHEMA_VERSION,
+    go_live_id: goLiveId,
+    nonce,
+    created_at: nowIso,
+    approved_by: approvedBy,
+    approved_words: approvedWords,
+    approved_at: approvedAt,
+    recorded_by: recordedBy,
+    published_by: publishedBy,
+    snapshot: { sha256: snapshotSha256, captured_at: snapshot.captured_at },
+    items,
+    held: [...held].sort(order).map((row) => ({ ...leftOutside(row), title: row.title ?? null })),
+    stays: stays.map(({ row, why }) => ({ id: row.id, item_kind: row.item_kind, participant_id: row.participant_id, title: row.title ?? null, why })),
+    names: Object.fromEntries([...involved].sort().map((id) => [id, names[id] ?? null])),
+    expected: { profiles: count('profile'), headshots: count('headshot'), clips: count('clip') },
+  };
+}
+
+export function checkGoLivePlan(plan) {
+  if (!isObject(plan) || plan.kind !== GO_LIVE_PLAN_KIND || plan.schema_version !== PLAN_SCHEMA_VERSION) throw refuse('not a go-live plan');
+  if (!isUuid(plan.go_live_id) || !NONCE.test(plan.nonce ?? '') || !Array.isArray(plan.items) || plan.items.length === 0 || !Array.isArray(plan.held)) {
+    throw refuse('the go-live plan is incomplete');
+  }
+  return plan;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The SQL
+// ---------------------------------------------------------------------------------------------
+
+// The block: withdraw the holds, record the yes, publish, and check that the database published
+// exactly what the plan lists. With dryRun it ends by raising its proof, so nothing persists.
+export function goLiveSql(plan, { dryRun = false } = {}) {
+  checkGoLivePlan(plan);
+  const heldIds = plan.held.map((item) => item.id);
+  const listed = plan.items.map((item) => ({ staged_item_id: item.id, content_sha256: item.content_sha256 }));
+  const expected = { go_live_id: plan.go_live_id, ...plan.expected };
+  const body = [];
+  if (heldIds.length > 0) body.push(withdrawStatements(heldIds, HOLD_REASON, plan.approved_by), '  v_total := v_total + v_rows;');
+  body.push(`  INSERT INTO public.cincy_voices_go_lives
+    (id, is_drill, approved_by, approved_words, approved_at, items, recorded_by)
+  VALUES
+    (${sqlUuid(plan.go_live_id)}, false, ${sqlText(plan.approved_by)}, ${sqlText(plan.approved_words)},
+     ${sqlTimestamp(plan.approved_at)}, ${sqlJsonb(listed)}, ${sqlText(plan.recorded_by)});
+  v_result := public.cincy_voices_go_live_publish(${sqlUuid(plan.go_live_id)}, ${sqlText(plan.published_by)});
+  IF v_result IS DISTINCT FROM ${sqlJsonb(expected)} THEN
+    RAISE EXCEPTION 'cv-go-live: the database published %, the plan lists %', v_result, ${sqlJsonb(expected)};
+  END IF;
+  v_total := v_total + (v_result ->> 'profiles')::integer + (v_result ->> 'headshots')::integer
+                     + (v_result ->> 'clips')::integer;`);
+  if (dryRun) body.push(dryRunRaise(plan.nonce, 'v_total'));
+  const block = doBlock({ declare: ['v_rows integer;', 'v_total integer := 0;', 'v_result jsonb;'], body: body.join('\n') });
+  if (dryRun) return { sql: `${block}\n`, proof: dryRunProof(plan.nonce, plan.items.length + heldIds.length) };
+
+  const ids = [...plan.items.map((item) => item.id), ...heldIds];
+  const readBack = readBackSql({
+    lineExpression: 'x.line',
+    from: `(SELECT s.id::text || '|' || s.item_kind || '|' || s.status || '|' || CASE
+                 WHEN s.status = 'withdrawn' THEN 'held'
+                 WHEN s.item_kind = 'profile' THEN CASE WHEN NOT EXISTS (
+                        SELECT 1 FROM pg_catalog.jsonb_each(s.leader_values) AS v(key, value)
+                         WHERE (pg_catalog.to_jsonb(l) -> v.key) IS DISTINCT FROM v.value)
+                      THEN 'applied' ELSE 'differs' END
+                 WHEN s.item_kind = 'headshot' THEN CASE WHEN l.headshot_path IS NOT DISTINCT FROM s.headshot_path
+                        AND EXISTS (SELECT 1 FROM public.cincy_voices_publication_ledger p
+                                     WHERE p.staged_item_id = s.id AND p.takedown_at IS NULL)
+                      THEN 'live' ELSE 'missing' END
+                 ELSE CASE WHEN EXISTS (SELECT 1 FROM public.cincy_voices_public_clips c WHERE c.id = s.public_clip_id)
+                        AND EXISTS (SELECT 1 FROM public.cincy_voices_publication_ledger p
+                                     WHERE p.staged_item_id = s.id AND p.takedown_at IS NULL)
+                      THEN 'live' ELSE 'missing' END
+               END AS line
+          FROM public.cincy_voices_staged_items s
+          LEFT JOIN public.cincy_voices_leaders l ON l.id = s.leader_id
+         WHERE s.id = ANY (${sqlUuidArray(ids)})
+        UNION ALL
+        SELECT 'go-live|' || g.id::text || '|' || pg_catalog.jsonb_array_length(g.items)::text
+          FROM public.cincy_voices_go_lives g
+         WHERE g.id = ${sqlUuid(plan.go_live_id)}) AS x`,
+  });
+  const lines = [
+    ...plan.items.map((item) => `${item.id}|${item.item_kind}|published|${item.item_kind === 'profile' ? 'applied' : 'live'}`),
+    ...plan.held.map((item) => `${item.id}|${item.item_kind}|withdrawn|held`),
+    `go-live|${plan.go_live_id}|${plan.items.length}`,
+  ];
+  return { sql: `${block}\n${readBack}\n`, expected: readBackOf(lines) };
+}

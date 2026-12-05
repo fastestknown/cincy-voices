@@ -1,0 +1,649 @@
+// The publishing commands (Task B4): staging, the go-live, withdrawals and takedowns.
+//
+// Like the other commands, none of these talks to the database. Each writes the SQL to run
+// through the Supabase connector in the session, and checks what that returned. They do call the
+// video host and the public headshot bucket, with the keys read from the portal's env file
+// (MUX_TOKEN_ID, MUX_TOKEN_SECRET, NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, never
+// printed), and they write each call down in the operation's journal before and after it.
+//
+// Each operation has its own folder in the batch folder, publish/<operation>/:
+//   plan.json      what it does
+//   dry-run.sql    the whole write, ending in an error that names a proof, so nothing persists
+//   write*.sql     the real write and its read-back, once the dry run has proved itself
+//   journal.jsonl  every step as it happened, outside calls included
+//
+//   stage-plan     --batch <id> --staged-by <name> [--sequence <n>]
+//   stage-prepare  --batch <id> --run <run id> --env-file <file> [--proof <dry run error text>]
+//   stage-confirm  --batch <id> --run <run id> --person <participant id> --read-back <hex>
+//   stage-undo     --batch <id> --run <run id> --person <participant id> --env-file <file> [--absent <hex>]
+//   go-live-brief  --batch <id>
+//   go-live-plan   --batch <id> --approved-by <name> --approved-at <time> --words-file <file> --run-by <name> [--hold <hold>]...
+//   withdraw-plan  --batch <id> --item <staged item id>... --reason <text> --by <name>
+//   takedown-plan  --batch <id> (--person <id> | --clip <format id> | --headshot <id>) --reason <text> --by <name>
+//   prepare        --batch <id> --op <operation> --proof <dry run error text> [--env-file <file>]
+//   confirm        --batch <id> --op <operation> --read-back <hex> [--env-file <file>]
+//
+// Staging goes one person at a time (stage-prepare, run the write, stage-confirm). The go-live,
+// a withdrawal and a takedown are one write each (prepare, run the write, confirm).
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import {
+  ET_DATE,
+  MUX_TOKEN_ID,
+  MUX_TOKEN_SECRET,
+  SERVICE_KEY,
+  SUPABASE_URL,
+  UsageError,
+  clockNow,
+  existsInBatch,
+  judge,
+  loadInputs,
+  loadPacketFiles,
+  loadSnapshot,
+  need,
+  parseArgs,
+  people,
+  plural,
+  readBatchJson,
+  sha256Bytes,
+} from './cli-support.mjs';
+import { PUBLISH_MAX_SNAPSHOT_AGE_MS } from './eligibility.mjs';
+import { readEnvFile } from './env-file.mjs';
+import { GO_LIVE_PLAN_KIND, buildGoLive, checkGoLivePlan, goLiveBrief, goLiveSql } from './go-live-plan.mjs';
+import { reencodeHeadshot, storageClient } from './headshot-store.mjs';
+import { isUuid } from './inputs.mjs';
+import { appendJournal, lastEntry, newAttemptId, objectsOf, readJournal } from './journal.mjs';
+import { assetProblems, muxClient } from './mux.mjs';
+import { stagingContent } from './packet.mjs';
+import { batchDir, readPrivateFile, resolveInBatch, writePrivateFile } from './paths.mjs';
+import { captureLabel, sha256Hex } from './snapshot.mjs';
+import { isReadBack, readDryRunProof } from './sql.mjs';
+import {
+  STAGE_PLAN_KIND,
+  WITHDRAWAL_KIND,
+  buildStagePlan,
+  buildWithdrawal,
+  checkStagePlan,
+  isRunId,
+  makeRunId,
+  planPerson,
+  requireFreshSnapshot,
+  stageAbsenceSql,
+  stageDryRunSql,
+  stageWriteSql,
+  withdrawalSql,
+} from './stage-plan.mjs';
+import { TAKEDOWN_PLAN_KIND, buildTakedown, checkTakedownPlan, takedownObjects, takedownSql } from './takedown-plan.mjs';
+
+// A staging run goes one person at a time; after an hour its snapshot is too old to trust.
+const STAGE_PLAN_MAX_AGE_MS = 60 * 60 * 1000;
+// A go-live, withdrawal or takedown is written within the snapshot's own limit.
+const OP_PLAN_MAX_AGE_MS = PUBLISH_MAX_SNAPSHOT_AGE_MS;
+const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const OP_ID = new RegExp(`^(go-live|withdraw|takedown)-${UUID}$`);
+const OP_KINDS = { 'go-live': GO_LIVE_PLAN_KIND, withdraw: WITHDRAWAL_KIND, takedown: TAKEDOWN_PLAN_KIND };
+
+const folder = (op) => `publish/${op}`;
+const planRel = (op) => `${folder(op)}/plan.json`;
+const journalRel = (op) => `${folder(op)}/journal.jsonl`;
+const newId = (opts) => (opts.newId ?? crypto.randomUUID)();
+const newNonce = (opts) => (opts.newNonce ?? (() => crypto.randomBytes(16).toString('hex')))();
+const fetchOf = (opts) => opts.fetchImpl ?? globalThis.fetch;
+const writeJson = (batch, rel, value, opts) => writePrivateFile(batch, rel, `${JSON.stringify(value, null, 2)}\n`, opts);
+const short = (id) => id.slice(0, 8);
+
+function journal(batch, op, opts) {
+  const rel = journalRel(op);
+  return {
+    entries: () => readJournal(batch, rel, opts),
+    add: (entry) => appendJournal(batch, rel, entry, { ...opts, now: clockNow(opts) }),
+  };
+}
+
+function clients(envFile, opts, { mux = true, storage = true } = {}) {
+  const names = [...(mux ? [MUX_TOKEN_ID, MUX_TOKEN_SECRET] : []), ...(storage ? [SUPABASE_URL, SERVICE_KEY] : [])];
+  const env = readEnvFile(envFile, names);
+  const fetchImpl = fetchOf(opts);
+  return {
+    mux: mux ? muxClient({ tokenId: env[MUX_TOKEN_ID], tokenSecret: env[MUX_TOKEN_SECRET], fetchImpl }) : null,
+    storage: storage ? storageClient({ supabaseUrl: env[SUPABASE_URL], serviceKey: env[SERVICE_KEY], fetchImpl }) : null,
+  };
+}
+
+function refuseOld(createdAt, now, limit, what) {
+  const age = now.getTime() - Date.parse(createdAt);
+  if (!(age <= limit)) throw new Error(`this ${what} was planned ${Math.round(age / 60000)} minutes ago, past its ${limit / 60000}-minute limit. Take a new snapshot and plan again.`);
+}
+
+// The proof a dry run raised, checked once and written down.
+function proveDryRun(log, entries, proofText, want, sqlFile) {
+  if (lastEntry(entries, 'dry_run_ok')) return;
+  if (proofText === undefined) throw new UsageError(`the dry run is not proved yet: run ${sqlFile} through the connector and pass its error text with --proof`);
+  if (readDryRunProof(proofText) !== want) {
+    throw new Error(`that is not the proof this plan's dry run raises. Run ${sqlFile} again and pass the error text it ends with.`);
+  }
+  log.add({ event: 'dry_run_ok', proof: want });
+}
+
+function readBackArg(args) {
+  const value = need(args, 'read-back');
+  if (!isReadBack(value)) throw new UsageError('--read-back is the 64-character hex value in the read_back column');
+  return value;
+}
+
+// An outside object is gone once the journal says it was deleted, or was already missing.
+const gone = (entries, object) => entries.some((entry) => (entry.event === 'deleted' || entry.event === 'missing')
+  && (object.playback_id ? entry.playback_id === object.playback_id : entry.name === object.name));
+
+// Deletes video IDs and headshot files, writing each result down. Returns how many were deleted.
+async function deleteObjects(objects, { log, api }) {
+  let deleted = 0;
+  const entries = log.entries();
+  for (const object of objects) {
+    if (gone(entries, object)) continue;
+    const attempt = newAttemptId();
+    const done = object.object === 'playback'
+      ? await api.mux.deletePlaybackId(object.asset_id, object.playback_id)
+      : await api.storage.remove(object.name);
+    log.add({ event: done ? 'deleted' : 'missing', attempt, object: object.object, item_id: object.item_id, asset_id: object.asset_id ?? null, playback_id: object.playback_id ?? null, name: object.name ?? null });
+    if (done) deleted += 1;
+  }
+  return deleted;
+}
+
+// What a withdrawn staged item leaves at the video host or in the bucket.
+const outsideOf = (rows) => [
+  ...rows.filter((row) => row.mux_playback_id).map((row) => ({ object: 'playback', item_id: row.id, asset_id: row.mux_asset_id, playback_id: row.mux_playback_id })),
+  ...rows.filter((row) => row.headshot_path).map((row) => ({ object: 'headshot', item_id: row.id, name: row.headshot_path })),
+];
+
+// The snapshot a staging plan was made from, as it was then.
+function planSnapshot(batch, plan, opts) {
+  const text = readPrivateFile(batch, plan.snapshot.file, opts).toString('utf8');
+  if (sha256Hex(text) !== plan.snapshot.sha256) throw new Error(`${plan.snapshot.file} changed after the plan was made`);
+  return JSON.parse(text);
+}
+
+// The public video IDs that a staged or live row, or this run, already accounts for.
+function knownPlaybackIds(snapshot, entries) {
+  const ids = new Set();
+  for (const row of snapshot.public_state.staged) if (row.status !== 'withdrawn' && row.mux_playback_id) ids.add(row.mux_playback_id);
+  for (const row of snapshot.public_state.ledger) if (row.takedown_at === null && row.mux_playback_id) ids.add(row.mux_playback_id);
+  for (const object of objectsOf(entries)) if (object.playback_id && object.state === 'created') ids.add(object.playback_id);
+  return [...ids];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Staging
+// ---------------------------------------------------------------------------------------------
+
+function nextRunSequence(batch, date, opts) {
+  const pattern = new RegExp(`^cv-stage-${date}-${batch}-(\\d{3})$`);
+  let names = [];
+  try {
+    names = fs.readdirSync(resolveInBatch(batch, 'publish', opts));
+  } catch {
+    names = [];
+  }
+  const used = names.map((name) => pattern.exec(name)?.[1]).filter(Boolean).map(Number);
+  return used.length === 0 ? 1 : Math.max(...used) + 1;
+}
+
+function readStagePlan(batch, run, opts) {
+  if (!isRunId(run)) throw new UsageError('--run is not a staging run id (cv-stage-<date>-<batch>-<nnn>)');
+  return checkStagePlan(readBatchJson(batch, planRel(run), opts).value);
+}
+
+const writeFileFor = (plan, participantId) => `${folder(plan.run_id)}/write-${String(plan.people.findIndex((person) => person.participant_id === participantId) + 1).padStart(2, '0')}.sql`;
+
+function stagePlanCommand(argv, opts) {
+  const args = parseArgs(argv, { values: ['batch', 'staged-by', 'sequence'] });
+  const batch = need(args, 'batch');
+  const stagedBy = need(args, 'staged-by');
+  if (args.sequence !== undefined && !/^[1-9]\d{0,2}$/.test(args.sequence)) throw new UsageError('--sequence must be a whole number from 1 to 999');
+  const files = loadPacketFiles(batch, opts);
+  const now = clockNow(opts);
+  requireFreshSnapshot(files.snapshot.doc, now);
+  const evaluation = judge(files, now);
+  const content = stagingContent({
+    evaluation,
+    snapshot: files.snapshot.doc,
+    inputs: files.inputs.inputs,
+    proposals: files.proposals.value,
+    transcripts: files.transcripts.value,
+    headshots: files.headshots.value,
+    batchId: batch,
+  });
+  if (content.problems.length > 0) throw new Error(`the proposals are not ready to stage:\n  ${content.problems.join('\n  ')}`);
+
+  const date = ET_DATE.format(now);
+  const runId = makeRunId({ date, batchId: batch, sequence: args.sequence === undefined ? nextRunSequence(batch, date, opts) : Number(args.sequence) });
+  if (existsInBatch(batch, folder(runId), opts)) throw new Error(`${folder(runId)} already exists. A plan is never written over.`);
+
+  // The public copy of each headshot that waits on staging: re-encoded, with nothing but the
+  // picture left in it, under a new random name.
+  const reencode = opts.reencode ?? reencodeHeadshot;
+  const made = {};
+  const publicHeadshots = {};
+  for (const person of content.people) {
+    if (!person.shot) continue;
+    const saved = files.headshots.value[person.participant_id];
+    const original = readPrivateFile(batch, saved.image, opts);
+    if (sha256Bytes(original) !== person.shot.asset.sha256) throw new Error('a saved headshot no longer matches its recorded hash. Run assets again.');
+    const copy = reencode(resolveInBatch(batch, saved.image, opts));
+    const name = `${newId(opts)}.jpg`;
+    made[person.participant_id] = copy.bytes;
+    publicHeadshots[person.participant_id] = {
+      name,
+      file: `${folder(runId)}/headshots/${name}`,
+      sha256: copy.sha256,
+      bytes: copy.bytes.length,
+      width: copy.width,
+      height: copy.height,
+      quality: copy.quality,
+      source_sha256: copy.source_sha256,
+      source_had_location: copy.source_had_location,
+    };
+  }
+
+  const plan = buildStagePlan({
+    content,
+    snapshot: files.snapshot.doc,
+    snapshotFile: files.snapshot.file,
+    snapshotSha256: files.snapshot.sha256,
+    batchId: batch,
+    runId,
+    stagedBy,
+    createdAt: now.toISOString(),
+    newId: () => newId(opts),
+    nonce: newNonce(opts),
+    publicHeadshots,
+  });
+  for (const skipped of plan.skipped_people) {
+    console.log(`left out: ${skipped.name}: ${skipped.why}${skipped.details.length > 0 ? ` (${skipped.details.join('; ')})` : ''}`);
+  }
+  if (plan.people.length === 0) throw new Error('nothing to stage, so no plan was written');
+
+  for (const person of plan.people) {
+    for (const item of person.items.filter((entry) => entry.item_kind === 'headshot')) {
+      writePrivateFile(batch, item.file, made[person.participant_id], opts);
+    }
+  }
+  const dry = stageDryRunSql(plan);
+  writeJson(batch, planRel(runId), plan, opts);
+  const dryFile = writePrivateFile(batch, `${folder(runId)}/dry-run.sql`, dry.sql, opts);
+
+  const items = plan.people.flatMap((person) => person.items);
+  const count = (kind) => items.filter((item) => item.item_kind === kind).length;
+  console.log(`staging run ${runId} planned`);
+  console.log(`  ${people(plan.people.length)}: ${plural(count('profile'), 'profile')}, ${plural(count('headshot'), 'headshot')}, ${plural(count('clip'), 'clip')}`);
+  for (const person of plan.people) {
+    for (const skipped of person.skipped) console.log(`  ${person.name}: ${skipped.what} left out (${skipped.why})`);
+    for (const note of person.notes) console.log(`  ${person.name}: ${note}`);
+  }
+  console.log(`  next: run ${dryFile} through the connector. It must fail with "cv-dry-run-ok ${dry.proof}".`);
+  console.log(`  then: stage-prepare --batch ${batch} --run ${runId} --env-file <portal env file> --proof "<that error text>"`);
+}
+
+async function stagePrepareCommand(argv, opts) {
+  const args = parseArgs(argv, { values: ['batch', 'run', 'env-file', 'proof'] });
+  const batch = need(args, 'batch');
+  const plan = readStagePlan(batch, need(args, 'run'), opts);
+  const now = clockNow(opts);
+  refuseOld(plan.created_at, now, STAGE_PLAN_MAX_AGE_MS, 'staging run');
+  const log = journal(batch, plan.run_id, opts);
+  proveDryRun(log, log.entries(), args.proof, stageDryRunSql(plan).proof, `${folder(plan.run_id)}/dry-run.sql`);
+
+  const entries = log.entries();
+  const settled = (participantId) => Boolean(lastEntry(entries, 'written', (entry) => entry.person === participantId)
+    || lastEntry(entries, 'absent', (entry) => entry.person === participantId));
+  const open = objectsOf(entries).filter((object) => object.person && !settled(object.person) && ['unanswered', 'created'].includes(object.state));
+  if (open.length > 0) {
+    // Someone's video IDs or headshot exist and their write is not confirmed: their write again,
+    // or an undo when a call never answered.
+    const person = planPerson(plan, open[0].person);
+    const mine = open.filter((object) => object.person === person.participant_id);
+    if (mine.some((object) => object.state === 'unanswered')) {
+      throw new Error(`a call made for ${person.name} never answered. Run stage-undo --run ${plan.run_id} --person ${person.participant_id} first.`);
+    }
+    const playbacks = Object.fromEntries(mine.filter((object) => object.object === 'playback').map((object) => [object.item_id, object.playback_id]));
+    const file = writePrivateFile(batch, writeFileFor(plan, person.participant_id), stageWriteSql(plan, person.participant_id, playbacks).sql, opts);
+    console.log(`${person.name}: made earlier and not confirmed yet. Run ${file}, then stage-confirm --batch ${batch} --run ${plan.run_id} --person ${person.participant_id} --read-back <read_back>`);
+    return;
+  }
+  const person = plan.people.find((entry) => !settled(entry.participant_id));
+  if (!person) {
+    console.log(`everyone in ${plan.run_id} is staged or undone`);
+    return;
+  }
+
+  const api = clients(need(args, 'env-file'), opts);
+  const snapshot = planSnapshot(batch, plan, opts);
+  const known = knownPlaybackIds(snapshot, entries);
+  const clips = person.items.filter((item) => item.item_kind === 'clip');
+  const shots = person.items.filter((item) => item.item_kind === 'headshot');
+  // Everything is checked before anything is made.
+  for (const item of clips) {
+    const problems = assetProblems(await api.mux.getAsset(item.mux_asset_id), { assetId: item.mux_asset_id, signedPlaybackId: item.signed_playback_id, known });
+    if (problems.length > 0) throw new Error(`"${item.title}": ${problems.join('; ')}. Nothing was made for ${person.name}.`);
+  }
+  const bytes = {};
+  for (const item of shots) {
+    bytes[item.id] = readPrivateFile(batch, item.file, opts);
+    if (sha256Bytes(bytes[item.id]) !== item.content_sha256) throw new Error(`the public headshot copy for ${person.name} changed after the plan was made. Nothing was made.`);
+  }
+
+  const undo = `stage-undo --batch ${batch} --run ${plan.run_id} --person ${person.participant_id} --env-file <portal env file>`;
+  const playbacks = {};
+  for (const item of clips) {
+    const attempt = newAttemptId();
+    log.add({ event: 'intent', attempt, object: 'playback', person: person.participant_id, item_id: item.id, asset_id: item.mux_asset_id });
+    let playbackId;
+    try {
+      playbackId = await api.mux.createPublicPlaybackId(item.mux_asset_id);
+    } catch (error) {
+      throw new Error(`${error.message}. Whether a video ID was made is not known: run ${undo}`);
+    }
+    log.add({ event: 'created', attempt, playback_id: playbackId });
+    playbacks[item.id] = playbackId;
+  }
+  for (const item of shots) {
+    const attempt = newAttemptId();
+    log.add({ event: 'intent', attempt, object: 'headshot', person: person.participant_id, item_id: item.id, name: item.headshot_path });
+    try {
+      await api.storage.upload(item.headshot_path, bytes[item.id]);
+    } catch (error) {
+      throw new Error(`${error.message}. Whether the file was stored is not known: run ${undo}`);
+    }
+    log.add({ event: 'created', attempt, name: item.headshot_path });
+  }
+  const file = writePrivateFile(batch, writeFileFor(plan, person.participant_id), stageWriteSql(plan, person.participant_id, playbacks).sql, opts);
+  console.log(`${person.name}: ${plural(clips.length, 'public video ID')} made, ${plural(shots.length, 'headshot')} stored`);
+  console.log(`  next: run ${file} through the connector, then:`);
+  console.log(`  stage-confirm --batch ${batch} --run ${plan.run_id} --person ${person.participant_id} --read-back <read_back>`);
+}
+
+function stageConfirmCommand(argv, opts) {
+  const args = parseArgs(argv, { values: ['batch', 'run', 'person', 'read-back'] });
+  const batch = need(args, 'batch');
+  const plan = readStagePlan(batch, need(args, 'run'), opts);
+  const person = planPerson(plan, need(args, 'person'));
+  const readBack = readBackArg(args);
+  const log = journal(batch, plan.run_id, opts);
+  const entries = log.entries();
+  if (lastEntry(entries, 'written', (entry) => entry.person === person.participant_id)) {
+    console.log(`${person.name} was confirmed already`);
+    return;
+  }
+  if (lastEntry(entries, 'absent', (entry) => entry.person === person.participant_id)) throw new Error(`${person.name} was undone in this run`);
+  const made = objectsOf(entries).filter((object) => object.person === person.participant_id && object.state === 'created');
+  const playbacks = Object.fromEntries(made.filter((object) => object.object === 'playback').map((object) => [object.item_id, object.playback_id]));
+  const { expected } = stageWriteSql(plan, person.participant_id, playbacks);
+  if (readBack !== expected) {
+    throw new Error('the read-back is not what the plan says. Nothing is confirmed. If the write failed, run stage-undo: it checks first that nothing of theirs was written, then removes what was made.');
+  }
+  log.add({ event: 'written', person: person.participant_id, read_back: readBack });
+  const after = log.entries();
+  const left = plan.people.filter((entry) => !lastEntry(after, 'written', (e) => e.person === entry.participant_id)
+    && !lastEntry(after, 'absent', (e) => e.person === entry.participant_id));
+  console.log(`${person.name} is staged: ${person.items.map((item) => item.item_kind).join(', ')}`);
+  console.log(left.length > 0
+    ? `  ${people(left.length)} to go: stage-prepare --batch ${batch} --run ${plan.run_id} --env-file <portal env file>`
+    : `  everyone in ${plan.run_id} is staged; the private preview shows them`);
+}
+
+async function stageUndoCommand(argv, opts) {
+  const args = parseArgs(argv, { values: ['batch', 'run', 'person', 'env-file', 'absent'] });
+  const batch = need(args, 'batch');
+  const plan = readStagePlan(batch, need(args, 'run'), opts);
+  const person = planPerson(plan, need(args, 'person'));
+  const log = journal(batch, plan.run_id, opts);
+  const entries = log.entries();
+  if (lastEntry(entries, 'written', (entry) => entry.person === person.participant_id)) {
+    throw new Error(`${person.name}'s write was confirmed. To take it back, withdraw the staged items (withdraw-plan).`);
+  }
+  const { sql, expected } = stageAbsenceSql(plan, person.participant_id);
+  if (args.absent === undefined) {
+    const file = writePrivateFile(batch, writeFileFor(plan, person.participant_id).replace('/write-', '/absence-'), sql, opts);
+    console.log(`run ${file} through the connector, then pass its read_back value with --absent`);
+    return;
+  }
+  if (!isReadBack(args.absent)) throw new UsageError('--absent is the 64-character hex value in the read_back column');
+  if (args.absent !== expected) {
+    throw new Error(`rows of ${person.name}'s from this run are in the table, so the write went through. Confirm it with stage-confirm instead.`);
+  }
+  if (!lastEntry(entries, 'absent', (entry) => entry.person === person.participant_id)) log.add({ event: 'absent', person: person.participant_id });
+
+  const objects = objectsOf(entries).filter((object) => object.person === person.participant_id && ['created', 'unanswered'].includes(object.state));
+  if (objects.length === 0) {
+    console.log(`${person.name}: nothing was made, so nothing to remove`);
+    return;
+  }
+  const api = clients(need(args, 'env-file'), opts);
+  const known = knownPlaybackIds(planSnapshot(batch, plan, opts), entries);
+  let removed = 0;
+  for (const object of objects) {
+    if (object.object === 'headshot') {
+      const done = await api.storage.remove(object.name);
+      log.add({ event: done ? 'deleted' : 'missing', attempt: object.attempt, object: 'headshot', name: object.name });
+      removed += done ? 1 : 0;
+      continue;
+    }
+    // A video ID whose call never answered is found on the asset: a public one nothing accounts for.
+    const ids = object.playback_id
+      ? [object.playback_id]
+      : ((await api.mux.getAsset(object.asset_id))?.playback_ids ?? [])
+        .filter((entry) => entry.policy === 'public' && !known.includes(entry.id)).map((entry) => entry.id);
+    if (ids.length === 0) log.add({ event: 'missing', attempt: object.attempt, object: 'playback', asset_id: object.asset_id, playback_id: null });
+    for (const playbackId of ids) {
+      const done = await api.mux.deletePlaybackId(object.asset_id, playbackId);
+      log.add({ event: done ? 'deleted' : 'missing', attempt: object.attempt, object: 'playback', asset_id: object.asset_id, playback_id: playbackId });
+      removed += done ? 1 : 0;
+    }
+  }
+  console.log(`${person.name}: undone; ${plural(removed, 'outside object')} removed`);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The go-live, withdrawals and takedowns
+// ---------------------------------------------------------------------------------------------
+
+function readOp(batch, op, opts) {
+  const found = OP_ID.exec(op ?? '');
+  if (!found) throw new UsageError('--op is an operation id (go-live-<id>, withdraw-<id> or takedown-<id>)');
+  const plan = readBatchJson(batch, planRel(op), opts).value;
+  const kind = found[1];
+  if (plan?.kind !== OP_KINDS[kind]) throw new Error(`${planRel(op)} is not a ${kind} plan`);
+  if (kind === 'go-live') checkGoLivePlan(plan);
+  if (kind === 'takedown') checkTakedownPlan(plan);
+  if (kind === 'withdraw' && (!Array.isArray(plan.items) || plan.items.length === 0)) throw new Error('the withdrawal plan is incomplete');
+  return { kind, plan };
+}
+
+function opSql(kind, plan, dryRun) {
+  if (kind === 'go-live') return goLiveSql(plan, { dryRun });
+  if (kind === 'withdraw') return withdrawalSql(plan, { dryRun });
+  return takedownSql(plan, { dryRun });
+}
+
+function writeOpPlan(batch, op, kind, plan, opts) {
+  if (existsInBatch(batch, folder(op), opts)) throw new Error(`${folder(op)} already exists`);
+  const dry = opSql(kind, plan, true);
+  writeJson(batch, planRel(op), plan, opts);
+  const file = writePrivateFile(batch, `${folder(op)}/dry-run.sql`, dry.sql, opts);
+  console.log(`  next: run ${file} through the connector. It must fail with "cv-dry-run-ok ${dry.proof}".`);
+  console.log(`  then: prepare --batch ${batch} --op ${op} --proof "<that error text>"${kind === 'takedown' ? ' --env-file <portal env file>' : ''}`);
+}
+
+function goLiveBriefCommand(argv, opts) {
+  const args = parseArgs(argv, { values: ['batch'] });
+  const batch = need(args, 'batch');
+  const snapshot = loadSnapshot(batch, opts);
+  const brief = goLiveBrief({ snapshot: snapshot.doc, inputs: loadInputs(opts).inputs, now: clockNow(opts) });
+  const file = writePrivateFile(batch, `go-live-brief-${captureLabel(snapshot.doc)}.md`, brief.text, opts);
+  console.log(`brief written: ${file}`);
+  console.log(`  ${plural(brief.goes, 'item')} would go live with a yes, ${brief.stays} would stay staged`);
+}
+
+function goLivePlanCommand(argv, opts) {
+  const args = parseArgs(argv, { values: ['batch', 'approved-by', 'approved-at', 'words-file', 'run-by'], lists: ['hold'] });
+  const batch = need(args, 'batch');
+  let words;
+  try {
+    words = fs.readFileSync(need(args, 'words-file'), 'utf8').trim();
+  } catch (error) {
+    if (error instanceof UsageError) throw error;
+    throw new Error('the words file could not be read');
+  }
+  const snapshot = loadSnapshot(batch, opts);
+  const runBy = need(args, 'run-by');
+  const goLiveId = newId(opts);
+  const plan = buildGoLive({
+    snapshot: snapshot.doc,
+    snapshotSha256: snapshot.sha256,
+    inputs: loadInputs(opts).inputs,
+    now: clockNow(opts),
+    approvedBy: need(args, 'approved-by'),
+    approvedWords: words,
+    approvedAt: need(args, 'approved-at'),
+    recordedBy: runBy,
+    publishedBy: runBy,
+    holds: args.hold,
+    goLiveId,
+    nonce: newNonce(opts),
+  });
+  const op = `go-live-${goLiveId}`;
+  const name = (id) => plan.names[id] ?? short(id);
+  console.log(`go-live ${op} planned: ${plural(plan.expected.profiles, 'profile')}, ${plural(plan.expected.headshots, 'headshot')}, ${plural(plan.expected.clips, 'clip')}`);
+  for (const item of plan.held) console.log(`  held, to be withdrawn: ${name(item.participant_id)}, ${item.item_kind}${item.title ? ` "${item.title}"` : ''}`);
+  for (const item of plan.stays) console.log(`  stays staged: ${name(item.participant_id)}, ${item.item_kind}${item.title ? ` "${item.title}"` : ''}: ${item.why.join('; ')}`);
+  writeOpPlan(batch, op, 'go-live', plan, opts);
+}
+
+function withdrawPlanCommand(argv, opts) {
+  const args = parseArgs(argv, { values: ['batch', 'reason', 'by'], lists: ['item'] });
+  const batch = need(args, 'batch');
+  if (args.item.length === 0) throw new UsageError('name at least one staged item with --item');
+  for (const item of args.item) if (!isUuid(item)) throw new UsageError(`--item ${item} is not a staged item id`);
+  const snapshot = loadSnapshot(batch, opts);
+  const id = newId(opts);
+  const plan = buildWithdrawal({
+    snapshot: snapshot.doc,
+    snapshotSha256: snapshot.sha256,
+    itemIds: args.item,
+    reason: need(args, 'reason'),
+    by: need(args, 'by'),
+    withdrawalId: id,
+    nonce: newNonce(opts),
+    createdAt: clockNow(opts).toISOString(),
+  });
+  console.log(`withdrawal withdraw-${id} planned: ${plural(plan.items.length, 'staged item')}`);
+  for (const note of plan.notes) console.log(`  note: ${note}`);
+  writeOpPlan(batch, `withdraw-${id}`, 'withdraw', plan, opts);
+}
+
+function takedownPlanCommand(argv, opts) {
+  const args = parseArgs(argv, { values: ['batch', 'person', 'clip', 'headshot', 'reason', 'by'] });
+  const batch = need(args, 'batch');
+  const named = ['person', 'clip', 'headshot'].filter((key) => args[key] !== undefined);
+  if (named.length !== 1) throw new UsageError('name exactly one of --person, --clip or --headshot');
+  const files = { snapshot: loadSnapshot(batch, opts), inputs: loadInputs(opts) };
+  const now = clockNow(opts);
+  const names = Object.fromEntries(judge(files, now).people.map((item) => [item.participant_id, item.name]));
+  const id = newId(opts);
+  const plan = buildTakedown({
+    snapshot: files.snapshot.doc,
+    snapshotSha256: files.snapshot.sha256,
+    target: { [named[0]]: args[named[0]] },
+    reason: need(args, 'reason'),
+    by: need(args, 'by'),
+    takedownId: id,
+    nonce: newNonce(opts),
+    now,
+    names,
+  });
+  const name = (participantId) => plan.names[participantId] ?? (participantId ? short(participantId) : 'nobody on record');
+  const subject = plan.target.clip ? null : plan.target.person ?? plan.target.headshot;
+  console.log(`takedown takedown-${id} planned (reason: ${plan.reason})`);
+  for (const clip of plan.clips) {
+    const whose = subject && clip.participant_id !== subject ? `${name(clip.participant_id)}'s, with ${name(subject)} on camera` : name(clip.participant_id);
+    console.log(`  clip "${clip.title ?? clip.format_id}" (${whose})`);
+  }
+  for (const shot of plan.headshots) console.log(`  headshot of ${name(shot.participant_id)}`);
+  for (const leader of plan.leaders) {
+    const keys = Object.keys(leader.restore);
+    if (keys.length > 0) console.log(`  profile row put back: ${keys.join(', ')}`);
+  }
+  if (plan.staged.length > 0) console.log(`  withdrawn with it: ${plural(plan.staged.length, 'staged item')}`);
+  for (const note of plan.notes) console.log(`  note: ${note}`);
+  writeOpPlan(batch, `takedown-${id}`, 'takedown', plan, opts);
+}
+
+async function prepareCommand(argv, opts) {
+  const args = parseArgs(argv, { values: ['batch', 'op', 'proof', 'env-file'] });
+  const batch = need(args, 'batch');
+  const op = need(args, 'op');
+  const { kind, plan } = readOp(batch, op, opts);
+  const log = journal(batch, op, opts);
+  if (lastEntry(log.entries(), 'written')) throw new Error(`${op} is written and confirmed already`);
+  refuseOld(plan.created_at, clockNow(opts), OP_PLAN_MAX_AGE_MS, kind);
+  proveDryRun(log, log.entries(), args.proof, opSql(kind, plan, true).proof, `${folder(op)}/dry-run.sql`);
+
+  if (kind === 'takedown') {
+    // The live clips stop playing before anything else changes.
+    const before = takedownObjects(plan).before;
+    if (before.length > 0) {
+      const removed = await deleteObjects(before, { log, api: clients(need(args, 'env-file'), opts, { storage: false }) });
+      console.log(`  ${plural(removed, 'public video ID')} deleted at the video host`);
+    }
+  }
+  const file = writePrivateFile(batch, `${folder(op)}/write.sql`, opSql(kind, plan, false).sql, opts);
+  console.log(`next: run ${file} through the connector, then: confirm --batch ${batch} --op ${op} --read-back <read_back>`);
+}
+
+async function confirmCommand(argv, opts) {
+  const args = parseArgs(argv, { values: ['batch', 'op', 'read-back', 'env-file'] });
+  const batch = need(args, 'batch');
+  const op = need(args, 'op');
+  const { kind, plan } = readOp(batch, op, opts);
+  const readBack = readBackArg(args);
+  const log = journal(batch, op, opts);
+  if (!lastEntry(log.entries(), 'dry_run_ok')) throw new Error(`${op} was never prepared`);
+  if (!lastEntry(log.entries(), 'written')) {
+    if (readBack !== opSql(kind, plan, false).expected) {
+      throw new Error('the read-back is not what the plan says. Nothing is confirmed; look at the tables before doing anything else.');
+    }
+    log.add({ event: 'written', read_back: readBack });
+  }
+
+  const after = kind === 'go-live' ? outsideOf(plan.held) : kind === 'withdraw' ? outsideOf(plan.items) : takedownObjects(plan).after;
+  const pending = after.filter((object) => !gone(log.entries(), object));
+  if (pending.length > 0) {
+    if (args['env-file'] === undefined) throw new UsageError(`--env-file is needed to remove ${plural(pending.length, 'outside object')}`);
+    const removed = await deleteObjects(pending, { log, api: clients(args['env-file'], opts) });
+    console.log(`  ${plural(removed, 'outside object')} removed`);
+  }
+  if (kind === 'go-live') {
+    console.log(`go-live confirmed: ${plural(plan.expected.profiles, 'profile')}, ${plural(plan.expected.headshots, 'headshot')}, ${plural(plan.expected.clips, 'clip')} published${plan.held.length > 0 ? `; ${plan.held.length} held and withdrawn` : ''}`);
+  } else if (kind === 'withdraw') {
+    console.log(`withdrawal confirmed: ${plural(plan.items.length, 'staged item')} withdrawn`);
+  } else {
+    console.log(`takedown confirmed: ${plural(plan.clips.length, 'clip')}, ${plural(plan.headshots.length, 'headshot')} taken down${plan.staged.length > 0 ? `, ${plural(plan.staged.length, 'staged item')} withdrawn` : ''}`);
+  }
+}
+
+export const PUBLISH_COMMANDS = {
+  'stage-plan': stagePlanCommand,
+  'stage-prepare': stagePrepareCommand,
+  'stage-confirm': stageConfirmCommand,
+  'stage-undo': stageUndoCommand,
+  'go-live-brief': goLiveBriefCommand,
+  'go-live-plan': goLivePlanCommand,
+  'withdraw-plan': withdrawPlanCommand,
+  'takedown-plan': takedownPlanCommand,
+  prepare: prepareCommand,
+  confirm: confirmCommand,
+};
+
+// For the runbook and tests: where an operation's files are.
+export const publishFolder = (batch, op, opts) => `${batchDir(batch, opts)}/${folder(op)}`;

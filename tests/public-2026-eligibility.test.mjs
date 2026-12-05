@@ -218,7 +218,7 @@ function baseSnapshot() {
       ],
       topics: [{ id: TOPIC, slug: 'sample-topic', name: 'Sample Topic', sort_order: 1 }],
     },
-    public_state: { clips: [], ledger: [] },
+    public_state: { clips: [], ledger: [], staged: [], go_lives: [] },
   };
 }
 
@@ -268,7 +268,7 @@ const seenClip = (c) => ({
   content_sha256: HASH,
 });
 
-// Ford approves everything exactly as the snapshot and inputs show it.
+// The owner approves everything exactly as the snapshot and inputs show it.
 function approveAll(snapshot, inputs) {
   const decisions = { schema_version: 1, packet_id: 'sample-packet-1', approved_by: 'Sample Approver', people: {}, clips: {}, headshots: {} };
   for (const p of snapshot.people) {
@@ -306,7 +306,7 @@ function approveAll(snapshot, inputs) {
   return decisions;
 }
 
-// `before` changes the facts Ford decides on. `after` changes them once he has decided.
+// `before` changes the facts the owner decides on. `after` changes them once they have decided.
 function world({ before = () => {}, after = () => {} } = {}) {
   const snapshot = baseSnapshot();
   const inputs = baseInputs();
@@ -347,6 +347,8 @@ function ledgerRow(change = {}) {
     packet_id: 'sample-packet-0',
     approved_by: 'Sample Approver',
     approved_at: '2026-11-20T15:00:00Z',
+    go_live_id: uuid(300),
+    staged_item_id: uuid(400),
     published_at: '2026-11-20T16:00:00Z',
     published_by: 'Sample Publisher',
     takedown_at: null,
@@ -425,7 +427,7 @@ test('an eligible item carries what the publisher writes to the ledger', () => {
   const returning = personIn(result, RETURNING);
   assert.equal(returning.new_to_site, false);
   assert.equal(returning.publish_under, ROW_2025);
-  // Ford's own approval, as the owner of the footage, is the basis for everyone (decisions 33 and 34).
+  // The owner's own approval, as the owner of the footage, is the basis for everyone (decisions 33 and 34).
   assert.deepEqual(returning.basis, { permission_basis: PERMISSION_BASIS });
   assert.equal(PERMISSION_BASIS, 'owner_approval');
   const newcomer = personIn(result, NEWCOMER);
@@ -482,9 +484,9 @@ test('a portal status of declined, withdrawn or one nobody has seen is shown, an
   }
 });
 
-// Decisions 33 and 34 (2026-12-05): Ford owns the footage, cleared every 2026 clip for release, and
+// Decisions 33 and 34 (2026-12-05): the footage is the site owner's, every 2026 clip is cleared for release, and
 // no one's approval is needed. A signed release is not required and does not change the basis.
-test('no signed release is needed: whatever is or is not signed, the basis is Ford\'s approval', () => {
+test('no signed release is needed: whatever is or is not signed, the basis is the owner\'s approval', () => {
   const cases = {
     'nothing signed': (p) => { p.releases = []; },
     'only an older version': (p) => { p.releases = [release({ document_version: 'v1.3' })]; },
@@ -572,7 +574,7 @@ test('a withdrawal on record in the portal is shown, and holds nothing back', ()
   }
 });
 
-// What Ford takes down stays down until he approves it again: a takedown voids an approval made
+// What the owner takes down stays down until they approve it again: a takedown voids an approval made
 // before it. DECIDED is 11:00, so a takedown at 11:30 came after the decision and one at 10:00 before.
 test('a takedown at their own request is shown, and voids their approval when it came after it', () => {
   const taken = (reason, at, change = {}) => judged({ before: ({ snapshot }) => {
@@ -607,7 +609,7 @@ test('a takedown at their own request is shown, and voids their approval when it
   assert.deepEqual(clipIn(drill, SOLO).reasons, []);
 });
 
-test('person match_unconfirmed: Ford has not said whether they have a 2025 profile', () => {
+test('person match_unconfirmed: the owner has not said whether they have a 2025 profile', () => {
   const result = judged({ before: ({ inputs }) => { delete inputs.people[RETURNING].match; } });
   const item = personIn(result, RETURNING);
   assert.ok(item.reasons.includes('match_unconfirmed'));
@@ -649,7 +651,7 @@ test('person leader_row_unusable: two people cannot point at one profile', () =>
   assert.deepEqual(personIn(result, GUEST).reasons, []);
 });
 
-// Decision 35 (2026-12-05): everything is staged privately and goes live only when Ford approves
+// Decision 35 (2026-12-05): everything is staged privately and goes live only when the owner approves
 // it, so nobody waits out a review window and no delivery notice or portal access is needed.
 test('nothing waits on a delivery notice, portal access or a review window', () => {
   const openWindow = { start: '2026-11-28T16:00:00Z', end: '2026-12-05T05:00:00Z' };
@@ -696,7 +698,7 @@ test('person profile_incomplete: new in 2026 with no confirmed role and company'
   // A returning leader keeps their public role and company, so none is needed here.
   assert.deepEqual(personIn(result, RETURNING).reasons, []);
   assert.equal(personIn(result, RETURNING).profile, null);
-  // Role and company confirmed only after Ford decided: he has not seen them.
+  // Role and company confirmed only after the owner decided: they have not seen them.
   const late = judged({
     before: ({ inputs }) => { delete inputs.people[NEWCOMER].profile; },
     after: ({ inputs }) => { inputs.people[NEWCOMER].profile = { role: 'Sample Role', company: 'Sample Company', confirmed_at: CONFIRMED }; },
@@ -779,7 +781,7 @@ test('clip owner_not_eligible: its owner fails a rule that is not a decision', (
   assert.deepEqual(clipIn(result, NEW_SOLO).reasons, []);
 });
 
-test('clip owner_not_eligible: an owner who only waits on Ford does not keep the clip out of a packet', () => {
+test('clip owner_not_eligible: an owner who only waits on approval does not keep the clip out of a packet', () => {
   const result = judged({ after: ({ decisions }) => { decisions.people[RETURNING].decision = 'hold'; } });
   const item = clipIn(result, SOLO);
   assert.deepEqual(item.reasons, ['owner_not_eligible']);
@@ -832,7 +834,7 @@ test('a hold note in the portal, or notes that cannot be read, are shown and hol
 });
 
 // An open edit request is shown and holds nothing back. Which requests count as open is still
-// worked out with care, so Ford sees the right ones.
+// worked out with care, so the owner sees the right ones.
 const editWarnings = (before) => {
   const item = clipIn(judged({ before }), SOLO);
   assert.deepEqual(item.reasons, []);
@@ -882,7 +884,7 @@ test('open edit request: a request on the vertical version of the same moment co
   assert.deepEqual(withSibling(editJob(vertical, 'ready', { result_version: 'v1' })), ['open_edit_request']);
 });
 
-test('feedback on the current version is shown and counted, and needs no tick from Ford', () => {
+test('feedback on the current version is shown and counted, and needs no tick from the owner', () => {
   const withNote = { before: ({ snapshot }) => { snapClip(snapshot, SOLO).feedback = [feedbackRow(SOLO, 'v1')]; } };
   const item = clipIn(judged(withNote), SOLO);
   assert.deepEqual(item.reasons, []);
@@ -890,7 +892,7 @@ test('feedback on the current version is shown and counted, and needs no tick fr
   assert.deepEqual(item.warnings, ['feedback_on_clip']);
   assert.match(item.warning_details.feedback_on_clip, /^1 note on the current version/);
   assert.deepEqual(item.feedback, { current: 1, earlier: 0, sha256: feedbackFingerprint([feedbackRow(SOLO, 'v1')]) });
-  // A note added, or changed, after Ford decided does not void his approval.
+  // A note added, or changed, after the owner decided does not void their approval.
   const later = clipIn(judged({ ...withNote, after: ({ snapshot }) => {
     snapClip(snapshot, SOLO).feedback.push(feedbackRow(SOLO, 'v1', { revision: 2, note: 'Please do not use this one.', saved_at: '2026-12-01T11:30:00Z' }));
   } }), SOLO);
@@ -927,7 +929,7 @@ test('feedback on the vertical version counts as current, feedback on an older v
   assert.deepEqual([older.feedback.current, older.feedback.earlier], [0, 1]);
 });
 
-test('clip approval_stale: taken down after Ford approved it, it stays down until he approves it again', () => {
+test('clip approval_stale: taken down after the owner approved it, it stays down until they approve it again', () => {
   const down = (at) => judged({ before: ({ snapshot }) => {
     snapshot.public_state.ledger.push(ledgerRow({ takedown_at: at, takedown_reason: 'sample_reason', takedown_by: 'Sample Publisher' }));
   } });
@@ -956,8 +958,8 @@ const rightsHold = (change = {}) => ({
 const binding = (change = {}) => ({ source_id: SOURCE, root_media_id: ROOT, root_offset_ms: 0, verified_at: '2026-11-01T10:00:00Z', revoked_at: null, ...change });
 const fromSource = (start, end) => ({ source_id: SOURCE, root_media_id: null, window: start === null ? null : { start_ms: start, end_ms: end, basis: 'sample' } });
 
-// A recorded sensitive range is shown to Ford and never holds a clip back (decision 34). Where it
-// applies is still worked out with care, so he sees the right ones.
+// A recorded sensitive range is shown to the owner and never holds a clip back (decision 34). Where it
+// applies is still worked out with care, so they see the right ones.
 test('sensitive range: a clip that overlaps a recorded boundary on its own recording is flagged', () => {
   const at = (start, end, sensitive = { operator_boundaries: [boundary()] }) => clipIn(judged({ before: ({ snapshot }) => {
     snapClip(snapshot, SOLO).source = fromSource(start, end);
@@ -1185,7 +1187,7 @@ test('someone on camera from outside the class is shown, cleared or not', () => 
   assert.deepEqual(two.others, [{ label: 'Sample Visitor', cleared: true }, { label: 'Second Visitor', cleared: false }]);
 });
 
-test('clip approval_stale: what Ford approved is no longer what the portal holds', () => {
+test('clip approval_stale: what the owner approved is no longer what the portal holds', () => {
   const cases = {
     'the file list of the version': (c) => { c.manifest_sha256 = 'manifest-changed'; },
     'the caption file': (c) => { c.captions.sha256 = 'captions-changed'; },
@@ -1342,7 +1344,7 @@ test('warnings are shown and never block', () => {
   assert.ok(clipIn(draftStage, SOLO).warnings.includes('private_draft_label'));
 });
 
-// Decision 34 (2026-12-05), all at once: Ford cleared every 2026 clip for release, and no one's
+// Decision 34 (2026-12-05), all at once: the owner cleared every 2026 clip for release, and no one's
 // approval is needed. Everything the portal records about wishes and privacy is shown, and none of it blocks.
 test('everything about wishes and privacy at once is shown, and holds nothing back', () => {
   const result = judged({ before: ({ snapshot, inputs }) => {
@@ -1438,7 +1440,7 @@ test('a live clip stops qualifying when a fact a public page needs stops holding
   assert.deepEqual(noPublicRow.reasons, ['approval_stale']);
   const otherVideo = clipIn(liveWorld((s) => { snapClip(s, SOLO).video.asset_id = 'asset-changed'; }), SOLO);
   assert.deepEqual(otherVideo.reasons, ['approval_stale']);
-  // When the ledger kept the caption hash Ford saw, a changed caption file is noticed.
+  // When the ledger kept the caption hash the owner saw, a changed caption file is noticed.
   const sameCaptions = clipIn(liveWorld((s) => { s.public_state.ledger[0].evidence = { seen: { captions_sha256: `captions-${SOLO}` } }; }), SOLO);
   assert.deepEqual(sameCaptions.reasons, []);
   const otherCaptions = clipIn(liveWorld((s) => {
@@ -1517,7 +1519,7 @@ test('a live headshot keeps its approval while the same file stays chosen', () =
   assert.deepEqual(shotIn(same, NEWCOMER).live, { ledger_id: uuid(101), source_deliverable_id: SHOT_NEWCOMER, published_at: '2026-11-20T16:00:00Z', same_file: true });
   assert.equal(shotIn(same, NEWCOMER).approval.source, 'ledger');
   assert.equal(shotIn(same, NEWCOMER).chosen, true);
-  // The ledger kept what Ford saw, and it is still what is chosen.
+  // The ledger kept what the owner saw, and it is still what is chosen.
   const seen = { deliverable_id: SHOT_NEWCOMER, use_retouched: true, file: RETOUCHED_NEWCOMER };
   assert.deepEqual(shotIn(withLiveHeadshot(() => {}, { evidence: { seen } }), NEWCOMER).reasons, []);
 });
@@ -1547,7 +1549,7 @@ test('a different file chosen for someone with a live headshot waits for its own
     assert.deepEqual(personIn(result, NEWCOMER).reasons, [], name);
     assert.deepEqual(liveFindings(result).headshots, [], name);
   }
-  // Once Ford approves the replacement, it is something to publish.
+  // Once the owner approves the replacement, it is something to publish.
   const w = world({ before: ({ snapshot, inputs }) => {
     snapshot.public_state.ledger.push(headshotRow());
     snapPerson(snapshot, NEWCOMER).headshots.push(headshotFile(uuid(78)));
@@ -1595,7 +1597,7 @@ test('a live headshot with no file chosen, or of someone outside the snapshot, i
   assert.equal(liveFindings(scoped).not_checked, 1);
 });
 
-test('headshot approval_stale: taken down after Ford approved it, it stays down until he approves it again', () => {
+test('headshot approval_stale: taken down after the owner approved it, it stays down until they approve it again', () => {
   const down = (at) => judged({ before: ({ snapshot }) => {
     snapshot.public_state.ledger.push(headshotRow({ takedown_at: at, takedown_reason: 'sample_reason', takedown_by: 'Sample Publisher' }));
   } });

@@ -1,0 +1,364 @@
+// The publishing commands against the real migration, in a throwaway PostgreSQL 17 container with
+// no network: staging, a withdrawal, the go-live with a hold, and three takedowns, in the order the
+// runbook gives them. The session's part is played by psql here: each SQL file a command writes is
+// sent as one string, the way the Supabase connector sends it, and what comes back (the dry run's
+// error text, the read_back value) goes to the next command. The video host and the public bucket
+// are the fakes from the command tests. Each snapshot is the sample batch's, with the site's leader
+// rows and the public state read from this database the way the snapshot query reads them, and the
+// clock the commands see is the database's. Made-up people, clips, keys and ids only. Needs Docker,
+// so it is not part of `npm test`.
+//
+//   node tests/public-2026-publish-db.mjs
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { main } from '../scripts/public-2026/cli.mjs';
+import { captureLabel, publicStateSql, sha256Hex, siteLeadersSql } from '../scripts/public-2026/lib/snapshot.mjs';
+import { EMPTY_READ_BACK, sqlText, sqlTextOrNull, sqlUuid } from '../scripts/public-2026/lib/sql.mjs';
+import {
+  GUEST,
+  IMAGE_BYTES,
+  N1,
+  N2,
+  N3,
+  NEWCOMER,
+  RETURNING,
+  RG,
+  ROW_NEWCOMER,
+  baseInputs,
+  baseProposals,
+  baseSnapshot,
+  headshotsFor,
+  transcriptsFor,
+} from './public-2026-packet-world.mjs';
+import { CLEAN_JPEG, STORAGE_ORIGIN, fakeHosts, sampleAssets, sha256 } from './public-2026-publish-world.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CONTAINER = `cv-publishtest-${process.pid}`;
+const BATCH = 'pilot';
+const SECRET = 'sample-preview-secret-for-a-throwaway-database';
+const TITLES = {
+  r1: 'Who decides what', rg: 'Three people, one price', n1: 'Built one person at a time',
+  n2: 'Cash is a story about timing', n3: 'Hire for next year',
+};
+
+function docker(args) {
+  return spawnSync('docker', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+}
+
+// One string, as the connector sends it: every statement in one implicit transaction, and only the
+// last statement's rows printed.
+function psql(sql, { role = null } = {}) {
+  return docker([
+    'exec', CONTAINER, 'psql', '-h', '127.0.0.1', '-U', 'postgres', '-X', '-q', '-At',
+    '-v', 'ON_ERROR_STOP=1', '-v', 'SHOW_ALL_RESULTS=off', '-c', role ? `SET ROLE ${role};\n${sql}` : sql,
+  ]);
+}
+
+// The last line a statement prints, which must succeed.
+function value(sql, options) {
+  const result = psql(sql, options);
+  assert.equal(result.status, 0, `${sql.slice(0, 120)}\n${result.stderr}`);
+  return result.stdout.split('\n').filter((line) => line !== '').at(-1) ?? '';
+}
+
+const asVisitor = (sql) => value(sql, { role: 'anon' });
+const dbNow = () => value(`SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`);
+
+// The batch's leader rows, topics and what is attached to each row, as the site holds them.
+function seedSql(snapshot) {
+  const leaders = snapshot.site.leaders.map((l) => `(${sqlUuid(l.id)}, ${sqlText(l.name)}, ${sqlText(l.slug)}, ${sqlTextOrNull(l.role)}, `
+    + `${sqlTextOrNull(l.company)}, ${sqlTextOrNull(l.bio_summary)}, ${sqlTextOrNull(l.hero_quote)}, ${sqlText(l.cohort)}, ${sqlText(l.visibility)})`);
+  const topics = snapshot.site.topics.map((t) => `(${sqlUuid(t.id)}, ${sqlText(t.slug)}, ${sqlText(t.name)}, ${t.sort_order})`);
+  const attached = snapshot.site.leaders.flatMap(({ id, attached: a }) => [
+    `INSERT INTO public.cincy_voices_segments (leader_id, visibility)
+       SELECT ${sqlUuid(id)}, CASE WHEN n <= ${a.segments_public} THEN 'public' ELSE 'private' END FROM generate_series(1, ${a.segments}) AS n;`,
+    `INSERT INTO public.cincy_voices_quotes (leader_id) SELECT ${sqlUuid(id)} FROM generate_series(1, ${a.quotes});`,
+    `INSERT INTO public.cincy_voices_thread_items (leader_id) SELECT ${sqlUuid(id)} FROM generate_series(1, ${a.thread_items});`,
+  ]);
+  return [
+    `INSERT INTO public.cincy_voices_leaders (id, name, slug, role, company, bio_summary, hero_quote, cohort, visibility) VALUES\n  ${leaders.join(',\n  ')};`,
+    `INSERT INTO public.cincy_voices_topics (id, slug, name, sort_order) VALUES ${topics.join(', ')};`,
+    ...attached,
+  ].join('\n');
+}
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cv-publishtest-'));
+const dir = path.join(tmp, BATCH);
+const envFile = path.join(tmp, 'portal.env');
+const base = baseSnapshot();
+const hosts = fakeHosts(sampleAssets(base));
+const reencode = (source) => ({
+  bytes: CLEAN_JPEG, sha256: sha256(CLEAN_JPEG), width: 1280, height: 1600, quality: 82,
+  source_sha256: sha256(fs.readFileSync(source)), source_had_location: false,
+});
+const opts = { env: { CV_PUBLIC_2026_OUTPUT_ROOT: tmp }, fetchImpl: hosts.fetchImpl, reencode };
+
+const STATE_SQL = `SELECT pg_catalog.jsonb_build_object('captured_at', now(), 'leaders', ${siteLeadersSql()},
+  'public_state', ${publicStateSql()})::text`;
+
+// A snapshot of the batch as this database has it now, saved the way snapshot-save saves one. Two
+// snapshots never share a second, since the file name is the capture time.
+let lastLabel = null;
+function snapshotNow() {
+  for (;;) {
+    const read = JSON.parse(value(STATE_SQL));
+    const doc = baseSnapshot();
+    doc.captured_at = read.captured_at;
+    doc.site.leaders = read.leaders;
+    doc.public_state = read.public_state;
+    const label = captureLabel(doc);
+    if (label === lastLabel) {
+      execFileSync('sleep', ['1']);
+      continue;
+    }
+    lastLabel = label;
+    const text = JSON.stringify(doc);
+    fs.writeFileSync(path.join(dir, `snapshot-${label}.json`), text);
+    fs.writeFileSync(path.join(dir, `snapshot-${label}.stamp.json`), JSON.stringify({ snapshot_sha256: sha256Hex(text) }));
+    return doc;
+  }
+}
+
+// A command, on the database's clock. Returns what it printed.
+async function run(argv) {
+  const lines = [];
+  const log = console.log;
+  console.log = (...parts) => lines.push(parts.join(' '));
+  try {
+    await main(argv, { ...opts, now: dbNow() });
+  } finally {
+    console.log = log;
+  }
+  return lines;
+}
+
+const opFile = (op, name) => path.join(dir, 'publish', op, name);
+const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+const sqlOf = (op, name) => fs.readFileSync(opFile(op, name), 'utf8');
+
+// A dry run must fail with its proof; the error text is what the session passes on.
+function dryRun(op) {
+  const result = psql(sqlOf(op, 'dry-run.sql'));
+  assert.notEqual(result.status, 0, `${op}: a dry run must end in its proof`);
+  assert.match(result.stderr, /cv-dry-run-ok [0-9a-f]{32}:\d+/, result.stderr);
+  return result.stderr;
+}
+
+const writeFile = (op, name) => value(sqlOf(op, name));
+const visitorLeaders = () => asVisitor('SELECT coalesce(string_agg(name, \'|\' ORDER BY name), \'\') FROM public.cincy_voices_leaders');
+const visitorClips = () => asVisitor('SELECT coalesce(string_agg(title, \'|\' ORDER BY title), \'\') FROM public.cincy_voices_public_clips');
+const preview = () => JSON.parse(asVisitor(`SELECT public.cincy_voices_staged_preview(${sqlText(SECRET)})::text`));
+const leaderRow = (id) => JSON.parse(value(`SELECT pg_catalog.jsonb_build_object('name', name, 'role', role, 'company', company,
+    'bio_summary', bio_summary, 'hero_quote', hero_quote, 'expertise_tags', expertise_tags, 'headshot_path', headshot_path,
+    'visibility', visibility)::text FROM public.cincy_voices_leaders WHERE id = ${sqlUuid(id)}`));
+const publicIdsAt = (asset) => hosts.assets[asset].playback_ids.filter((entry) => entry.policy === 'public').map((entry) => entry.id);
+
+let passed = 0;
+function ok(label) {
+  passed += 1;
+  console.log(`ok ${passed} - ${label}`);
+}
+
+try {
+  const started = docker(['run', '-d', '--name', CONTAINER, '--network', 'none', '-e', 'POSTGRES_HOST_AUTH_METHOD=trust',
+    '-v', `${ROOT}:/w:ro`, 'postgres:17']);
+  assert.equal(started.status, 0, `could not start postgres:17: ${started.stderr}`);
+  let ready = false;
+  for (let i = 0; i < 120 && !ready; i += 1) {
+    ready = docker(['exec', CONTAINER, 'pg_isready', '-h', '127.0.0.1', '-U', 'postgres', '-q']).status === 0;
+    if (!ready) execFileSync('sleep', ['0.5']);
+  }
+  assert.ok(ready, 'the database did not become ready');
+  const loaded = docker(['exec', CONTAINER, 'psql', '-h', '127.0.0.1', '-U', 'postgres', '-X', '-q', '-v', 'ON_ERROR_STOP=1',
+    '-f', '/w/tests/public-2026-publish-stubs.sql']);
+  assert.equal(loaded.status, 0, `the site tables and the migrations did not load: ${loaded.stderr}`);
+  value(seedSql(base));
+
+  fs.mkdirSync(path.join(dir, 'assets', 'headshots'), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(tmp, 'inputs.json'), JSON.stringify(baseInputs()));
+  fs.writeFileSync(path.join(dir, 'proposals.json'), JSON.stringify(baseProposals()));
+  fs.writeFileSync(path.join(dir, 'assets', 'transcripts.json'), JSON.stringify(transcriptsFor(base)));
+  const image = `assets/headshots/${NEWCOMER}.jpg`;
+  fs.writeFileSync(path.join(dir, image), IMAGE_BYTES);
+  fs.writeFileSync(path.join(dir, 'assets', 'headshots.json'), JSON.stringify({ [NEWCOMER]: { ...headshotsFor(base)[NEWCOMER], image } }));
+  fs.writeFileSync(envFile, [
+    'MUX_TOKEN_ID=sampletokenid', 'MUX_TOKEN_SECRET=sampletokensecret',
+    `NEXT_PUBLIC_SUPABASE_URL=${STORAGE_ORIGIN}`, 'SUPABASE_SERVICE_ROLE_KEY=sample-service-key', '',
+  ].join('\n'));
+  const before = { leaders: visitorLeaders(), clips: visitorClips() };
+  assert.deepEqual(before, { leaders: 'Robin Returning', clips: '' });
+
+  // 1. Staging, one person at a time.
+  snapshotNow();
+  const planned = await run(['stage-plan', '--batch', BATCH, '--staged-by', 'Sample Stager']);
+  const runId = /^staging run (\S+) planned$/.exec(planned[0])?.[1];
+  assert.ok(runId, planned.join('\n'));
+  assert.equal(planned[1], '  2 people: 1 profile, 1 headshot, 5 clips');
+  const stagePlan = readJson(opFile(runId, 'plan.json'));
+  const proof = dryRun(runId);
+  assert.equal(value('SELECT count(*) FROM public.cincy_voices_staged_items'), '0');
+  ok('the staging dry run ends in the proof the plan expects and leaves nothing behind');
+
+  const first = await run(['stage-prepare', '--batch', BATCH, '--run', runId, '--env-file', envFile, '--proof', proof]);
+  assert.equal(first[0], 'Robin Returning: 2 public video IDs made, 0 headshots stored');
+  const undo = ['stage-undo', '--batch', BATCH, '--run', runId, '--person', RETURNING, '--env-file', envFile];
+  await run(undo);
+  assert.equal(writeFile(runId, 'absence-01.sql'), EMPTY_READ_BACK, 'before the write, nothing of theirs is in the table');
+  const readBack = writeFile(runId, 'write-01.sql');
+  const present = writeFile(runId, 'absence-01.sql');
+  assert.notEqual(present, EMPTY_READ_BACK);
+  await assert.rejects(() => run([...undo, '--absent', present]), /are in the table, so the write went through/);
+  assert.notEqual(psql(sqlOf(runId, 'write-01.sql')).status, 0, 'the same write a second time is refused');
+  assert.deepEqual(await run(['stage-confirm', '--batch', BATCH, '--run', runId, '--person', RETURNING, '--read-back', readBack]), [
+    'Robin Returning is staged: clip, clip',
+    `  1 person to go: stage-prepare --batch ${BATCH} --run ${runId} --env-file <portal env file>`,
+  ]);
+  ok('the write\'s read-back is the one the plan expects; the undo check tells a written person from one not written');
+
+  const second = await run(['stage-prepare', '--batch', BATCH, '--run', runId, '--env-file', envFile]);
+  assert.equal(second[0], 'Nell Newcomer: 3 public video IDs made, 1 headshot stored');
+  const last = await run(['stage-confirm', '--batch', BATCH, '--run', runId, '--person', NEWCOMER, '--read-back', writeFile(runId, 'write-02.sql')]);
+  assert.equal(last[1], `  everyone in ${runId} is staged; the private preview shows them`);
+  assert.equal(value("SELECT count(*) FILTER (WHERE status = 'staged') || '/' || count(*) FROM public.cincy_voices_staged_items"), '7/7');
+  ok('both people are staged: 1 profile, 1 headshot and 5 clips, each with the fingerprint the plan worked out');
+
+  assert.deepEqual({ leaders: visitorLeaders(), clips: visitorClips() }, before);
+  const hidden = psql('SELECT count(id) FROM public.cincy_voices_staged_items', { role: 'anon' });
+  assert.notEqual(hidden.status, 0);
+  assert.match(hidden.stderr, /permission denied/);
+  ok('staging changes nothing a visitor sees, and a visitor cannot read what is staged');
+
+  value(`INSERT INTO public.cincy_voices_preview_access (secret_sha256, set_by)
+         VALUES (pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(${sqlText(SECRET)}, 'UTF8')), 'hex'), 'Sample Owner')`);
+  const shown = preview();
+  assert.deepEqual(shown.leaders.map((l) => l.name).sort(), ['Nell Newcomer', 'Robin Returning']);
+  const shot = stagePlan.people[1].items.find((item) => item.item_kind === 'headshot');
+  const newcomerShown = shown.leaders.find((l) => l.id === ROW_NEWCOMER);
+  assert.equal(newcomerShown.role, 'Fractional CFO');
+  assert.equal(newcomerShown.hero_quote, 'A good team is built one person at a time');
+  assert.equal(newcomerShown.headshot_path, shot.headshot_path);
+  assert.deepEqual(shown.clips.map((c) => c.title).sort(), [TITLES.n1, TITLES.n2, TITLES.n3, TITLES.rg, TITLES.r1]);
+  assert.ok(shown.clips.every((c) => /^madepublic\d+$/.test(c.mux_playback_id)));
+  assert.deepEqual(hosts.files.get(shot.headshot_path), CLEAN_JPEG);
+  ok('the private preview shows the staged people and clips as they will look');
+
+  // 2. A withdrawal before the go-live.
+  snapshotNow();
+  const n3 = stagePlan.people[1].items.find((item) => item.format_id === N3);
+  const withdrawn = await run(['withdraw-plan', '--batch', BATCH, '--item', n3.id, '--reason', 'owner changed their mind', '--by', 'Sample Owner']);
+  const withdrawOp = /^withdrawal (withdraw-\S+) planned: 1 staged item$/.exec(withdrawn[0])?.[1];
+  assert.ok(withdrawOp, withdrawn.join('\n'));
+  await run(['prepare', '--batch', BATCH, '--op', withdrawOp, '--proof', dryRun(withdrawOp)]);
+  assert.deepEqual(await run(['confirm', '--batch', BATCH, '--op', withdrawOp, '--read-back', writeFile(withdrawOp, 'write.sql'), '--env-file', envFile]),
+    ['  1 outside object removed', 'withdrawal confirmed: 1 staged item withdrawn']);
+  assert.equal(value(`SELECT status || '|' || withdrawn_reason FROM public.cincy_voices_staged_items WHERE id = ${sqlUuid(n3.id)}`),
+    'withdrawn|owner changed their mind');
+  assert.deepEqual(publicIdsAt('asset5'), []);
+  assert.deepEqual(preview().clips.map((c) => c.title).sort(), [TITLES.n1, TITLES.n2, TITLES.rg, TITLES.r1]);
+  ok('a withdrawal takes the item out of the preview and removes its video ID once its read-back proves it');
+
+  // 3. The go-live, holding one clip.
+  const approvedAt = dbNow();
+  snapshotNow();
+  const brief = await run(['go-live-brief', '--batch', BATCH]);
+  assert.equal(brief[1], '  6 items would go live with a yes, 0 would stay staged');
+  const words = path.join(tmp, 'words.txt');
+  fs.writeFileSync(words, 'Yes, take it live, but hold the cash clip.\n');
+  const goLivePlanned = await run(['go-live-plan', '--batch', BATCH, '--approved-by', 'Sample Approver', '--approved-at', approvedAt,
+    '--words-file', words, '--run-by', 'Sample Runner', '--hold', `clip:${N2}`]);
+  const goLiveOp = /^go-live (go-live-\S+) planned: 1 profile, 1 headshot, 3 clips$/.exec(goLivePlanned[0])?.[1];
+  assert.ok(goLiveOp, goLivePlanned.join('\n'));
+  assert.equal(goLivePlanned[1], `  held, to be withdrawn: Nell Newcomer, clip "${TITLES.n2}"`);
+  const goLiveProof = dryRun(goLiveOp);
+  assert.equal(value(`SELECT (SELECT count(*) FROM public.cincy_voices_go_lives) || '|'
+    || (SELECT count(*) FROM public.cincy_voices_publication_ledger) || '|'
+    || (SELECT count(*) FROM public.cincy_voices_staged_items WHERE status = 'staged')`), '0|0|6');
+  ok('the go-live dry run ends in its proof and leaves nothing behind');
+
+  await run(['prepare', '--batch', BATCH, '--op', goLiveOp, '--proof', goLiveProof]);
+  const goLiveReadBack = writeFile(goLiveOp, 'write.sql');
+  assert.notEqual(psql(sqlOf(goLiveOp, 'write.sql')).status, 0, 'the same go-live a second time is refused');
+  assert.deepEqual(await run(['confirm', '--batch', BATCH, '--op', goLiveOp, '--read-back', goLiveReadBack, '--env-file', envFile]),
+    ['  1 outside object removed', 'go-live confirmed: 1 profile, 1 headshot, 3 clips published; 1 held and withdrawn']);
+  assert.equal(visitorLeaders(), 'Nell Newcomer|Robin Returning');
+  assert.equal(visitorClips(), [TITLES.n1, TITLES.rg, TITLES.r1].join('|'));
+  assert.deepEqual(leaderRow(ROW_NEWCOMER), {
+    name: 'Nell Newcomer', role: 'Fractional CFO', company: 'Sample Books', bio_summary: 'Ten years running a bakery taught her to listen first.',
+    hero_quote: 'A good team is built one person at a time', expertise_tags: [], headshot_path: shot.headshot_path, visibility: 'public',
+  });
+  assert.equal(value(`SELECT count(*) || '|' || count(DISTINCT go_live_id) || '|' || bool_and(approved_by = 'Sample Approver')
+    FROM public.cincy_voices_publication_ledger`), '4|1|true');
+  assert.equal(value('SELECT approved_words FROM public.cincy_voices_go_lives'), 'Yes, take it live, but hold the cash clip.');
+  assert.deepEqual(publicIdsAt('asset4'), [], 'the held clip\'s video ID is gone');
+  assert.deepEqual(preview(), { leaders: [], clips: [] }, 'nothing is left staged');
+  ok('the go-live publishes exactly what the plan lists in one write, withdraws the hold and removes its video ID');
+
+  // 4. One clip taken down; the lead quote it gave goes with it.
+  snapshotNow();
+  const clipDown = await run(['takedown-plan', '--batch', BATCH, '--clip', N1, '--reason', 'owner decision', '--by', 'Sample Owner']);
+  const clipOp = /^takedown (takedown-\S+) planned \(reason: owner decision\)$/.exec(clipDown[0])?.[1];
+  assert.ok(clipOp, clipDown.join('\n'));
+  assert.ok(clipDown.includes(`  clip "${TITLES.n1}" (Nell Newcomer)`), clipDown.join('\n'));
+  assert.ok(clipDown.includes('  profile row put back: hero_quote'), clipDown.join('\n'));
+  const clipPrepared = await run(['prepare', '--batch', BATCH, '--op', clipOp, '--proof', dryRun(clipOp), '--env-file', envFile]);
+  assert.equal(clipPrepared[0], '  1 public video ID deleted at the video host');
+  assert.deepEqual(publicIdsAt('asset3'), [], 'the clip stops playing before the write');
+  assert.deepEqual(await run(['confirm', '--batch', BATCH, '--op', clipOp, '--read-back', writeFile(clipOp, 'write.sql')]),
+    ['takedown confirmed: 1 clip, 0 headshots taken down']);
+  assert.equal(visitorClips(), [TITLES.rg, TITLES.r1].join('|'));
+  assert.equal(leaderRow(ROW_NEWCOMER).hero_quote, null);
+  assert.equal(value(`SELECT takedown_reason FROM public.cincy_voices_publication_ledger WHERE format_id = ${sqlText(N1)}`), 'owner decision');
+  ok('a clip takedown stops it playing first, then removes it and the lead quote it gave');
+
+  // 5. A guest taken down at their own request: the group clip they appear in comes down.
+  snapshotNow();
+  const guestDown = await run(['takedown-plan', '--batch', BATCH, '--person', GUEST, '--reason', 'participant_request', '--by', 'Sample Owner']);
+  const guestOp = new RegExp(`^takedown (takedown-\\S+) planned \\(reason: participant_request:${GUEST}\\)$`).exec(guestDown[0])?.[1];
+  assert.ok(guestOp, guestDown.join('\n'));
+  assert.ok(guestDown.includes(`  clip "${TITLES.rg}" (Robin Returning's, with Gus Guest on camera)`), guestDown.join('\n'));
+  assert.equal((await run(['prepare', '--batch', BATCH, '--op', guestOp, '--proof', dryRun(guestOp), '--env-file', envFile]))[0],
+    '  1 public video ID deleted at the video host');
+  assert.deepEqual(await run(['confirm', '--batch', BATCH, '--op', guestOp, '--read-back', writeFile(guestOp, 'write.sql')]),
+    ['takedown confirmed: 1 clip, 0 headshots taken down']);
+  assert.equal(visitorClips(), TITLES.r1);
+  assert.equal(value(`SELECT takedown_reason FROM public.cincy_voices_publication_ledger WHERE format_id = ${sqlText(RG)}`), `participant_request:${GUEST}`);
+  ok('a person taken down at their request takes the group clip they appear in down with them');
+
+  // 6. The newcomer taken down at their own request: their row goes back to what it was.
+  snapshotNow();
+  const newcomerDown = await run(['takedown-plan', '--batch', BATCH, '--person', NEWCOMER, '--reason', 'participant_request', '--by', 'Sample Owner']);
+  const newcomerOp = new RegExp(`^takedown (takedown-\\S+) planned \\(reason: participant_request:${NEWCOMER}\\)$`).exec(newcomerDown[0])?.[1];
+  assert.ok(newcomerOp, newcomerDown.join('\n'));
+  assert.ok(newcomerDown.includes('  headshot of Nell Newcomer'), newcomerDown.join('\n'));
+  assert.ok(newcomerDown.includes('  profile row put back: name, role, company, bio_summary, visibility'), newcomerDown.join('\n'));
+  await run(['prepare', '--batch', BATCH, '--op', newcomerOp, '--proof', dryRun(newcomerOp)]);
+  assert.equal(hosts.files.size, 1, 'the headshot file stays until the write is proved');
+  assert.deepEqual(await run(['confirm', '--batch', BATCH, '--op', newcomerOp, '--read-back', writeFile(newcomerOp, 'write.sql'), '--env-file', envFile]),
+    ['  1 outside object removed', 'takedown confirmed: 0 clips, 1 headshot taken down']);
+  assert.equal(visitorLeaders(), 'Robin Returning');
+  assert.deepEqual(leaderRow(ROW_NEWCOMER), {
+    name: 'Sample Person', role: null, company: null, bio_summary: null, hero_quote: null, expertise_tags: [], headshot_path: null, visibility: 'private',
+  });
+  assert.equal(hosts.files.size, 0);
+  ok('a person taken down at their request leaves their row as it was before, and their headshot file is gone');
+
+  // What is left outside matches what is left live.
+  const live = value('SELECT string_agg(mux_playback_id, \'|\') FROM public.cincy_voices_public_clips');
+  assert.deepEqual(Object.fromEntries(Object.keys(hosts.assets).map((asset) => [asset, publicIdsAt(asset)])), {
+    asset1: [live], asset2: [], asset3: [], asset4: [], asset5: [], asset6: [],
+  });
+  assert.equal(value('SELECT count(*) FILTER (WHERE takedown_at IS NULL) || \'/\' || count(*) FROM public.cincy_voices_publication_ledger'), '1/4');
+  ok('one public video ID is left outside, for the one clip still live, and no headshot file');
+
+  console.log(`PASS tests/public-2026-publish-db.mjs (${passed} checks)`);
+} catch (error) {
+  console.error(`FAIL tests/public-2026-publish-db.mjs\n${error.stack ?? error}`);
+  process.exitCode = 1;
+} finally {
+  docker(['rm', '-f', CONTAINER]);
+  fs.rmSync(tmp, { recursive: true, force: true });
+}

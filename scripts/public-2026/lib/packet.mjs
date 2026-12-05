@@ -458,6 +458,34 @@ function gather({ evaluation, snapshot, inputs, proposals, transcripts, headshot
   return { ix, people, proposedPeople, problems };
 }
 
+// What a staging run is made from (decision 36): the proposals read exactly the way the review
+// packet reads them, with no preview links. Returns { problems } when anything stands in the
+// way, else { problems: [], people } with, for each proposed person in the proposals' order:
+//   participant_id, name   their portal name
+//   person    { item, snap, leader, content, content_sha256, facts, seen } as described for a packet
+//   shot      the chosen headshot when it waits on the owner's approval, else null
+//   shotNote  why no headshot is staged with them, or null
+//   clips     the proposed clips in the proposals' order (the ones to swap in are left out), each
+//             { order, title, topic_id, clip } with clip as described for a packet
+export function stagingContent({ evaluation, snapshot, inputs, proposals, transcripts, headshots, batchId } = {}) {
+  if (typeof batchId !== 'string' || !BATCH_ID.test(batchId)) throw refuse('stagingContent: not a batch id');
+  const gathered = gather({ evaluation, snapshot, inputs, proposals, transcripts, headshots, previews: null, batchId, checkPreviews: false });
+  if (gathered.problems.length > 0) return { problems: gathered.problems };
+  return {
+    problems: [],
+    people: gathered.people.map(({ entry, person, shot, shotNote, clips }) => ({
+      participant_id: entry.participant_id,
+      name: person.snap.name,
+      person,
+      shot,
+      shotNote,
+      clips: clips
+        .filter(({ entry: proposal }) => proposal.proposed)
+        .map(({ entry: proposal, clip }, order) => ({ order, title: proposal.title, topic_id: proposal.topic_id, clip })),
+    })),
+  };
+}
+
 // Every problem that would stop a packet being built from these files, apart from preview links,
 // which are signed only when the packet is built. An empty list means the proposals are ready.
 export function packetProblems({ evaluation, snapshot, inputs, proposals, transcripts, headshots, batchId } = {}) {

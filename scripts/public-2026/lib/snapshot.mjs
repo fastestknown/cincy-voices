@@ -36,13 +36,24 @@ const LEADER_COLUMNS = PUBLIC_LEADER_COLUMNS.split(',');
 const LEDGER_COLUMNS = [
   'id', 'item_kind', 'is_drill', 'leader_id', 'participant_id', 'on_camera_participant_ids',
   'format_id', 'review_version', 'source_deliverable_id', 'mux_asset_id', 'mux_playback_id',
-  'public_clip_id', 'headshot_path', 'content_sha256', 'permission_basis', 'evidence', 'packet_id', 'approved_by', 'approved_at', 'published_at', 'published_by',
-  'takedown_at', 'takedown_reason', 'takedown_by',
+  'public_clip_id', 'headshot_path', 'content_sha256', 'permission_basis', 'evidence', 'packet_id', 'approved_by', 'approved_at',
+  'go_live_id', 'staged_item_id', 'published_at', 'published_by', 'takedown_at', 'takedown_reason', 'takedown_by',
 ];
 const PUBLIC_CLIP_TABLE_COLUMNS = [
   'id', 'ledger_id', 'leader_id', 'event_year', 'kind', 'title', 'transcript', 'duration_ms',
   'mux_playback_id', 'topic_id', 'display_order', 'published_at',
 ];
+// A staged item as the snapshot carries it. The transcript itself stays in the database: the
+// snapshot holds its hash and length, as for a public clip.
+const STAGED_COLUMNS = [
+  'id', 'item_kind', 'is_drill', 'leader_id', 'participant_id', 'on_camera_participant_ids',
+  'staging_run_id', 'format_id', 'review_version', 'mux_asset_id', 'mux_playback_id',
+  'public_clip_id', 'event_year', 'kind', 'title', 'duration_ms', 'topic_id', 'display_order',
+  'headshot_path', 'source_deliverable_id', 'leader_values', 'content_sha256', 'evidence',
+  'staged_by', 'staged_at', 'status', 'status_at', 'withdrawn_reason', 'withdrawn_by',
+];
+// The owner's words stay in the database too.
+const GO_LIVE_COLUMNS = ['id', 'is_drill', 'approved_by', 'approved_at', 'items', 'recorded_by', 'recorded_at'];
 
 // Everything the query reads. The preflight names whatever is missing, all at once.
 const PORTAL_TABLES = {
@@ -102,6 +113,8 @@ const PUBLIC_2026_TABLES = {
   'public.cincy_voices_leaders': [HEADSHOT_PATH],
   'public.cincy_voices_public_clips': PUBLIC_CLIP_TABLE_COLUMNS,
   'public.cincy_voices_publication_ledger': LEDGER_COLUMNS,
+  'public.cincy_voices_staged_items': [...STAGED_COLUMNS, 'transcript'],
+  'public.cincy_voices_go_lives': GO_LIVE_COLUMNS,
 };
 const PORTAL_FUNCTIONS = [
   'public.cv2_add_business_days(timestamp with time zone,integer)',
@@ -194,6 +207,57 @@ function leaderJson(alias, columns) {
 // list of participant IDs to limit the snapshot to (a batch). publicState: 'require' once the
 // public-2026 migration is applied, 'skip' before that (the result is then marked partial and
 // no publishing tool accepts it).
+// What is public, staged and approved, as one jsonb expression: the part of the snapshot the
+// publishing tools read. The publishing database test reads it the same way.
+export function publicStateSql() {
+  return `jsonb_build_object(
+      'clips', (select coalesce(jsonb_agg(jsonb_build_object(
+                  'id', pc.id, 'ledger_id', pc.ledger_id, 'leader_id', pc.leader_id, 'event_year', pc.event_year,
+                  'kind', pc.kind, 'title', pc.title, 'duration_ms', pc.duration_ms,
+                  'mux_playback_id', pc.mux_playback_id, 'topic_id', pc.topic_id,
+                  'display_order', pc.display_order, 'published_at', pc.published_at,
+                  'transcript_sha256', pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(pc.transcript, 'UTF8')), 'hex'),
+                  'transcript_chars', pg_catalog.char_length(pc.transcript),
+                  'fingerprint_ok', (select lg.content_sha256 = public.cincy_voices_public_clip_fingerprint(
+                                        lg.format_id, lg.review_version, pc.event_year::integer, pc.kind, pc.title,
+                                        pc.transcript, pc.duration_ms, pc.topic_id)
+                                       from public.cincy_voices_publication_ledger lg where lg.id = pc.ledger_id)
+                ) order by pc.leader_id, pc.display_order, pc.id), '[]'::jsonb)
+                  from public.cincy_voices_public_clips pc),
+      'ledger', (select coalesce(jsonb_agg(jsonb_build_object(
+${LEDGER_COLUMNS.map((c) => `                  ${sqlText(c)}, lg.${c}`).join(',\n')}
+                ) order by lg.published_at, lg.id), '[]'::jsonb)
+                  from public.cincy_voices_publication_ledger lg),
+      'staged', (select coalesce(jsonb_agg(jsonb_build_object(
+${STAGED_COLUMNS.map((c) => `                  ${sqlText(c)}, s.${c}`).join(',\n')}
+                ) || jsonb_build_object(
+                  'transcript_sha256', case when s.transcript is null then null
+                    else pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(s.transcript, 'UTF8')), 'hex') end,
+                  'transcript_chars', pg_catalog.char_length(s.transcript),
+                  'fingerprint_ok', case when s.item_kind = 'clip' then s.content_sha256 = public.cincy_voices_public_clip_fingerprint(
+                                       s.format_id, s.review_version, s.event_year::integer, s.kind, s.title,
+                                       s.transcript, s.duration_ms, s.topic_id) end
+                ) order by s.staged_at, s.id), '[]'::jsonb)
+                  from public.cincy_voices_staged_items s),
+      'go_lives', (select coalesce(jsonb_agg(jsonb_build_object(
+${GO_LIVE_COLUMNS.map((c) => `                  ${sqlText(c)}, g.${c}`).join(',\n')}
+                ) order by g.recorded_at, g.id), '[]'::jsonb)
+                  from public.cincy_voices_go_lives g))`;
+}
+
+// The site's leader rows as one jsonb expression, with what is attached to each.
+export function siteLeadersSql(columns = LEADER_COLUMNS) {
+  return `(select coalesce(jsonb_agg(${leaderJson('l', columns)} || jsonb_build_object(
+                    'attached', jsonb_build_object(
+                      'segments', (select count(*) from public.cincy_voices_segments sg where sg.leader_id = l.id),
+                      'segments_public', (select count(*) from public.cincy_voices_segments sg
+                                           where sg.leader_id = l.id and sg.visibility = 'public'),
+                      'quotes', (select count(*) from public.cincy_voices_quotes q where q.leader_id = l.id),
+                      'thread_items', (select count(*) from public.cincy_voices_thread_items ti where ti.leader_id = l.id))
+                  ) order by l.id), '[]'::jsonb)
+                    from public.cincy_voices_leaders l)`;
+}
+
 export function buildSnapshotSql({ notices = [], participants = null, publicState = 'require' } = {}) {
   if (publicState !== 'require' && publicState !== 'skip') {
     throw refuse(`publicState must be "require" or "skip", not ${JSON.stringify(publicState)}`);
@@ -229,26 +293,7 @@ export function buildSnapshotSql({ notices = [], participants = null, publicStat
     full ? [...PORTAL_FUNCTIONS, ...PUBLIC_2026_FUNCTIONS] : PORTAL_FUNCTIONS,
   );
 
-  const publicStateJson = full
-    ? `jsonb_build_object(
-      'clips', (select coalesce(jsonb_agg(jsonb_build_object(
-                  'id', pc.id, 'ledger_id', pc.ledger_id, 'leader_id', pc.leader_id, 'event_year', pc.event_year,
-                  'kind', pc.kind, 'title', pc.title, 'duration_ms', pc.duration_ms,
-                  'mux_playback_id', pc.mux_playback_id, 'topic_id', pc.topic_id,
-                  'display_order', pc.display_order, 'published_at', pc.published_at,
-                  'transcript_sha256', pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(pc.transcript, 'UTF8')), 'hex'),
-                  'transcript_chars', pg_catalog.char_length(pc.transcript),
-                  'fingerprint_ok', (select lg.content_sha256 = public.cincy_voices_public_clip_fingerprint(
-                                        lg.format_id, lg.review_version, pc.event_year::integer, pc.kind, pc.title,
-                                        pc.transcript, pc.duration_ms, pc.topic_id)
-                                       from public.cincy_voices_publication_ledger lg where lg.id = pc.ledger_id)
-                ) order by pc.leader_id, pc.display_order, pc.id), '[]'::jsonb)
-                  from public.cincy_voices_public_clips pc),
-      'ledger', (select coalesce(jsonb_agg(jsonb_build_object(
-${LEDGER_COLUMNS.map((c) => `                  ${sqlText(c)}, lg.${c}`).join(',\n')}
-                ) order by lg.published_at, lg.id), '[]'::jsonb)
-                  from public.cincy_voices_publication_ledger lg))`
-    : "'null'::jsonb";
+  const publicStateJson = full ? publicStateSql() : "'null'::jsonb";
 
   return `-- Cincy Voices public-2026 snapshot. Read-only. Generated: do not edit by hand.
 -- Statement 1 makes the transaction read-only, so the database refuses any write below.
@@ -556,15 +601,7 @@ doc as (
                         'revoked_at', sb.revoked_at) order by sb.source_id, sb.verified_at), '[]'::jsonb)
                          from public.cv2_private_review_source_bindings sb)),
     'site', jsonb_build_object(
-      'leaders', (select coalesce(jsonb_agg(${leaderJson('l', leaderColumns)} || jsonb_build_object(
-                    'attached', jsonb_build_object(
-                      'segments', (select count(*) from public.cincy_voices_segments sg where sg.leader_id = l.id),
-                      'segments_public', (select count(*) from public.cincy_voices_segments sg
-                                           where sg.leader_id = l.id and sg.visibility = 'public'),
-                      'quotes', (select count(*) from public.cincy_voices_quotes q where q.leader_id = l.id),
-                      'thread_items', (select count(*) from public.cincy_voices_thread_items ti where ti.leader_id = l.id))
-                  ) order by l.id), '[]'::jsonb)
-                    from public.cincy_voices_leaders l),
+      'leaders', ${siteLeadersSql(leaderColumns)},
       'topics', (select coalesce(jsonb_agg(jsonb_build_object(
                     'id', t.id, 'slug', t.slug, 'name', t.name, 'sort_order', t.sort_order
                   ) order by t.sort_order, t.slug), '[]'::jsonb)
@@ -882,9 +919,23 @@ const PUBLIC_STATE = {
     on_camera_participant_ids: ['uuid'], format_id: 'text?', review_version: 'text?',
     source_deliverable_id: 'uuid?', mux_asset_id: 'text?', mux_playback_id: 'text?', public_clip_id: 'uuid?',
     headshot_path: 'text?', content_sha256: 'hex64', permission_basis: 'string', evidence: 'object',
-    packet_id: 'string', approved_by: 'string',
+    packet_id: 'string', approved_by: 'string', go_live_id: 'uuid', staged_item_id: 'uuid',
     approved_at: 'timestamp', published_at: 'timestamp', published_by: 'string', takedown_at: 'timestamp?',
     takedown_reason: 'text?', takedown_by: 'text?',
+  }],
+  staged: [{
+    id: 'uuid', item_kind: 'string', is_drill: 'boolean', leader_id: 'uuid', participant_id: 'uuid?',
+    on_camera_participant_ids: ['uuid'], staging_run_id: 'string', format_id: 'text?', review_version: 'text?',
+    mux_asset_id: 'text?', mux_playback_id: 'text?', public_clip_id: 'uuid?', event_year: 'integer?', kind: 'text?',
+    title: 'text?', duration_ms: 'integer?', topic_id: 'uuid?', display_order: 'integer?', headshot_path: 'text?',
+    source_deliverable_id: 'uuid?', leader_values: 'object?', content_sha256: 'hex64', evidence: 'object',
+    staged_by: 'string', staged_at: 'timestamp', status: 'string', status_at: 'timestamp',
+    withdrawn_reason: 'text?', withdrawn_by: 'text?', transcript_sha256: 'hex64?', transcript_chars: 'integer?',
+    fingerprint_ok: 'boolean?',
+  }],
+  go_lives: [{
+    id: 'uuid', is_drill: 'boolean', approved_by: 'string', approved_at: 'timestamp',
+    items: [{ staged_item_id: 'uuid', content_sha256: 'hex64' }], recorded_by: 'string', recorded_at: 'timestamp',
   }],
 };
 
