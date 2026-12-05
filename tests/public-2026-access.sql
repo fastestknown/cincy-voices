@@ -474,6 +474,9 @@ BEGIN
   PERFORM t.expect_fail(t.ledger_insert_sql('{"consent_id":null}'), '23514', 'a release basis needs the consent ID');
   PERFORM t.expect_fail(t.ledger_insert_sql('{"permission_basis":"written_exception","consent_id":null}'), '23514', 'an exception basis needs its reference');
   EXECUTE t.ledger_insert_sql('{"permission_basis":"written_exception","consent_id":null,"exception_reference":"synthetic written agreement"}');
+  EXECUTE t.ledger_insert_sql('{"permission_basis":"signup_consent","consent_id":null}');
+  PERFORM t.expect_fail(t.ledger_insert_sql('{"permission_basis":"signup_consent"}'), '23514', 'a sign-up consent row cites no release');
+  PERFORM t.expect_fail(t.ledger_insert_sql('{"permission_basis":"signup_consent","consent_id":null,"exception_reference":"synthetic written agreement"}'), '23514', 'a sign-up consent row cites no exception');
   PERFORM t.expect_fail(t.ledger_insert_sql('{"is_drill":true,"leader_id":"aaaaaaaa-0000-4000-8000-000000000004"}'), '23514', 'a drill row must use the drill basis');
   PERFORM t.expect_fail(t.ledger_insert_sql('{"permission_basis":"drill"}'), '23514', 'the drill basis is for drill rows only');
   PERFORM t.expect_fail(t.ledger_insert_sql('{"permission_basis":"verbal"}'), '23514', 'an unknown basis is refused');

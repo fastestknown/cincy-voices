@@ -41,7 +41,9 @@ export const EVALUATION_KIND = 'cv-public-2026-evaluation';
 export const EVALUATION_SCHEMA_VERSION = 1;
 export const DECISIONS_SCHEMA_VERSION = 1;
 
-// The release a person must have signed, as the portal writes its version.
+// The current participant release, as the portal writes its version. A signed copy is recorded
+// as the permission basis when there is one. Since 2026-12-05 it is not required: Ford decided
+// that consent given at sign-up is enough (see releaseStanding).
 export const CURRENT_RELEASE_VERSION = 'v1.5';
 // The publisher refuses a snapshot older than this, and a local clock this far behind the database's.
 export const PUBLISH_MAX_SNAPSHOT_AGE_MS = 15 * 60 * 1000;
@@ -56,7 +58,7 @@ export const TAKEDOWN_REASON_PERSON_REQUEST = 'participant_request';
 
 export const PERSON_REASONS = Object.freeze({
   not_participating: 'Declined, withdrew, or has a status the tools do not know',
-  no_release: 'No signed participant release at the current version, and no written exception on record',
+  release_refused: 'Their latest signed release withholds the content licence or name and likeness, and no written exception is on record',
   takedown_requested: 'A takedown request is on record',
   match_unconfirmed: 'Ford has not confirmed their 2025 profile, or that they are new',
   leader_row_unusable: 'The profile row they would be published under cannot be used as it stands',
@@ -398,23 +400,33 @@ function readLedger(snapshot) {
 // People
 // ---------------------------------------------------------------------------------------------
 
-function currentRelease(person) {
-  const rows = person.releases
-    .map((row, index) => ({ row, index }))
-    .filter(({ row }) => row.subject_type === 'participant' && row.document_key === 'participant_release')
-    .sort((a, b) => ms(b.row.signed_at) - ms(a.row.signed_at) || a.index - b.index);
-  const latest = rows[0]?.row ?? null;
-  if (!latest) return { ok: false, problem: 'No signed participant release is on record.' };
-  if (latest.document_version !== CURRENT_RELEASE_VERSION) {
-    return { ok: false, problem: `Their latest signed release is ${latest.document_version}, not ${CURRENT_RELEASE_VERSION}.` };
+const GRANT_NAMES = { content_license: 'the content licence', name_likeness: 'name and likeness' };
+
+// What their signed participant releases say. Ford decided on 2026-12-05 that consent given at
+// sign-up is enough, so a signed release is not required. A signed release that says no still
+// counts:
+//   'current'  the latest is the current version and grants both: it is the permission basis
+//   'refused'  the latest withholds a needed grant (any value but true). Rows signed at the same
+//              moment are read together, and a refusal in any of them counts.
+//   'none'     nothing signed, or an older version that refuses nothing. A grant the document
+//              does not mention is not a refusal.
+// Withdrawals are handled apart (takedown_requested). The portal's own grant check (granted) is
+// not used: it says no whenever nothing is signed, and everything else it counts is read here
+// or there.
+function releaseStanding(person) {
+  const rows = person.releases.filter((row) => row.subject_type === 'participant' && row.document_key === 'participant_release');
+  if (rows.length === 0) return { state: 'none' };
+  const newest = Math.max(...rows.map((row) => ms(row.signed_at)));
+  const latest = rows.filter((row) => ms(row.signed_at) === newest);
+  const withheld = REQUIRED_GRANTS.filter((grant) => latest.some((row) => Object.hasOwn(row.grants, grant) && row.grants[grant] !== true));
+  if (withheld.length > 0) {
+    const versions = [...new Set(latest.map((row) => row.document_version))].sort().join(', ');
+    const names = withheld.map((grant) => GRANT_NAMES[grant]).join(' or ');
+    return { state: 'refused', problem: `Their latest signed release (${versions}) does not grant ${names}.` };
   }
-  if (REQUIRED_GRANTS.some((grant) => latest.grants[grant] !== true)) {
-    return { ok: false, problem: 'Their latest release does not grant both the content licence and name and likeness.' };
-  }
-  if (REQUIRED_GRANTS.some((grant) => person.granted[grant] !== true)) {
-    return { ok: false, problem: 'The portal\'s own check says a needed grant is not in force.' };
-  }
-  return { ok: true, consent_id: latest.consent_id };
+  const current = latest.find((row) => row.document_version === CURRENT_RELEASE_VERSION
+    && REQUIRED_GRANTS.every((grant) => row.grants[grant] === true));
+  return current ? { state: 'current', consent_id: current.consent_id } : { state: 'none' };
 }
 
 // The profile row their 2026 material goes under: their own row when they are new to the site,
@@ -455,14 +467,19 @@ function personBase(ctx, person) {
 
   if (!PARTICIPATING.has(person.status)) reasons.add('not_participating', `Their status in the portal is "${person.status}".`);
 
-  // Permission: a signed current release, or a written exception in its place.
-  const release = currentRelease(person);
+  // Permission: consent given at sign-up (Ford, 2026-12-05). The ledger records the strongest
+  // basis on file: a signed current release, else a written exception, else sign-up consent.
+  // A signed release that withholds a needed grant keeps them out unless an exception is on file.
+  const release = releaseStanding(person);
   let basis = { permission_basis: null, consent_id: null, exception_reference: null };
-  if (release.ok) basis = { permission_basis: 'participant_release', consent_id: release.consent_id, exception_reference: null };
+  if (release.state === 'current') basis = { permission_basis: 'participant_release', consent_id: release.consent_id, exception_reference: null };
   else if (entry.exception) {
     basis = { permission_basis: 'written_exception', consent_id: null, exception_reference: entry.exception.reference };
-    warnings.add('written_exception', 'They qualify through the written exception in the inputs file, not a signed release.');
-  } else reasons.add('no_release', release.problem);
+    warnings.add('written_exception', release.state === 'refused'
+      ? `They qualify through the written exception in the inputs file. ${release.problem}`
+      : 'They qualify through the written exception in the inputs file, not a signed release.');
+  } else if (release.state === 'refused') reasons.add('release_refused', release.problem);
+  else basis = { permission_basis: 'signup_consent', consent_id: null, exception_reference: null };
 
   if (person.revocations.length > 0) {
     const scopes = [...new Set(person.revocations.map((row) => row.scope))].sort().join(', ');

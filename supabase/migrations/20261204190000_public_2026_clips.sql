@@ -34,7 +34,7 @@ CREATE TABLE public.cincy_voices_publication_ledger (
   -- public row. Headshot: SHA-256 of the published file.
   content_sha256            text NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
   permission_basis          text NOT NULL
-    CHECK (permission_basis IN ('participant_release', 'written_exception', 'drill')),
+    CHECK (permission_basis IN ('participant_release', 'signup_consent', 'written_exception', 'drill')),
   consent_id                uuid,
   exception_reference       text,
   delivery_notice_at        timestamptz,
@@ -64,6 +64,9 @@ CREATE TABLE public.cincy_voices_publication_ledger (
     permission_basis <> 'participant_release' OR consent_id IS NOT NULL),
   CONSTRAINT cincy_voices_publication_ledger_exception_basis CHECK (
     permission_basis <> 'written_exception' OR btrim(coalesce(exception_reference, '')) <> ''),
+  -- Consent given at sign-up (Ford, 2026-12-05) cites no signed release and no exception.
+  CONSTRAINT cincy_voices_publication_ledger_signup_basis CHECK (
+    permission_basis <> 'signup_consent' OR (consent_id IS NULL AND exception_reference IS NULL)),
   -- A real person's item needs who they are and the delivery evidence the window was counted from.
   CONSTRAINT cincy_voices_publication_ledger_person_fields CHECK (
     is_drill OR (

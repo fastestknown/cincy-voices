@@ -483,44 +483,110 @@ test('person not_participating: declined, withdrawn, or a status nobody has seen
   }
 });
 
-test('person no_release: nothing signed, an old version, a missing grant, or the portal says no', () => {
+// Ford's decision of 2026-12-05: consent given at sign-up is enough, so a signed release is not required.
+test('sign-up consent is enough: nothing signed, an older version, or a grant the document does not mention', () => {
   const cases = {
     'nothing signed': (p) => { p.releases = []; },
     'only an older version': (p) => { p.releases = [release({ document_version: 'v1.3' })]; },
     'an older version signed after the current one': (p) => {
       p.releases = [release(), release({ consent_id: uuid(8), document_version: 'v1.3', signed_at: '2026-10-01T12:00:00Z' })];
     },
-    'the content licence is not granted': (p) => { p.releases[0].grants.content_license = false; },
-    'name and likeness is missing': (p) => { delete p.releases[0].grants.name_likeness; },
-    'the portal says a grant is not in force': (p) => { p.granted.name_likeness = false; },
-    'the portal gave no answer': (p) => { p.granted.content_license = null; },
+    'the current version, silent on name and likeness': (p) => { delete p.releases[0].grants.name_likeness; },
     'only a business release': (p) => { p.releases[0].subject_type = 'business'; },
+    'nothing signed, and the portal\'s own grant check says no': (p) => {
+      p.releases = [];
+      p.granted = { content_license: false, name_likeness: false };
+    },
   };
   for (const [name, change] of Object.entries(cases)) {
     const result = judged({ before: ({ snapshot }) => change(snapPerson(snapshot, RETURNING)) });
     const item = personIn(result, RETURNING);
-    assert.deepEqual(item.reasons, ['no_release'], name);
-    assert.equal(item.basis.permission_basis, null, name);
+    assert.deepEqual(item.reasons, [], name);
+    assert.equal(item.eligible, true, name);
+    assert.deepEqual(
+      { permission_basis: item.basis.permission_basis, consent_id: item.basis.consent_id, exception_reference: item.basis.exception_reference },
+      { permission_basis: 'signup_consent', consent_id: null, exception_reference: null },
+      name,
+    );
+    assert.ok(!item.warnings.includes('written_exception'), name);
   }
   assert.equal(CURRENT_RELEASE_VERSION, 'v1.5');
 });
 
-test('person no_release: the latest signed release decides, whatever order the rows come in', () => {
+test('sign-up consent does not cover someone who declined, withdrew or asked for a takedown', () => {
+  const unsigned = (change) => personIn(judged({ before: ({ snapshot }) => {
+    const p = snapPerson(snapshot, RETURNING);
+    p.releases = [];
+    change(p);
+  } }), RETURNING);
+  assert.ok(unsigned((p) => { p.status = 'declined'; }).reasons.includes('not_participating'));
+  assert.ok(unsigned((p) => { p.status = 'withdrawn'; }).reasons.includes('not_participating'));
+  const withdrawal = unsigned((p) => { p.revocations = [{ id: uuid(7), scope: 'clips', received_at: CONFIRMED, honor_by: CONFIRMED, honored_at: null, received_via: null }]; });
+  assert.ok(withdrawal.reasons.includes('takedown_requested'));
+  assert.equal(withdrawal.eligible, false);
+});
+
+test('the portal\'s own grant check is not read: a current signed release is the basis whatever it says', () => {
+  const cases = {
+    'it says a grant is not in force': (p) => { p.granted.name_likeness = false; },
+    'it gave no answer': (p) => { p.granted.content_license = null; },
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    const item = personIn(judged({ before: ({ snapshot }) => change(snapPerson(snapshot, RETURNING)) }), RETURNING);
+    assert.deepEqual(item.reasons, [], name);
+    assert.equal(item.basis.permission_basis, 'participant_release', name);
+    assert.equal(item.basis.consent_id, uuid(1), name);
+  }
+});
+
+test('person release_refused: the latest signed release withholds a needed grant', () => {
+  const refusing = (grants) => ({ content_license: true, name_likeness: true, recording: true, ...grants });
+  const cases = {
+    'the content licence is not granted': (p) => { p.releases[0].grants.content_license = false; },
+    'name and likeness is not granted': (p) => { p.releases[0].grants.name_likeness = false; },
+    'a grant answered with something other than yes': (p) => { p.releases[0].grants.name_likeness = null; },
+    'an older version that refuses': (p) => { p.releases = [release({ document_version: 'v1.3', grants: refusing({ name_likeness: false }) })]; },
+    'a refusal signed after the current release': (p) => {
+      p.releases = [release(), release({ consent_id: uuid(8), signed_at: '2026-10-01T12:00:00Z', grants: refusing({ content_license: false }) })];
+    },
+    'two signed at the same moment, the refusal listed first': (p) => {
+      p.releases = [release({ consent_id: uuid(8), grants: refusing({ content_license: false }) }), release()];
+    },
+    'two signed at the same moment, the refusal listed last': (p) => {
+      p.releases = [release(), release({ consent_id: uuid(8), grants: refusing({ content_license: false }) })];
+    },
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    const result = judged({ before: ({ snapshot }) => change(snapPerson(snapshot, RETURNING)) });
+    const item = personIn(result, RETURNING);
+    assert.deepEqual(item.reasons, ['release_refused'], name);
+    assert.equal(item.eligible, false, name);
+    assert.equal(item.basis.permission_basis, null, name);
+    assert.match(item.details.release_refused, /does not grant (the content licence|name and likeness)/, name);
+  }
+});
+
+test('the latest signed release decides, whatever order the rows come in', () => {
+  const older = release({ consent_id: uuid(8), document_version: 'v1.3', signed_at: '2026-08-01T12:00:00Z' });
+  const newer = release({ consent_id: uuid(9), signed_at: '2026-09-15T12:00:00Z' });
+  for (const rows of [[older, newer], [newer, older]]) {
+    const result = judged({ before: ({ snapshot }) => { snapPerson(snapshot, RETURNING).releases = rows.map((row) => structuredClone(row)); } });
+    assert.deepEqual(personIn(result, RETURNING).reasons, []);
+    assert.equal(personIn(result, RETURNING).basis.permission_basis, 'participant_release');
+    assert.equal(personIn(result, RETURNING).basis.consent_id, uuid(9));
+  }
+  // A refusal signed before the current release no longer counts.
   const result = judged({ before: ({ snapshot }) => {
-    snapPerson(snapshot, RETURNING).releases = [
-      release({ consent_id: uuid(8), document_version: 'v1.3', signed_at: '2026-08-01T12:00:00Z' }),
-      release({ consent_id: uuid(9), signed_at: '2026-09-15T12:00:00Z' }),
-    ];
+    snapPerson(snapshot, RETURNING).releases = [release({ consent_id: uuid(8), signed_at: '2026-08-01T12:00:00Z', grants: { content_license: false, name_likeness: false } }), release({ consent_id: uuid(9), signed_at: '2026-09-15T12:00:00Z' })];
   } });
   assert.deepEqual(personIn(result, RETURNING).reasons, []);
   assert.equal(personIn(result, RETURNING).basis.consent_id, uuid(9));
 });
 
-test('a written exception replaces the release and nothing else', () => {
+test('a written exception is recorded in place of sign-up consent, overrides a refusal, and nothing else', () => {
   const exception = { reference: 'sample-exception-1', recorded_at: CONFIRMED };
   const withException = (extra = () => {}) => judged({ before: ({ snapshot, inputs }) => {
     snapPerson(snapshot, RETURNING).releases = [];
-    snapPerson(snapshot, RETURNING).granted = { content_license: false, name_likeness: false };
     inputs.people[RETURNING].exception = { ...exception };
     extra({ snapshot, inputs });
   } });
@@ -533,6 +599,14 @@ test('a written exception replaces the release and nothing else', () => {
   assert.equal(item.basis.consent_id, null);
   assert.ok(item.warnings.includes('written_exception'));
 
+  // A signed release that says no: the exception stands, and the warning says what the release says.
+  const overriding = personIn(withException(({ snapshot }) => {
+    snapPerson(snapshot, RETURNING).releases = [release({ grants: { content_license: true, name_likeness: false } })];
+  }), RETURNING);
+  assert.deepEqual(overriding.reasons, []);
+  assert.equal(overriding.basis.permission_basis, 'written_exception');
+  assert.match(overriding.warning_details.written_exception, /does not grant name and likeness/);
+
   // Every other rule still applies to them.
   const stillBlocked = {
     takedown_requested: ({ snapshot }) => { snapPerson(snapshot, RETURNING).revocations = [{ id: uuid(7), scope: 'all', received_at: CONFIRMED, honor_by: CONFIRMED, honored_at: null, received_via: null }]; },
@@ -544,7 +618,7 @@ test('a written exception replaces the release and nothing else', () => {
   for (const [code, extra] of Object.entries(stillBlocked)) {
     const blocked = personIn(withException(extra), RETURNING);
     assert.ok(blocked.reasons.includes(code), code);
-    assert.ok(!blocked.reasons.includes('no_release'), code);
+    assert.ok(!blocked.reasons.includes('release_refused'), code);
   }
 });
 
@@ -1859,7 +1933,7 @@ test('validateDecisions names each problem by its field and never repeats a valu
 // ---------------------------------------------------------------------------------------------
 
 test('every code in the plan is here, in a fixed order, with a plain sentence', () => {
-  const planPerson = ['no_release', 'takedown_requested', 'match_unconfirmed', 'no_delivery_evidence', 'no_portal_access', 'window_open', 'profile_incomplete', 'no_headshot', 'not_approved', 'not_participating'];
+  const planPerson = ['release_refused', 'takedown_requested', 'match_unconfirmed', 'no_delivery_evidence', 'no_portal_access', 'window_open', 'profile_incomplete', 'no_headshot', 'not_approved', 'not_participating'];
   const planClip = ['owner_not_eligible', 'version_changed', 'version_window_open', 'open_hold', 'open_edit_request', 'unread_feedback', 'sensitive_range', 'client_confidential', 'no_captioned_landscape_video', 'no_transcript', 'group_roster_missing', 'group_member_not_eligible', 'others_not_cleared', 'approval_stale', 'not_approved'];
   for (const code of planPerson) assert.ok(PERSON_CODES.includes(code), code);
   for (const code of planClip) assert.ok(CLIP_CODES.includes(code), code);
@@ -1878,7 +1952,7 @@ test('reasons come out in the listed order, each with its sentence', () => {
   const result = judged({ before: ({ snapshot, inputs }) => {
     const p = snapPerson(snapshot, NEWCOMER);
     p.status = 'declined';
-    p.releases = [];
+    p.releases[0].grants.content_license = false;
     p.has_sign_in = false;
     delete inputs.people[NEWCOMER].profile;
     const c = snapClip(snapshot, NEW_SOLO);
@@ -1890,7 +1964,7 @@ test('reasons come out in the listed order, each with its sentence', () => {
     decisions.clips[NEW_SOLO].decision = 'hold';
   } });
   const who = personIn(result, NEWCOMER);
-  assert.deepEqual(who.reasons, ['not_participating', 'no_release', 'no_portal_access', 'profile_incomplete', 'not_approved']);
+  assert.deepEqual(who.reasons, ['not_participating', 'release_refused', 'no_portal_access', 'profile_incomplete', 'not_approved']);
   assert.deepEqual(Object.keys(who.details), who.reasons);
   const what = clipIn(result, NEW_SOLO);
   assert.deepEqual(what.reasons, ['owner_not_eligible', 'open_hold', 'no_captioned_landscape_video', 'no_transcript', 'not_approved']);
