@@ -36,9 +36,7 @@ const LEADER_COLUMNS = PUBLIC_LEADER_COLUMNS.split(',');
 const LEDGER_COLUMNS = [
   'id', 'item_kind', 'is_drill', 'leader_id', 'participant_id', 'on_camera_participant_ids',
   'format_id', 'review_version', 'source_deliverable_id', 'mux_asset_id', 'mux_playback_id',
-  'public_clip_id', 'headshot_path', 'content_sha256', 'permission_basis', 'consent_id',
-  'exception_reference', 'delivery_notice_at', 'delivery_message_ref', 'window_closed_at',
-  'evidence', 'packet_id', 'approved_by', 'approved_at', 'published_at', 'published_by',
+  'public_clip_id', 'headshot_path', 'content_sha256', 'permission_basis', 'evidence', 'packet_id', 'approved_by', 'approved_at', 'published_at', 'published_by',
   'takedown_at', 'takedown_reason', 'takedown_by',
 ];
 const PUBLIC_CLIP_TABLE_COLUMNS = [
@@ -883,9 +881,8 @@ const PUBLIC_STATE = {
     id: 'uuid', item_kind: 'string', is_drill: 'boolean', leader_id: 'uuid', participant_id: 'uuid?',
     on_camera_participant_ids: ['uuid'], format_id: 'text?', review_version: 'text?',
     source_deliverable_id: 'uuid?', mux_asset_id: 'text?', mux_playback_id: 'text?', public_clip_id: 'uuid?',
-    headshot_path: 'text?', content_sha256: 'hex64', permission_basis: 'string', consent_id: 'uuid?',
-    exception_reference: 'text?', delivery_notice_at: 'timestamp?', delivery_message_ref: 'text?',
-    window_closed_at: 'timestamp?', evidence: 'object', packet_id: 'string', approved_by: 'string',
+    headshot_path: 'text?', content_sha256: 'hex64', permission_basis: 'string', evidence: 'object',
+    packet_id: 'string', approved_by: 'string',
     approved_at: 'timestamp', published_at: 'timestamp', published_by: 'string', takedown_at: 'timestamp?',
     takedown_reason: 'text?', takedown_by: 'text?',
   }],

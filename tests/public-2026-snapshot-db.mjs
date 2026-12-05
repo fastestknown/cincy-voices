@@ -33,8 +33,7 @@ CREATE TABLE public.cincy_voices_publication_ledger (
   id uuid PRIMARY KEY, item_kind text NOT NULL, is_drill boolean NOT NULL DEFAULT false, leader_id uuid NOT NULL,
   participant_id uuid, on_camera_participant_ids uuid[] NOT NULL DEFAULT '{}', format_id text, review_version text,
   source_deliverable_id uuid, mux_asset_id text, mux_playback_id text, public_clip_id uuid, headshot_path text,
-  content_sha256 text NOT NULL, permission_basis text NOT NULL, consent_id uuid, exception_reference text,
-  delivery_notice_at timestamptz, delivery_message_ref text, window_closed_at timestamptz,
+  content_sha256 text NOT NULL, permission_basis text NOT NULL,
   evidence jsonb NOT NULL DEFAULT '{}', packet_id text NOT NULL, approved_by text NOT NULL,
   approved_at timestamptz NOT NULL, published_at timestamptz NOT NULL DEFAULT now(), published_by text NOT NULL,
   takedown_at timestamptz, takedown_reason text, takedown_by text
@@ -51,13 +50,11 @@ CREATE FUNCTION public.cincy_voices_public_clip_fingerprint(
   AS $$ SELECT encode(sha256(convert_to(p_format_id || '|' || p_title || '|' || p_transcript, 'UTF8')), 'hex') $$;
 INSERT INTO public.cincy_voices_publication_ledger
   (id, item_kind, leader_id, participant_id, format_id, review_version, mux_asset_id, mux_playback_id,
-   public_clip_id, content_sha256, permission_basis, consent_id, delivery_notice_at, delivery_message_ref,
-   window_closed_at, packet_id, approved_by, approved_at, published_by)
+   public_clip_id, content_sha256, permission_basis, packet_id, approved_by, approved_at, published_by)
 VALUES ('1e000000-0000-4000-8000-000000000001', 'clip', '${RETURNING_LEADER}', '${ONE}', 'sample-live-16x9', 'v1',
    'asset-live', 'public-live', 'c1000000-0000-4000-8000-000000000001',
    public.cincy_voices_public_clip_fingerprint('sample-live-16x9', 'v1', 2026, 'solo', 'A live sample clip', 'Words already public.', 20000, NULL),
-   'participant_release', 'd0000000-0000-4000-8000-000000000002', '2026-11-01T15:00:00Z', 'sample-message',
-   '2026-11-08T15:00:00Z', 'sample-packet', 'Sample Approver', '2026-11-09T15:00:00Z', 'Sample Publisher');
+   'owner_approval', 'sample-packet', 'Sample Approver', '2026-11-09T15:00:00Z', 'Sample Publisher');
 INSERT INTO public.cincy_voices_public_clips
   (id, ledger_id, leader_id, event_year, kind, title, transcript, duration_ms, mux_playback_id)
 VALUES ('c1000000-0000-4000-8000-000000000001', '1e000000-0000-4000-8000-000000000001', '${RETURNING_LEADER}',

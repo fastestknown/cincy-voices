@@ -132,10 +132,7 @@ CREATE FUNCTION t.ledger_defaults() RETURNS jsonb LANGUAGE sql VOLATILE AS $$
     'format_id', 'fmt-' || gen_random_uuid(), 'review_version', 'v1',
     'mux_asset_id', 'asset-' || gen_random_uuid(), 'mux_playback_id', 'pb-' || gen_random_uuid(),
     'public_clip_id', gen_random_uuid(), 'headshot_path', NULL,
-    'permission_basis', 'participant_release', 'consent_id', gen_random_uuid(),
-    'exception_reference', NULL,
-    'delivery_notice_at', now() - interval '20 days', 'delivery_message_ref', 'synthetic-message-id',
-    'window_closed_at', now() - interval '10 days',
+    'permission_basis', 'owner_approval',
     'packet_id', 'cv-public-2026-test-01', 'approved_by', 'Synthetic approver',
     'approved_at', now() - interval '1 day', 'published_by', 'synthetic test')
 $$;
@@ -173,16 +170,13 @@ BEGIN
     INSERT INTO public.cincy_voices_publication_ledger
       (id, item_kind, is_drill, leader_id, participant_id, on_camera_participant_ids, format_id,
        review_version, mux_asset_id, mux_playback_id, public_clip_id, headshot_path, content_sha256,
-       permission_basis, consent_id, exception_reference, delivery_notice_at, delivery_message_ref,
-       window_closed_at, packet_id, approved_by, approved_at, published_at, published_by,
+       permission_basis, packet_id, approved_by, approved_at, published_at, published_by,
        takedown_at, takedown_reason, takedown_by)
     SELECT * FROM jsonb_to_record(%L::jsonb) AS x(
        id uuid, item_kind text, is_drill boolean, leader_id uuid, participant_id uuid,
        on_camera_participant_ids uuid[], format_id text, review_version text, mux_asset_id text,
        mux_playback_id text, public_clip_id uuid, headshot_path text, content_sha256 text,
-       permission_basis text, consent_id uuid, exception_reference text,
-       delivery_notice_at timestamptz, delivery_message_ref text, window_closed_at timestamptz,
-       packet_id text, approved_by text, approved_at timestamptz, published_at timestamptz,
+       permission_basis text, packet_id text, approved_by text, approved_at timestamptz, published_at timestamptz,
        published_by text, takedown_at timestamptz, takedown_reason text, takedown_by text)$f$,
     r::text);
 END $$;
@@ -223,7 +217,7 @@ BEGIN
   -- c2: a new leader's group clip in a topic, with the two people on camera listed.
   EXECUTE t.ledger_insert_sql('{"id":"cccccccc-0000-4000-8000-000000000002","format_id":"fmt-c2","leader_id":"aaaaaaaa-0000-4000-8000-000000000002","kind":"group","topic_id":"bbbbbbbb-0000-4000-8000-000000000001","on_camera_participant_ids":["ffffffff-0000-4000-8000-000000000001","ffffffff-0000-4000-8000-000000000002"]}');
   -- c4: the drill, under a private leader in the test cohort, with no person fields at all.
-  EXECUTE t.ledger_insert_sql('{"id":"cccccccc-0000-4000-8000-000000000004","format_id":"fmt-drill","leader_id":"aaaaaaaa-0000-4000-8000-000000000004","is_drill":true,"permission_basis":"drill","participant_id":null,"consent_id":null,"delivery_notice_at":null,"delivery_message_ref":null,"window_closed_at":null}');
+  EXECUTE t.ledger_insert_sql('{"id":"cccccccc-0000-4000-8000-000000000004","format_id":"fmt-drill","leader_id":"aaaaaaaa-0000-4000-8000-000000000004","is_drill":true,"permission_basis":"drill","participant_id":null}');
   -- h2: the new leader's headshot.
   EXECUTE t.ledger_insert_sql('{"id":"cccccccc-0000-4000-8000-000000000005","item_kind":"headshot","leader_id":"aaaaaaaa-0000-4000-8000-000000000002","format_id":null,"review_version":null,"mux_asset_id":null,"mux_playback_id":null,"public_clip_id":null,"headshot_path":"dddddddd-0000-4000-8000-000000000002.jpg"}');
 
@@ -465,26 +459,17 @@ BEGIN
   PERFORM t.expect_fail(t.ledger_insert_sql('{"item_kind":"headshot"}'), '23514', 'a headshot row needs its path and no video ID');
   PERFORM t.expect_fail(t.ledger_insert_sql('{"item_kind":"headshot","leader_id":"aaaaaaaa-0000-4000-8000-000000000001","public_clip_id":null,"headshot_path":"dddddddd-0000-4000-8000-00000000000b.jpg"}'), '23514', 'a headshot row carries no video ID');
   PERFORM t.expect_fail(t.ledger_insert_sql('{"participant_id":null}'), '23514', 'a real row needs its participant');
-  PERFORM t.expect_fail(t.ledger_insert_sql('{"delivery_notice_at":null}'), '23514', 'a real row needs its delivery notice time');
-  PERFORM t.expect_fail(t.ledger_insert_sql('{"delivery_message_ref":" "}'), '23514', 'a real row needs its delivery message reference');
-  PERFORM t.expect_fail(t.ledger_insert_sql('{"window_closed_at":null}'), '23514', 'a real row needs its window end');
-  PERFORM t.expect_fail(t.ledger_insert_sql(jsonb_build_object('delivery_notice_at', now() - interval '5 days')), '23514', 'the window ends after the delivery notice, not before');
-  PERFORM t.expect_fail(t.ledger_insert_sql(jsonb_build_object('window_closed_at', now() + interval '1 hour')), '23514', 'nothing publishes before its window closes');
   PERFORM t.expect_fail(t.ledger_insert_sql(jsonb_build_object('approved_at', now() + interval '1 hour')), '23514', 'nothing publishes before it is approved');
-  PERFORM t.expect_fail(t.ledger_insert_sql('{"consent_id":null}'), '23514', 'a release basis needs the consent ID');
-  PERFORM t.expect_fail(t.ledger_insert_sql('{"permission_basis":"written_exception","consent_id":null}'), '23514', 'an exception basis needs its reference');
-  EXECUTE t.ledger_insert_sql('{"permission_basis":"written_exception","consent_id":null,"exception_reference":"synthetic written agreement"}');
-  EXECUTE t.ledger_insert_sql('{"permission_basis":"signup_consent","consent_id":null}');
-  PERFORM t.expect_fail(t.ledger_insert_sql('{"permission_basis":"signup_consent"}'), '23514', 'a sign-up consent row cites no release');
-  PERFORM t.expect_fail(t.ledger_insert_sql('{"permission_basis":"signup_consent","consent_id":null,"exception_reference":"synthetic written agreement"}'), '23514', 'a sign-up consent row cites no exception');
+  -- The owner's approval is the only basis for a real row (decisions 33 and 34).
+  PERFORM t.expect_fail(t.ledger_insert_sql('{"permission_basis":"participant_release"}'), '23514', 'a signed release is not a basis');
+  PERFORM t.expect_fail(t.ledger_insert_sql('{"permission_basis":"signup_consent"}'), '23514', 'consent at sign-up is not a basis');
+  PERFORM t.expect_fail(t.ledger_insert_sql('{"permission_basis":"written_exception"}'), '23514', 'a written exception is not a basis');
   PERFORM t.expect_fail(t.ledger_insert_sql('{"is_drill":true,"leader_id":"aaaaaaaa-0000-4000-8000-000000000004"}'), '23514', 'a drill row must use the drill basis');
   PERFORM t.expect_fail(t.ledger_insert_sql('{"permission_basis":"drill"}'), '23514', 'the drill basis is for drill rows only');
   PERFORM t.expect_fail(t.ledger_insert_sql('{"permission_basis":"verbal"}'), '23514', 'an unknown basis is refused');
   PERFORM t.expect_fail(t.ledger_insert_sql('{"packet_id":" "}'), '23514', 'a row needs its packet ID');
 
-  -- The publication time is the database clock: a caller cannot date a row past its window.
-  PERFORM t.expect_fail(t.ledger_insert_sql(jsonb_build_object('window_closed_at', now() + interval '3 days', 'published_at', now() + interval '4 days')),
-    '23514', 'a publication time sent by the caller does not open the window early');
+  -- The publication time is the database clock: a caller cannot date a row past its approval.
   PERFORM t.expect_fail(t.ledger_insert_sql(jsonb_build_object('approved_at', now() + interval '3 days', 'published_at', now() + interval '4 days')),
     '23514', 'a publication time sent by the caller does not stand in for approval');
   EXECUTE t.ledger_insert_sql(jsonb_build_object('id', 'cccccccc-0000-4000-8000-000000000015', 'published_at', TIMESTAMPTZ '2031-01-01'));
@@ -494,7 +479,7 @@ BEGIN
     '23001', 'a ledger row cannot arrive already stamped');
 
   -- A drill row lives under a leader in the test cohort, and nothing else does.
-  PERFORM t.expect_fail(t.ledger_insert_sql('{"is_drill":true,"permission_basis":"drill","participant_id":null,"consent_id":null,"delivery_notice_at":null,"delivery_message_ref":null,"window_closed_at":null}'),
+  PERFORM t.expect_fail(t.ledger_insert_sql('{"is_drill":true,"permission_basis":"drill","participant_id":null}'),
     '23001', 'a drill row under a real leader is refused');
   PERFORM t.expect_fail(t.ledger_insert_sql('{"leader_id":"aaaaaaaa-0000-4000-8000-000000000004"}'),
     '23001', 'a real row under the test-cohort leader is refused');

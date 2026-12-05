@@ -18,7 +18,6 @@
 --   5e900000-...  segments        9007e000-...  quotes      7d010000-...  thread items
 --   5ea70000-...  source participants (a seat on the panel)
 --   9a470000-...-00000000000N  portal-side person of leader N (made up; no portal tables here)
---   c05e0000-...-00000000000N  consent of that person (made up)
 --   1edc0000-...  ledger rows     c11b0000-...  public clips
 --   4ead0000-...-00000000000N.jpg  headshot file of leader N   de110000-...  headshot deliverables
 --
@@ -240,7 +239,7 @@ INSERT INTO public.cincy_voices_thread_items (id, topic_id, segment_id, quote_id
 -- the same clip ID, leader ID and video ID. Both inserts read the same seed_clips line, so the
 -- two rows cannot drift apart. Each ledger row carries the fingerprint of the clip it covers,
 -- worked out by the migration's own function, and the clip guard checks the public row against
--- it. Notice, window and approval dates are fixed and lie in the past. The publication time is
+-- it. Approval dates are fixed and lie in the past. The publication time is
 -- the database clock at load: the ledger guard sets it and takes no value from the caller.
 \if :seed_2026
 
@@ -250,7 +249,6 @@ CREATE TEMP TABLE seed_clips (
   clip_id       uuid    NOT NULL,
   leader_id     uuid    NOT NULL,
   participant   uuid    NOT NULL,
-  consent_id    uuid    NOT NULL,
   on_camera     uuid[]  NOT NULL,
   kind          text    NOT NULL,
   playback_id   text    NOT NULL,
@@ -264,46 +262,46 @@ CREATE TEMP TABLE seed_clips (
 INSERT INTO seed_clips VALUES
   -- sample-returning: two solo clips
   (1, '1edc0000-0000-4000-8000-000000000001', 'c11b0000-0000-4000-8000-000000000001',
-   '1ead0000-0000-4000-8000-000000000002', '9a470000-0000-4000-8000-000000000002', 'c05e0000-0000-4000-8000-000000000002',
+   '1ead0000-0000-4000-8000-000000000002', '9a470000-0000-4000-8000-000000000002',
    ARRAY['9a470000-0000-4000-8000-000000000002']::uuid[], 'solo', 'localtest2026RETURNING0000000001',
    'Sample clip: what changed since the first class',
    'This is a made-up transcript for a local test clip. The returning sample leader describes what changed since the first class. Nothing here was said by a real person.',
    41000, 'trust-relationships', 1),
   (2, '1edc0000-0000-4000-8000-000000000002', 'c11b0000-0000-4000-8000-000000000002',
-   '1ead0000-0000-4000-8000-000000000002', '9a470000-0000-4000-8000-000000000002', 'c05e0000-0000-4000-8000-000000000002',
+   '1ead0000-0000-4000-8000-000000000002', '9a470000-0000-4000-8000-000000000002',
    ARRAY['9a470000-0000-4000-8000-000000000002']::uuid[], 'solo', 'localtest2026RETURNING0000000002',
    'Sample clip: a lesson from the second year',
    'Another made-up transcript. The returning sample leader shares a fictional lesson from a second year of the program. It exists only to give the page some words to show.',
    38500, 'growth-change', 2),
   -- sample-new-one: three solo clips. Only the first uses the real sample video ID.
   (3, '1edc0000-0000-4000-8000-000000000003', 'c11b0000-0000-4000-8000-000000000003',
-   '1ead0000-0000-4000-8000-000000000003', '9a470000-0000-4000-8000-000000000003', 'c05e0000-0000-4000-8000-000000000003',
+   '1ead0000-0000-4000-8000-000000000003', '9a470000-0000-4000-8000-000000000003',
    ARRAY['9a470000-0000-4000-8000-000000000003']::uuid[], 'solo', 'DS00Spx1CV902MCtPj5WknGlR102V5HFkDe',
    'Sample clip: the first week on the job',
    'A made-up transcript for the first new sample leader. They describe a fictional first week at a fictional company. No real person is behind these words.',
    52000, 'origin-stories', 1),
   (4, '1edc0000-0000-4000-8000-000000000004', 'c11b0000-0000-4000-8000-000000000004',
-   '1ead0000-0000-4000-8000-000000000003', '9a470000-0000-4000-8000-000000000003', 'c05e0000-0000-4000-8000-000000000003',
+   '1ead0000-0000-4000-8000-000000000003', '9a470000-0000-4000-8000-000000000003',
    ARRAY['9a470000-0000-4000-8000-000000000003']::uuid[], 'solo', 'localtest2026NEWONE00000000000002',
    'Sample clip: hiring a team of three',
    'Made-up words about hiring. The first new sample leader explains a fictional decision to hire three people at once. The company and the people are invented.',
    47000, 'culture-people', 2),
   (5, '1edc0000-0000-4000-8000-000000000005', 'c11b0000-0000-4000-8000-000000000005',
-   '1ead0000-0000-4000-8000-000000000003', '9a470000-0000-4000-8000-000000000003', 'c05e0000-0000-4000-8000-000000000003',
+   '1ead0000-0000-4000-8000-000000000003', '9a470000-0000-4000-8000-000000000003',
    ARRAY['9a470000-0000-4000-8000-000000000003']::uuid[], 'solo', 'localtest2026NEWONE00000000000003',
    'Sample clip: saying no to a big client',
    'A made-up transcript about turning down work. The first new sample leader describes a fictional client and a fictional reason. Everything here is invented for local testing.',
    36000, 'client-impact', 3),
   -- sample-new-two: one group clip with two people on camera (its own person and sample-new-one's)
   (6, '1edc0000-0000-4000-8000-000000000006', 'c11b0000-0000-4000-8000-000000000006',
-   '1ead0000-0000-4000-8000-000000000004', '9a470000-0000-4000-8000-000000000004', 'c05e0000-0000-4000-8000-000000000004',
+   '1ead0000-0000-4000-8000-000000000004', '9a470000-0000-4000-8000-000000000004',
    ARRAY['9a470000-0000-4000-8000-000000000004', '9a470000-0000-4000-8000-000000000003']::uuid[], 'group', 'localtest2026NEWTWO00000000000001',
    'Sample group clip: two leaders compare notes',
    'Made-up words for a group clip. Two sample leaders compare fictional notes on working together. Both people are invented for local testing.',
    64000, 'collaboration', 1),
   -- sample-private: a clip that exists but must never be readable with the public key
   (7, '1edc0000-0000-4000-8000-000000000007', 'c11b0000-0000-4000-8000-000000000007',
-   '1ead0000-0000-4000-8000-000000000005', '9a470000-0000-4000-8000-000000000005', 'c05e0000-0000-4000-8000-000000000005',
+   '1ead0000-0000-4000-8000-000000000005', '9a470000-0000-4000-8000-000000000005',
    ARRAY['9a470000-0000-4000-8000-000000000005']::uuid[], 'solo', 'localtest2026PRIVATE00000000000001',
    'Sample private clip: not for the public site',
    'PRIVATEMARKER. This made-up transcript belongs to a private sample leader. The public key must never be able to read it.',
@@ -312,15 +310,13 @@ INSERT INTO seed_clips VALUES
 -- 1. Ledger rows for the clips.
 INSERT INTO public.cincy_voices_publication_ledger
   (id, item_kind, leader_id, participant_id, on_camera_participant_ids, format_id, review_version,
-   mux_asset_id, mux_playback_id, public_clip_id, content_sha256, permission_basis, consent_id,
-   delivery_notice_at, delivery_message_ref, window_closed_at, evidence,
+   mux_asset_id, mux_playback_id, public_clip_id, content_sha256, permission_basis, evidence,
    packet_id, approved_by, approved_at, published_by)
 SELECT c.ledger_id, 'clip', c.leader_id, c.participant, c.on_camera, 'localtest-format-' || c.n, 'v1',
        'localtest-asset-' || c.n, c.playback_id, c.clip_id,
        public.cincy_voices_public_clip_fingerprint(
          'localtest-format-' || c.n, 'v1', 2026, c.kind, c.title, c.transcript, c.duration_ms, t.id),
-       'participant_release', c.consent_id,
-       TIMESTAMPTZ '2026-10-19 14:00:00+00', 'localtest-message-' || c.n, TIMESTAMPTZ '2026-11-02 14:00:00+00',
+       'owner_approval',
        '{"synthetic": true, "seed": "tests/local-stack/seed.sql"}'::jsonb,
        'localtest-packet-2026-01', 'Sample Approver', TIMESTAMPTZ '2026-11-09 16:00:00+00',
        'local stack seed'
@@ -332,23 +328,21 @@ SELECT c.ledger_id, 'clip', c.leader_id, c.participant, c.on_camera, 'localtest-
 --    The fingerprint is the SHA-256 of the placeholder picture up.sh uploads under both names.
 INSERT INTO public.cincy_voices_publication_ledger
   (id, item_kind, leader_id, participant_id, on_camera_participant_ids, headshot_path, source_deliverable_id,
-   content_sha256, permission_basis, consent_id, delivery_notice_at, delivery_message_ref, window_closed_at,
-   evidence, packet_id, approved_by, approved_at, published_by)
+   content_sha256, permission_basis, evidence, packet_id, approved_by, approved_at, published_by)
 SELECT h.ledger_id, 'headshot', h.leader_id, h.participant, ARRAY[h.participant], h.headshot_path, h.deliverable_id,
        '7aa0ad4262faa7128fc618981f4c7cb7d9880cfe5bed2fdf27eb30e30e44ca55',
-       'participant_release', h.consent_id,
-       TIMESTAMPTZ '2026-10-19 14:00:00+00', 'localtest-message-headshot-' || h.leader_n, TIMESTAMPTZ '2026-11-02 14:00:00+00',
+       'owner_approval',
        '{"synthetic": true, "seed": "tests/local-stack/seed.sql"}'::jsonb,
        'localtest-packet-2026-01', 'Sample Approver', TIMESTAMPTZ '2026-11-09 16:00:00+00',
        'local stack seed'
   FROM (VALUES
     (3, '1edc0000-0000-4000-8000-000000000011'::uuid, '1ead0000-0000-4000-8000-000000000003'::uuid,
-     '9a470000-0000-4000-8000-000000000003'::uuid, 'c05e0000-0000-4000-8000-000000000003'::uuid,
+     '9a470000-0000-4000-8000-000000000003'::uuid,
      '4ead0000-0000-4000-8000-000000000003.jpg', 'de110000-0000-4000-8000-000000000003'::uuid),
     (4, '1edc0000-0000-4000-8000-000000000012'::uuid, '1ead0000-0000-4000-8000-000000000004'::uuid,
-     '9a470000-0000-4000-8000-000000000004'::uuid, 'c05e0000-0000-4000-8000-000000000004'::uuid,
+     '9a470000-0000-4000-8000-000000000004'::uuid,
      '4ead0000-0000-4000-8000-000000000004.jpg', 'de110000-0000-4000-8000-000000000004'::uuid)
-  ) AS h(leader_n, ledger_id, leader_id, participant, consent_id, headshot_path, deliverable_id);
+  ) AS h(leader_n, ledger_id, leader_id, participant, headshot_path, deliverable_id);
 
 -- 3. The public clip rows. The guard trigger checks each one against its ledger row.
 INSERT INTO public.cincy_voices_public_clips

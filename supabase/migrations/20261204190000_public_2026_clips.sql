@@ -33,13 +33,9 @@ CREATE TABLE public.cincy_voices_publication_ledger (
   -- What was approved, as one fingerprint. Clip: cincy_voices_public_clip_fingerprint() of the
   -- public row. Headshot: SHA-256 of the published file.
   content_sha256            text NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
-  permission_basis          text NOT NULL
-    CHECK (permission_basis IN ('participant_release', 'signup_consent', 'written_exception', 'drill')),
-  consent_id                uuid,
-  exception_reference       text,
-  delivery_notice_at        timestamptz,
-  delivery_message_ref      text,
-  window_closed_at          timestamptz,
+  -- Why it may be public: the owner's approval of the footage (decisions 33 and 34). No signed
+  -- release, delivery notice or review window is needed. A drill row says it is one.
+  permission_basis          text NOT NULL CHECK (permission_basis IN ('owner_approval', 'drill')),
   evidence                  jsonb NOT NULL DEFAULT '{}'::jsonb,
   packet_id                 text NOT NULL CHECK (btrim(packet_id) <> ''),
   approved_by               text NOT NULL CHECK (btrim(approved_by) <> ''),
@@ -60,22 +56,8 @@ CREATE TABLE public.cincy_voices_publication_ledger (
     END),
   CONSTRAINT cincy_voices_publication_ledger_drill_basis CHECK (
     is_drill = (permission_basis = 'drill')),
-  CONSTRAINT cincy_voices_publication_ledger_release_basis CHECK (
-    permission_basis <> 'participant_release' OR consent_id IS NOT NULL),
-  CONSTRAINT cincy_voices_publication_ledger_exception_basis CHECK (
-    permission_basis <> 'written_exception' OR btrim(coalesce(exception_reference, '')) <> ''),
-  -- Consent given at sign-up (Ford, 2026-12-05) cites no signed release and no exception.
-  CONSTRAINT cincy_voices_publication_ledger_signup_basis CHECK (
-    permission_basis <> 'signup_consent' OR (consent_id IS NULL AND exception_reference IS NULL)),
-  -- A real person's item needs who they are and the delivery evidence the window was counted from.
-  CONSTRAINT cincy_voices_publication_ledger_person_fields CHECK (
-    is_drill OR (
-      participant_id IS NOT NULL AND delivery_notice_at IS NOT NULL
-      AND btrim(coalesce(delivery_message_ref, '')) <> '' AND window_closed_at IS NOT NULL)),
-  -- Backstop for the go-live rule: nothing is recorded as published before its window closed.
-  -- published_at is the database clock (see the guard), so this is a check against real time.
-  CONSTRAINT cincy_voices_publication_ledger_window_order CHECK (
-    is_drill OR (delivery_notice_at < window_closed_at AND window_closed_at <= published_at)),
+  -- A real person's item says whose it is.
+  CONSTRAINT cincy_voices_publication_ledger_person_fields CHECK (is_drill OR participant_id IS NOT NULL),
   CONSTRAINT cincy_voices_publication_ledger_approval_order CHECK (approved_at <= published_at),
   CONSTRAINT cincy_voices_publication_ledger_takedown_fields CHECK (
     (takedown_at IS NULL AND takedown_reason IS NULL AND takedown_by IS NULL)
