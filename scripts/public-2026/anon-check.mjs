@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // What the public key can and cannot read. Read-only: every request is a read (GETs, plus one
-// file-list request, which the storage service takes as a POST). Nothing is written.
+// file-list request and three calls of the preview function, which the services take as POSTs;
+// the preview function only reads). Nothing is written.
 //
 //   node --env-file=.env.local scripts/public-2026/anon-check.mjs [--expect-clips <n>]
 //   node --env-file=tests/local-stack/.env.localstack.local scripts/public-2026/anon-check.mjs
@@ -15,10 +16,11 @@
 //   checking <host>
 //   leaders: <n> rows with new columns
 //   public clips: readable, <n> rows
-//   ledger: denied
+//   private tables: denied
 //   hidden column: denied
 //   portal tables: denied
 //   headshot bucket: no listing
+//   preview: refused without its secret
 //
 // What this cannot see: writes, the signed-in role, and whether an empty answer hides an open
 // table. The privilege query run with the migration (see the plan's G2 steps) covers those.
@@ -109,10 +111,23 @@ else if (expectClips !== null && clips.rows.length !== expectClips) {
   fail(`public clips: expected ${expectClips} rows, the public key reads ${clips.rows.length}`);
 } else console.log(`public clips: readable, ${clips.rows.length} rows`);
 
-// 3. The ledger is closed. An empty 200 would mean the key may ask, which is too much.
-const ledger = await read('cincy_voices_publication_ledger', 'id');
-if (refused(ledger)) console.log('ledger: denied');
-else fail(`ledger: expected a permission error, got ${describe(ledger)}`);
+// 3. The ledger, the staged items, the go-live records and the preview secret's record are
+// closed. An empty 200 would mean the key may ask, which is too much.
+const PRIVATE_TABLES = [
+  ['cincy_voices_publication_ledger', 'id'],
+  ['cincy_voices_staged_items', 'id'],
+  ['cincy_voices_go_lives', 'id'],
+  ['cincy_voices_preview_access', 'secret_sha256'],
+];
+let privateOk = true;
+for (const [table, select] of PRIVATE_TABLES) {
+  const r = await read(table, select, '&limit=1');
+  if (!refused(r)) {
+    privateOk = false;
+    fail(`private tables: ${table} expected a permission error, got ${describe(r)}`);
+  }
+}
+if (privateOk) console.log('private tables: denied');
 
 // 4. Hidden columns are refused by name, and so is a wildcard that would include them.
 const hidden = [
@@ -178,5 +193,33 @@ if (settings.status === 200) {
   fail('headshot bucket: the public key can read the bucket settings');
 }
 if (bucketOk) console.log('headshot bucket: no listing');
+
+// 7. The preview function answers to its secret only. The public key may call it, so a wrong,
+// empty or missing secret must each be refused. The wrong one is random, so it can never be
+// the real secret by accident.
+async function preview(secret) {
+  const res = await fetch(`${url}/rest/v1/rpc/cincy_voices_staged_preview`, {
+    method: 'POST',
+    headers: { apikey: key, Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ p_secret: secret }),
+  });
+  let body = null;
+  try {
+    body = await res.json();
+  } catch {
+    body = null;
+  }
+  return { status: res.status, body, rows: null };
+}
+const wrongSecret = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('');
+let previewOk = true;
+for (const [label, secret] of [['a wrong secret', wrongSecret], ['an empty secret', ''], ['no secret', null]]) {
+  const r = await preview(secret);
+  if (!refused(r)) {
+    previewOk = false;
+    fail(`preview: ${label} expected a permission error, got ${r.status} ${r.body?.code ?? ''}`.trim());
+  }
+}
+if (previewOk) console.log('preview: refused without its secret');
 
 process.exit(failures.length ? 1 : 0);

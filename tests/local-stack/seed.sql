@@ -5,10 +5,13 @@
 -- rows, which are already public on the live site.
 --
 -- Loaded by tests/local-stack/up.sh, after baseline.sql and the two site migrations:
---   psql -v seed_2026=1 -f seed.sql   the full seed: the 2026 class is public
---   psql -v seed_2026=0 -f seed.sql   the same data with no 2026 content at all: no ledger rows,
---                                     no public clips, no headshot paths, and the two new
---                                     leaders are still private rows
+--   psql -v seed_2026=1 -f seed.sql        the full seed: the 2026 class is staged, approved in
+--                                          one go-live record and public
+--   psql -v seed_2026=staged -f seed.sql   the 2026 class is staged and nothing is public yet:
+--                                          what the private preview shows before a go-live
+--   psql -v seed_2026=0 -f seed.sql        no 2026 content at all: nothing staged, no ledger rows,
+--                                          no public clips, no headshot paths, and the two new
+--                                          leaders are still private rows
 -- Loaded with no -v, it means the full seed.
 --
 -- Fixed IDs. The first eight digits say what the row is; the last group counts.
@@ -18,7 +21,8 @@
 --   5e900000-...  segments        9007e000-...  quotes      7d010000-...  thread items
 --   5ea70000-...  source participants (a seat on the panel)
 --   9a470000-...-00000000000N  portal-side person of leader N (made up; no portal tables here)
---   1edc0000-...  ledger rows     c11b0000-...  public clips
+--   57a90000-...  staged items    601e0000-...  the go-live record    c11b0000-...  public clips
+--   (ledger row IDs are made by the database when the go-live is published)
 --   4ead0000-...-00000000000N.jpg  headshot file of leader N   de110000-...  headshot deliverables
 --
 -- Video IDs. Every 2025 segment uses the documentation sample ID that comes from the README of
@@ -35,11 +39,18 @@
 \else
   \set seed_2026 1
 \endif
-\if :seed_2026
-  \set new_leader_visibility public
-\else
-  \set new_leader_visibility private
-\endif
+-- seed_2026 is 0, staged or 1. Anything else stops the load here.
+SET cv_seed.mode = :'seed_2026';
+DO $mode$
+BEGIN
+  IF current_setting('cv_seed.mode') NOT IN ('0', 'staged', '1') THEN
+    RAISE EXCEPTION 'seed.sql: seed_2026 must be 0, staged or 1, not %', current_setting('cv_seed.mode');
+  END IF;
+END
+$mode$;
+SELECT current_setting('cv_seed.mode') IN ('staged', '1') AS seed_stage,
+       current_setting('cv_seed.mode') = '1' AS seed_publish
+\gset
 
 BEGIN;
 
@@ -80,8 +91,10 @@ VALUES
    3600, DATE '2025-09-18', 'complete', 'approved', 'confirmed', 'public', 'round_one');
 
 -- ── Leaders ──────────────────────────────────────────────────────────────────
--- The two new leaders are public in the full seed and private rows without the 2026 content.
--- hero_segment_id and headshot_path are set further down, once the rows they point at exist.
+-- The two new leaders start as private rows holding only a name, an address and (one of them) a
+-- company, as the real 2026 rows do. Their staged profiles carry everything else, and the go-live
+-- in the full seed switches them to public. hero_segment_id is set further down, once the
+-- segments exist; headshot_path comes from the go-live.
 INSERT INTO public.cincy_voices_leaders
   (id, name, role, company, slug, bio_summary, expertise_tags, hero_quote, website_url, linkedin_url,
    visibility, cohort)
@@ -100,20 +113,12 @@ VALUES
    'A made-up lead quote for the leader who returned in 2026.',
    'https://example.com/sample-returning', 'https://example.com/in/sample-returning',
    'public', 'round_one'),
-  ('1ead0000-0000-4000-8000-000000000003', 'Sample New-One', 'Fractional New Officer', 'Example Co Three',
-   'sample-new-one',
-   'Made-up leader for local testing. New in 2026, with a headshot and three solo clips. This person does not exist.',
-   ARRAY['sample', 'testing'],
-   'A made-up lead quote for the first new leader of 2026.',
-   'https://example.com/sample-new-one', 'https://example.com/in/sample-new-one',
-   :'new_leader_visibility', 'round_two'),
-  ('1ead0000-0000-4000-8000-000000000004', 'Sample New-Two', 'Fractional Group Advisor', 'Example Co Four',
-   'sample-new-two',
-   'Made-up leader for local testing. New in 2026, with a headshot and one group clip. This person does not exist.',
-   ARRAY['sample', 'testing'],
-   'A made-up lead quote for the second new leader of 2026.',
-   'https://example.com/sample-new-two', 'https://example.com/in/sample-new-two',
-   :'new_leader_visibility', 'round_two'),
+  ('1ead0000-0000-4000-8000-000000000003', 'Sample New-One', NULL, 'Example Co Three',
+   'sample-new-one', NULL, '{}', NULL, NULL, NULL,
+   'private', 'round_two'),
+  ('1ead0000-0000-4000-8000-000000000004', 'Sample New-Two', NULL, NULL,
+   'sample-new-two', NULL, '{}', NULL, NULL, NULL,
+   'private', 'round_two'),
   ('1ead0000-0000-4000-8000-000000000005', 'Sample Private', 'Fractional Private Partner', 'Example Co Five',
    'sample-private',
    'Made-up leader for local testing. Always private. Nothing about this leader may reach the public site.',
@@ -234,18 +239,17 @@ INSERT INTO public.cincy_voices_thread_items (id, topic_id, segment_id, quote_id
   ('7d010000-0000-4000-8000-000000000010', '70b10000-0000-4000-8000-000000000003', '5e900000-0000-4000-8000-000000000003', NULL,
    'video_clip', 1, '1ead0000-0000-4000-8000-000000000001');
 
--- ── 2026 content (full seed only) ────────────────────────────────────────────
--- The publish order the migration enforces: a ledger row first, then the public clip row with
--- the same clip ID, leader ID and video ID. Both inserts read the same seed_clips line, so the
--- two rows cannot drift apart. Each ledger row carries the fingerprint of the clip it covers,
--- worked out by the migration's own function, and the clip guard checks the public row against
--- it. Approval dates are fixed and lie in the past. The publication time is
--- the database clock at load: the ledger guard sets it and takes no value from the caller.
-\if :seed_2026
+-- ── 2026 content ─────────────────────────────────────────────────────────────
+-- The path the real tools take (plan Task B4). First every item is staged, which changes nothing
+-- the public key can read. Then, in the full seed only, one go-live record lists every staged
+-- item with its fingerprint, and the publish function makes the whole set public in one go: the
+-- ledger rows, the public clip rows and the leader-row changes, each checked by the guards on the
+-- way in. Every time (staging, approval, publication) is the database clock at load.
+\if :seed_stage
 
 CREATE TEMP TABLE seed_clips (
   n             integer PRIMARY KEY,
-  ledger_id     uuid    NOT NULL,
+  staged_id     uuid    NOT NULL,
   clip_id       uuid    NOT NULL,
   leader_id     uuid    NOT NULL,
   participant   uuid    NOT NULL,
@@ -261,104 +265,136 @@ CREATE TEMP TABLE seed_clips (
 
 INSERT INTO seed_clips VALUES
   -- sample-returning: two solo clips
-  (1, '1edc0000-0000-4000-8000-000000000001', 'c11b0000-0000-4000-8000-000000000001',
+  (1, '57a90000-0000-4000-8000-000000000001', 'c11b0000-0000-4000-8000-000000000001',
    '1ead0000-0000-4000-8000-000000000002', '9a470000-0000-4000-8000-000000000002',
    ARRAY['9a470000-0000-4000-8000-000000000002']::uuid[], 'solo', 'localtest2026RETURNING0000000001',
    'Sample clip: what changed since the first class',
    'This is a made-up transcript for a local test clip. The returning sample leader describes what changed since the first class. Nothing here was said by a real person.',
    41000, 'trust-relationships', 1),
-  (2, '1edc0000-0000-4000-8000-000000000002', 'c11b0000-0000-4000-8000-000000000002',
+  (2, '57a90000-0000-4000-8000-000000000002', 'c11b0000-0000-4000-8000-000000000002',
    '1ead0000-0000-4000-8000-000000000002', '9a470000-0000-4000-8000-000000000002',
    ARRAY['9a470000-0000-4000-8000-000000000002']::uuid[], 'solo', 'localtest2026RETURNING0000000002',
    'Sample clip: a lesson from the second year',
    'Another made-up transcript. The returning sample leader shares a fictional lesson from a second year of the program. It exists only to give the page some words to show.',
    38500, 'growth-change', 2),
   -- sample-new-one: three solo clips. Only the first uses the real sample video ID.
-  (3, '1edc0000-0000-4000-8000-000000000003', 'c11b0000-0000-4000-8000-000000000003',
+  (3, '57a90000-0000-4000-8000-000000000003', 'c11b0000-0000-4000-8000-000000000003',
    '1ead0000-0000-4000-8000-000000000003', '9a470000-0000-4000-8000-000000000003',
    ARRAY['9a470000-0000-4000-8000-000000000003']::uuid[], 'solo', 'DS00Spx1CV902MCtPj5WknGlR102V5HFkDe',
    'Sample clip: the first week on the job',
    'A made-up transcript for the first new sample leader. They describe a fictional first week at a fictional company. No real person is behind these words.',
    52000, 'origin-stories', 1),
-  (4, '1edc0000-0000-4000-8000-000000000004', 'c11b0000-0000-4000-8000-000000000004',
+  (4, '57a90000-0000-4000-8000-000000000004', 'c11b0000-0000-4000-8000-000000000004',
    '1ead0000-0000-4000-8000-000000000003', '9a470000-0000-4000-8000-000000000003',
    ARRAY['9a470000-0000-4000-8000-000000000003']::uuid[], 'solo', 'localtest2026NEWONE00000000000002',
    'Sample clip: hiring a team of three',
    'Made-up words about hiring. The first new sample leader explains a fictional decision to hire three people at once. The company and the people are invented.',
    47000, 'culture-people', 2),
-  (5, '1edc0000-0000-4000-8000-000000000005', 'c11b0000-0000-4000-8000-000000000005',
+  (5, '57a90000-0000-4000-8000-000000000005', 'c11b0000-0000-4000-8000-000000000005',
    '1ead0000-0000-4000-8000-000000000003', '9a470000-0000-4000-8000-000000000003',
    ARRAY['9a470000-0000-4000-8000-000000000003']::uuid[], 'solo', 'localtest2026NEWONE00000000000003',
    'Sample clip: saying no to a big client',
    'A made-up transcript about turning down work. The first new sample leader describes a fictional client and a fictional reason. Everything here is invented for local testing.',
    36000, 'client-impact', 3),
   -- sample-new-two: one group clip with two people on camera (its own person and sample-new-one's)
-  (6, '1edc0000-0000-4000-8000-000000000006', 'c11b0000-0000-4000-8000-000000000006',
+  (6, '57a90000-0000-4000-8000-000000000006', 'c11b0000-0000-4000-8000-000000000006',
    '1ead0000-0000-4000-8000-000000000004', '9a470000-0000-4000-8000-000000000004',
    ARRAY['9a470000-0000-4000-8000-000000000004', '9a470000-0000-4000-8000-000000000003']::uuid[], 'group', 'localtest2026NEWTWO00000000000001',
    'Sample group clip: two leaders compare notes',
    'Made-up words for a group clip. Two sample leaders compare fictional notes on working together. Both people are invented for local testing.',
    64000, 'collaboration', 1),
-  -- sample-private: a clip that exists but must never be readable with the public key
-  (7, '1edc0000-0000-4000-8000-000000000007', 'c11b0000-0000-4000-8000-000000000007',
+  -- sample-private: a clip that exists but must never be readable with the public key, nor shown
+  -- in the preview, because its leader stays private
+  (7, '57a90000-0000-4000-8000-000000000007', 'c11b0000-0000-4000-8000-000000000007',
    '1ead0000-0000-4000-8000-000000000005', '9a470000-0000-4000-8000-000000000005',
    ARRAY['9a470000-0000-4000-8000-000000000005']::uuid[], 'solo', 'localtest2026PRIVATE00000000000001',
    'Sample private clip: not for the public site',
    'PRIVATEMARKER. This made-up transcript belongs to a private sample leader. The public key must never be able to read it.',
    30000, 'fractional-model', 1);
 
--- 1. Ledger rows for the clips.
-INSERT INTO public.cincy_voices_publication_ledger
-  (id, item_kind, leader_id, participant_id, on_camera_participant_ids, format_id, review_version,
-   mux_asset_id, mux_playback_id, public_clip_id, content_sha256, permission_basis, evidence,
-   packet_id, approved_by, approved_at, published_by)
-SELECT c.ledger_id, 'clip', c.leader_id, c.participant, c.on_camera, 'localtest-format-' || c.n, 'v1',
-       'localtest-asset-' || c.n, c.playback_id, c.clip_id,
+-- 1. The clips. Each carries the fingerprint its public row will have, worked out by the
+--    migration's own function, and the ID that public row will get.
+INSERT INTO public.cincy_voices_staged_items
+  (id, item_kind, is_drill, leader_id, participant_id, on_camera_participant_ids, staging_run_id,
+   format_id, review_version, mux_asset_id, mux_playback_id, public_clip_id, event_year, kind, title,
+   transcript, duration_ms, topic_id, display_order, content_sha256, evidence, staged_by)
+SELECT c.staged_id, 'clip', false, c.leader_id, c.participant, c.on_camera, 'localtest-stage-2026-01',
+       'localtest-format-' || c.n, 'v1', 'localtest-asset-' || c.n, c.playback_id, c.clip_id, 2026, c.kind,
+       c.title, c.transcript, c.duration_ms, t.id, c.display_order,
        public.cincy_voices_public_clip_fingerprint(
          'localtest-format-' || c.n, 'v1', 2026, c.kind, c.title, c.transcript, c.duration_ms, t.id),
-       'owner_approval',
-       '{"synthetic": true, "seed": "tests/local-stack/seed.sql"}'::jsonb,
-       'localtest-packet-2026-01', 'Sample Approver', TIMESTAMPTZ '2026-11-09 16:00:00+00',
-       'local stack seed'
+       '{"synthetic": true, "seed": "tests/local-stack/seed.sql"}'::jsonb, 'local stack seed'
   FROM seed_clips c
   JOIN public.cincy_voices_topics t ON t.slug = c.topic_slug
  ORDER BY c.n;
 
--- 2. Ledger rows for the two headshots. Each leader gets the file named after its own number.
---    The fingerprint is the SHA-256 of the placeholder picture up.sh uploads under both names.
-INSERT INTO public.cincy_voices_publication_ledger
-  (id, item_kind, leader_id, participant_id, on_camera_participant_ids, headshot_path, source_deliverable_id,
-   content_sha256, permission_basis, evidence, packet_id, approved_by, approved_at, published_by)
-SELECT h.ledger_id, 'headshot', h.leader_id, h.participant, ARRAY[h.participant], h.headshot_path, h.deliverable_id,
+-- 2. The two headshots. Each leader gets the file named after its own number. The fingerprint is
+--    the SHA-256 of the placeholder picture up.sh uploads under both names.
+INSERT INTO public.cincy_voices_staged_items
+  (id, item_kind, is_drill, leader_id, participant_id, on_camera_participant_ids, staging_run_id,
+   headshot_path, source_deliverable_id, content_sha256, evidence, staged_by)
+SELECT h.staged_id, 'headshot', false, h.leader_id, h.participant, ARRAY[h.participant], 'localtest-stage-2026-01',
+       h.headshot_path, h.deliverable_id,
        '7aa0ad4262faa7128fc618981f4c7cb7d9880cfe5bed2fdf27eb30e30e44ca55',
-       'owner_approval',
-       '{"synthetic": true, "seed": "tests/local-stack/seed.sql"}'::jsonb,
-       'localtest-packet-2026-01', 'Sample Approver', TIMESTAMPTZ '2026-11-09 16:00:00+00',
-       'local stack seed'
+       '{"synthetic": true, "seed": "tests/local-stack/seed.sql"}'::jsonb, 'local stack seed'
   FROM (VALUES
-    (3, '1edc0000-0000-4000-8000-000000000011'::uuid, '1ead0000-0000-4000-8000-000000000003'::uuid,
+    ('57a90000-0000-4000-8000-000000000011'::uuid, '1ead0000-0000-4000-8000-000000000003'::uuid,
      '9a470000-0000-4000-8000-000000000003'::uuid,
      '4ead0000-0000-4000-8000-000000000003.jpg', 'de110000-0000-4000-8000-000000000003'::uuid),
-    (4, '1edc0000-0000-4000-8000-000000000012'::uuid, '1ead0000-0000-4000-8000-000000000004'::uuid,
+    ('57a90000-0000-4000-8000-000000000012'::uuid, '1ead0000-0000-4000-8000-000000000004'::uuid,
      '9a470000-0000-4000-8000-000000000004'::uuid,
      '4ead0000-0000-4000-8000-000000000004.jpg', 'de110000-0000-4000-8000-000000000004'::uuid)
-  ) AS h(leader_n, ledger_id, leader_id, participant, headshot_path, deliverable_id);
+  ) AS h(staged_id, leader_id, participant, headshot_path, deliverable_id);
 
--- 3. The public clip rows. The guard trigger checks each one against its ledger row.
-INSERT INTO public.cincy_voices_public_clips
-  (id, ledger_id, leader_id, event_year, kind, title, transcript, duration_ms, mux_playback_id,
-   topic_id, display_order, published_at)
-SELECT c.clip_id, c.ledger_id, c.leader_id, 2026, c.kind, c.title, c.transcript, c.duration_ms, c.playback_id,
-       t.id, c.display_order, TIMESTAMPTZ '2026-11-10 15:00:00+00'
-  FROM seed_clips c
-  JOIN public.cincy_voices_topics t ON t.slug = c.topic_slug
- ORDER BY c.n;
+-- 3. The two profiles: every column the public key can read, set or cleared, and the switch to
+--    public. The database works out their fingerprints.
+INSERT INTO public.cincy_voices_staged_items
+  (id, item_kind, is_drill, leader_id, participant_id, staging_run_id, leader_values, evidence, staged_by)
+VALUES
+  ('57a90000-0000-4000-8000-000000000021', 'profile', false, '1ead0000-0000-4000-8000-000000000003',
+   '9a470000-0000-4000-8000-000000000003', 'localtest-stage-2026-01',
+   '{"visibility": "public", "name": "Sample New-One", "role": "Fractional New Officer",
+     "company": "Example Co Three",
+     "bio_summary": "Made-up leader for local testing. New in 2026, with a headshot and three solo clips. This person does not exist.",
+     "expertise_tags": ["sample", "testing"],
+     "hero_quote": "A made-up lead quote for the first new leader of 2026.",
+     "hero_segment_id": null, "micro_clip_url": null,
+     "website_url": "https://example.com/sample-new-one", "linkedin_url": "https://example.com/in/sample-new-one",
+     "downloads_enabled": false, "headshot_drive_folder_id": null}'::jsonb,
+   '{"synthetic": true, "seed": "tests/local-stack/seed.sql"}'::jsonb, 'local stack seed'),
+  ('57a90000-0000-4000-8000-000000000022', 'profile', false, '1ead0000-0000-4000-8000-000000000004',
+   '9a470000-0000-4000-8000-000000000004', 'localtest-stage-2026-01',
+   '{"visibility": "public", "name": "Sample New-Two", "role": "Fractional Group Advisor",
+     "company": "Example Co Four",
+     "bio_summary": "Made-up leader for local testing. New in 2026, with a headshot and one group clip. This person does not exist.",
+     "expertise_tags": ["sample", "testing"],
+     "hero_quote": "A made-up lead quote for the second new leader of 2026.",
+     "hero_segment_id": null, "micro_clip_url": null,
+     "website_url": "https://example.com/sample-new-two", "linkedin_url": "https://example.com/in/sample-new-two",
+     "downloads_enabled": false, "headshot_drive_folder_id": null}'::jsonb,
+   '{"synthetic": true, "seed": "tests/local-stack/seed.sql"}'::jsonb, 'local stack seed');
 
--- 4. The headshot paths, taken from the ledger rows that cover them.
-UPDATE public.cincy_voices_leaders l
-   SET headshot_path = g.headshot_path
-  FROM public.cincy_voices_publication_ledger g
- WHERE g.item_kind = 'headshot' AND g.takedown_at IS NULL AND g.leader_id = l.id;
+\if :seed_publish
+-- 4. The go-live record: a made-up yes that lists every staged item with its fingerprint.
+INSERT INTO public.cincy_voices_go_lives (id, is_drill, approved_by, approved_words, approved_at, items, recorded_by)
+SELECT '601e0000-0000-4000-8000-000000000001', false, 'Sample Approver',
+       'Made-up go-live yes for local testing.', now(),
+       jsonb_agg(jsonb_build_object('staged_item_id', s.id, 'content_sha256', s.content_sha256) ORDER BY s.id),
+       'local stack seed'
+  FROM public.cincy_voices_staged_items s;
+
+-- 5. Publish it: everything in one go, through the same function a real go-live uses.
+DO $publish$
+DECLARE v jsonb;
+BEGIN
+  v := public.cincy_voices_go_live_publish('601e0000-0000-4000-8000-000000000001', 'local stack seed');
+  IF v IS DISTINCT FROM
+     '{"go_live_id": "601e0000-0000-4000-8000-000000000001", "profiles": 2, "headshots": 2, "clips": 7}'::jsonb THEN
+    RAISE EXCEPTION 'seed.sql: the go-live published %, not the full seed', v;
+  END IF;
+END
+$publish$;
+\endif
 
 \endif
 
@@ -376,34 +412,40 @@ BEGIN
 END
 $check$;
 
-\if :seed_2026
 DO $check$
-DECLARE n bigint;
+DECLARE
+  v_mode text := current_setting('cv_seed.mode');
+  v_got  jsonb;
+  v_want jsonb;
 BEGIN
-  SELECT count(*) INTO n FROM public.cincy_voices_leaders WHERE visibility = 'public';
-  IF n <> 4 THEN RAISE EXCEPTION 'seed.sql expected 4 public leaders in the full seed, got %', n; END IF;
-  SELECT count(*) INTO n FROM public.cincy_voices_publication_ledger;
-  IF n <> 9 THEN RAISE EXCEPTION 'seed.sql expected 9 ledger rows in the full seed, got %', n; END IF;
-  SELECT count(*) INTO n FROM public.cincy_voices_public_clips;
-  IF n <> 7 THEN RAISE EXCEPTION 'seed.sql expected 7 public clips in the full seed, got %', n; END IF;
-  SELECT count(*) INTO n FROM public.cincy_voices_leaders WHERE headshot_path IS NOT NULL;
-  IF n <> 2 THEN RAISE EXCEPTION 'seed.sql expected 2 headshot paths in the full seed, got %', n; END IF;
+  SELECT jsonb_build_object(
+    'public_leaders', (SELECT count(*) FROM public.cincy_voices_leaders WHERE visibility = 'public'),
+    'ledger_rows',    (SELECT count(*) FROM public.cincy_voices_publication_ledger),
+    'public_clips',   (SELECT count(*) FROM public.cincy_voices_public_clips),
+    'headshot_paths', (SELECT count(*) FROM public.cincy_voices_leaders WHERE headshot_path IS NOT NULL),
+    'staged',         (SELECT count(*) FROM public.cincy_voices_staged_items WHERE status = 'staged'),
+    'published',      (SELECT count(*) FROM public.cincy_voices_staged_items WHERE status = 'published'),
+    'go_lives',       (SELECT count(*) FROM public.cincy_voices_go_lives))
+    INTO v_got;
+  v_want := CASE v_mode
+    WHEN '1' THEN
+      '{"public_leaders": 4, "ledger_rows": 9, "public_clips": 7, "headshot_paths": 2, "staged": 0, "published": 11, "go_lives": 1}'
+    WHEN 'staged' THEN
+      '{"public_leaders": 2, "ledger_rows": 0, "public_clips": 0, "headshot_paths": 0, "staged": 11, "published": 0, "go_lives": 0}'
+    ELSE
+      '{"public_leaders": 2, "ledger_rows": 0, "public_clips": 0, "headshot_paths": 0, "staged": 0, "published": 0, "go_lives": 0}'
+  END::jsonb;
+  IF v_got IS DISTINCT FROM v_want THEN
+    RAISE EXCEPTION 'seed.sql with seed_2026=% expected %, got %', v_mode, v_want, v_got;
+  END IF;
+  -- Until a go-live, the two new leaders hold only what the real 2026 rows hold.
+  IF v_mode <> '1' AND EXISTS (
+       SELECT 1 FROM public.cincy_voices_leaders
+        WHERE slug IN ('sample-new-one', 'sample-new-two')
+          AND (visibility <> 'private' OR role IS NOT NULL OR hero_quote IS NOT NULL)) THEN
+    RAISE EXCEPTION 'seed.sql: a new leader row changed before a go-live';
+  END IF;
 END
 $check$;
-\else
-DO $check$
-DECLARE n bigint;
-BEGIN
-  SELECT count(*) INTO n FROM public.cincy_voices_leaders WHERE visibility = 'public';
-  IF n <> 2 THEN RAISE EXCEPTION 'seed.sql expected 2 public leaders without the 2026 content, got %', n; END IF;
-  SELECT count(*) INTO n FROM public.cincy_voices_publication_ledger;
-  IF n <> 0 THEN RAISE EXCEPTION 'seed.sql expected an empty ledger without the 2026 content, got %', n; END IF;
-  SELECT count(*) INTO n FROM public.cincy_voices_public_clips;
-  IF n <> 0 THEN RAISE EXCEPTION 'seed.sql expected no public clips without the 2026 content, got %', n; END IF;
-  SELECT count(*) INTO n FROM public.cincy_voices_leaders WHERE headshot_path IS NOT NULL;
-  IF n <> 0 THEN RAISE EXCEPTION 'seed.sql expected no headshot paths without the 2026 content, got %', n; END IF;
-END
-$check$;
-\endif
 
 COMMIT;

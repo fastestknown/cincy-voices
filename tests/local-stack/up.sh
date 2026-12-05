@@ -2,8 +2,12 @@
 # Builds the disposable local data layer for the public site's access tests, filled with made-up
 # data, and leaves it running.
 #
-#   bash tests/local-stack/up.sh                 the full seed: the 2026 class is public
-#   SEED_2026=0 bash tests/local-stack/up.sh     the same data with no 2026 content at all
+#   bash tests/local-stack/up.sh                      the full seed: the 2026 class is public
+#   SEED_2026=staged bash tests/local-stack/up.sh     the 2026 class is staged, nothing public yet
+#   SEED_2026=0 bash tests/local-stack/up.sh          the same data with no 2026 content at all
+#
+# Every run also makes a fresh preview secret for this stack. Only its SHA-256 goes into the
+# database; the secret itself goes only into the env file below, for dev.sh and the checks.
 #
 # Running it again: every run throws this stack's database away (supabase stop --no-backup) and
 # builds it again from scratch, so a second run ends in the same state as the first and nothing
@@ -18,7 +22,8 @@
 #     and the start is watched: if the CLI ever begins pulling, it is interrupted. The CLI is
 #     also given a dead HTTPS proxy (see sb below), so nothing it might try on the internet
 #     leaves this machine.
-#   * Never prints a key. The keys go only into tests/local-stack/.env.localstack.local.
+#   * Never prints a key or the preview secret. They go only into
+#     tests/local-stack/.env.localstack.local.
 set -uo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -74,15 +79,15 @@ sb() {
 }
 
 # ── Before touching anything ─────────────────────────────────────────────────
-for c in docker supabase psql curl base64 shasum sed; do
+for c in docker supabase psql curl base64 shasum sed od tr head; do
   command -v "$c" >/dev/null 2>&1 || fail "$c is not installed"
 done
 docker info >/dev/null 2>&1 || fail "the Docker daemon is not reachable"
 grep -q "^project_id = \"$PROJECT_ID\"\$" "$CONFIG" \
   || fail "$CONFIG does not say project_id = \"$PROJECT_ID\"; refusing to touch any other stack"
 case "$SEED_2026" in
-  0|1) ;;
-  *) fail "SEED_2026 must be 0 or 1 (got '$SEED_2026')" ;;
+  0|staged|1) ;;
+  *) fail "SEED_2026 must be 0, staged or 1 (got '$SEED_2026')" ;;
 esac
 for img in "public.ecr.aws/supabase/postgres:$PG_TAG" "public.ecr.aws/supabase/postgrest:$REST_TAG" \
            "public.ecr.aws/supabase/storage-api:$STORAGE_TAG" "public.ecr.aws/supabase/kong:$KONG_TAG"; do
@@ -179,6 +184,7 @@ wait_for_200() { # <label> <path> <key>
 say "asking the REST service to reload its schema"
 psql "$DB_URL" -X -q -v ON_ERROR_STOP=1 -c "NOTIFY pgrst, 'reload schema'" || fail "could not send the schema reload"
 wait_for_200 "the public clips table" "/rest/v1/cincy_voices_public_clips?select=id&limit=1" "$SERVICE_KEY"
+wait_for_200 "the staged items table" "/rest/v1/cincy_voices_staged_items?select=id&limit=1" "$SERVICE_KEY"
 wait_for_200 "the headshot_path column" "/rest/v1/cincy_voices_leaders?select=id,headshot_path&limit=1" "$ANON_KEY"
 wait_for_200 "the headshot bucket" "/storage/v1/bucket/$BUCKET" "$SERVICE_KEY"
 
@@ -224,8 +230,13 @@ base64 -d <"$tmp/placeholder.b64" >"$tmp/placeholder.jpg" 2>/dev/null \
 [ "$(shasum -a 256 "$tmp/placeholder.jpg" | cut -d' ' -f1)" = "$JPEG_SHA256" ] \
   || fail "the embedded placeholder JPEG did not decode to the expected bytes"
 
+# A staged headshot's file exists from staging on, as in the real pipeline, so both the live
+# paths and the staged ones get a file.
 paths="$(psql "$DB_URL" -X -q -At -v ON_ERROR_STOP=1 \
-  -c "select headshot_path from public.cincy_voices_leaders where headshot_path is not null order by headshot_path")" \
+  -c "select headshot_path from public.cincy_voices_leaders where headshot_path is not null
+      union
+      select headshot_path from public.cincy_voices_staged_items where item_kind = 'headshot' and status = 'staged'
+      order by 1")" \
   || fail "could not read the headshot paths"
 uploaded=0
 for path in $paths; do
@@ -238,6 +249,15 @@ for path in $paths; do
 done
 say "uploaded $uploaded placeholder headshot file(s) into $BUCKET"
 
+# ── A preview secret for this stack only ─────────────────────────────────────
+PREVIEW_SECRET="$(head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n')"
+printf '%s' "$PREVIEW_SECRET" | grep -qE '^[0-9a-f]{64}$' || fail "could not make a preview secret"
+PREVIEW_SHA256="$(printf '%s' "$PREVIEW_SECRET" | shasum -a 256 | cut -d' ' -f1)"
+psql "$DB_URL" -X -q -v ON_ERROR_STOP=1 -v sha="$PREVIEW_SHA256" <<'SQL' >/dev/null || fail "could not store the preview secret's SHA-256"
+INSERT INTO public.cincy_voices_preview_access (id, secret_sha256, set_by)
+VALUES (true, :'sha', 'tests/local-stack/up.sh');
+SQL
+
 # ── Hand the values to the other scripts ─────────────────────────────────────
 (
   umask 077
@@ -247,6 +267,7 @@ say "uploaded $uploaded placeholder headshot file(s) into $BUCKET"
     echo "NEXT_PUBLIC_SUPABASE_URL=$API_URL"
     echo "NEXT_PUBLIC_SUPABASE_ANON_KEY=$ANON_KEY"
     echo "LOCALSTACK_SERVICE_ROLE_KEY=$SERVICE_KEY"
+    echo "STAGED_PREVIEW_SECRET=$PREVIEW_SECRET"
   } >"$ENV_FILE"
 ) || fail "could not write $ENV_FILE"
 say "wrote $ENV_FILE"
@@ -255,11 +276,12 @@ counts="$(psql "$DB_URL" -X -q -At -F ' ' -c "select
   (select count(*) from public.cincy_voices_leaders where visibility = 'public'),
   (select count(*) from public.cincy_voices_leaders),
   (select count(*) from public.cincy_voices_public_clips),
-  (select count(*) from public.cincy_voices_publication_ledger)")" || fail "could not count the seeded rows"
+  (select count(*) from public.cincy_voices_publication_ledger),
+  (select count(*) from public.cincy_voices_staged_items where status = 'staged')")" || fail "could not count the seeded rows"
 set -- $counts
-if [ "$SEED_2026" = 1 ]; then
-  say "full seed: $1 of $2 leaders public, $3 public clip rows, $4 ledger rows"
-else
-  say "SEED_2026=0: $1 of $2 leaders public, $3 public clip rows, $4 ledger rows (no 2026 content)"
-fi
+case "$SEED_2026" in
+  1) say "full seed: $1 of $2 leaders public, $3 public clip rows, $4 ledger rows, $5 items still staged" ;;
+  staged) say "SEED_2026=staged: $1 of $2 leaders public, $3 public clip rows, $4 ledger rows, $5 items staged" ;;
+  *) say "SEED_2026=0: $1 of $2 leaders public, $3 public clip rows, $4 ledger rows, $5 items staged (no 2026 content)" ;;
+esac
 echo "local stack ready"
