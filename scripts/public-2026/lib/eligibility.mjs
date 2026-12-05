@@ -676,6 +676,14 @@ function activeVersions(clip) {
   return active;
 }
 
+// The feedback that counts now: the notes left on a version that is active for its format, this
+// clip's or one of its other shapes'. Notes on earlier versions are only counted in a warning. The
+// review packet shows exactly these rows, and Ford's "feedback read" tick covers exactly them.
+export function feedbackOnActiveVersions(clip) {
+  const active = activeVersions(clip);
+  return clip.feedback.filter((row) => active.get(row.format_id) === row.review_version);
+}
+
 // An edit request is closed when it was acknowledged or superseded, or when its result is the
 // version that is active now. Every other state is open, including ones this code has never seen.
 function openEditRequests(clip, active) {
@@ -841,7 +849,7 @@ function clipItem(ctx, clip) {
     reasons.add('open_edit_request', `Still open: ${list}.`);
   }
 
-  const activeFeedback = clip.feedback.filter((row) => active.get(row.format_id) === row.review_version);
+  const activeFeedback = feedbackOnActiveVersions(clip);
   const feedbackSha = feedbackFingerprint(activeFeedback);
   if (clip.feedback.length > activeFeedback.length) {
     warnings.add('earlier_feedback', `${clip.feedback.length - activeFeedback.length} note${clip.feedback.length - activeFeedback.length === 1 ? '' : 's'} on an earlier version.`);

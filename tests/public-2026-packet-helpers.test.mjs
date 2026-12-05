@@ -1391,6 +1391,90 @@ test('a person may propose at most six clips', () => {
   assertRefusedWith(crowd(2), `people.${PERSON_D}.clips: must have between 3 and 6 clips`);
 });
 
+// --- clips the owner can swap in ------------------------------------------
+
+const alternateA = (change = {}) => file => {
+  personA(file).alternates = [{ format_id: 'fmt-a4', title: 'A second shop', topic_id: TOPIC_ONE, ...change }];
+};
+
+test('alternates are optional, and may list a person\'s other clips for a swap', () => {
+  assertAccepted(() => {});
+  assertAccepted(alternateA());
+  assertAccepted(file => { personA(file).alternates = []; });
+});
+
+test('an alternate gets the same checks as a proposed clip', () => {
+  assertRefusedWith(alternateA({ title: 'x'.repeat(91) }), `${A_PATH}.alternates[0].title: too long`);
+  assertRefusedWith(alternateA({ title: 'Em \u{2014} dash' }), `${A_PATH}.alternates[0].title: has an em or en dash`);
+  assertRefusedWith(alternateA({ topic_id: 'b0000000-0000-4000-8000-0000000000ff' }), `${A_PATH}.alternates[0].topic_id: not null or a known topic`);
+  assertRefusedWith(alternateA({ extra: 1 }), `${A_PATH}.alternates[0].extra: unknown key`);
+  assertRefusedWith(alternateA({ format_id: 'fmt-a1' }), `${A_PATH}.alternates[0].format_id: already used at ${A_PATH}.clips[0].format_id`);
+  assertRefusedWith(
+    alternateA({ format_id: 'fmt-b1' }),
+    `${A_PATH}.alternates[0].format_id: not one of this person's clips`,
+    `${B_PATH}.clips[0].format_id: already used at ${A_PATH}.alternates[0].format_id`,
+  );
+  assertRefusedWith((file, context) => {
+    alternateA()(file);
+    delete context.transcripts['fmt-a4'];
+  }, `${A_PATH}.alternates[0].format_id: the clip has no transcript`);
+  const missing = check(file => {
+    alternateA()(file);
+    delete personA(file).alternates[0].title;
+  });
+  assert.deepEqual(missing.errors, [`${A_PATH}.alternates[0].title: missing`]);
+});
+
+test('alternates must be a list of objects', () => {
+  for (const bad of [{}, null, 'fmt-a4', 4]) {
+    assertRefusedWith(file => { personA(file).alternates = bad; }, `${A_PATH}.alternates: not a list`);
+  }
+  assertRefusedWith(file => { personA(file).alternates = ['fmt-a4']; }, `${A_PATH}.alternates[0]: not an object`);
+});
+
+test('alternates do not count toward the clips proposed, and have no limit of their own', () => {
+  assertRefusedWith(file => {
+    const moved = personA(file).clips.pop();
+    personA(file).alternates = [moved, { format_id: 'fmt-a4', title: 'A second shop', topic_id: null }];
+  }, `${A_PATH}.clips: must have between 3 and 6 clips`);
+  assertAccepted((file, context) => {
+    const clip = index => ({ format_id: `fmt-d${index}`, title: `Clip ${index}`, topic_id: null });
+    for (let index = 1; index <= 9; index += 1) {
+      context.clipOwners[`fmt-d${index}`] = PERSON_D;
+      context.transcripts[`fmt-d${index}`] = `Clip number ${index} says something worth hearing today.`;
+    }
+    context.profiles[PERSON_D] = null;
+    file.people[PERSON_D] = {
+      clips: [1, 2, 3].map(clip),
+      alternates: [4, 5, 6, 7, 8, 9].map(clip),
+      lead_quote: { format_id: 'fmt-d1', text: 'says something worth hearing today' },
+      bio: null,
+    };
+  });
+});
+
+test('an alternate is not a source for the lead quote or the bio', () => {
+  assertRefusedWith(file => {
+    alternateA()(file);
+    personA(file).lead_quote = { format_id: 'fmt-a4', text: 'open a second shop' };
+  }, `${A_PATH}.lead_quote.format_id: not one of this person's proposed clips`);
+  // "Willow Street" is only in the alternate's transcript.
+  assertRefusedWith(file => {
+    alternateA()(file);
+    personA(file).bio = 'Founder of Corner Loaf Bakery, opening a second shop on Willow Street.';
+  }, `${A_PATH}.bio: 2 capitalized words ${NOT_IN_SOURCES}`);
+});
+
+test('a lead quote of null proposes nothing new, and must still be given', () => {
+  assertAccepted(file => { personA(file).lead_quote = null; });
+  assertAccepted(file => {
+    personA(file).lead_quote = null;
+    personB(file).lead_quote = null;
+  });
+  assertRefusedWith(file => { delete personA(file).lead_quote; }, `${A_PATH}.lead_quote: missing`);
+  assertRefusedWith(file => { personA(file).lead_quote = 'none'; }, `${A_PATH}.lead_quote: not an object`);
+});
+
 test('a person with no clips of their own cannot have a lead quote', () => {
   const result = check(file => {
     file.people[PERSON_D] = { clips: [], lead_quote: { format_id: 'fmt-a1', text: 'We started a small bakery' }, bio: null };

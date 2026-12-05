@@ -8,7 +8,8 @@
 //     "people": {
 //       "<participant id>": {
 //         "clips": [ { "format_id": "<text>", "title": "<text>", "topic_id": "<uuid, or null>" } ],
-//         "lead_quote": { "format_id": "<text>", "text": "<text>" },
+//         "alternates": [ { "format_id": "<text>", "title": "<text>", "topic_id": "<uuid, or null>" } ],
+//         "lead_quote": { "format_id": "<text>", "text": "<text>" } or null,
 //         "bio": "<text>" or null
 //       }
 //     }
@@ -17,9 +18,14 @@
 // What the check asks, beyond the shape (unknown keys are errors at every level):
 //   - clips: between min(3, n) and 6 for each person, where n is how many clips that person has.
 //     Each format id appears once in the whole file, belongs to that person, and has a transcript.
+//   - alternates: optional. The person's other clips, each with a title and topic ready, so that
+//     the owner can swap one in from the packet. The same checks as clips, and no count limit.
+//     An alternate is not a source for the lead quote or the bio.
 //   - title: 1 to 90 characters, nothing around it, no line break, no em or en dash.
 //   - topic_id: null, or a topic that exists.
-//   - lead_quote: from one of that person's proposed clips, 4 or more words, at most 280 characters,
+//   - lead_quote: null (nothing new is proposed: a returning leader keeps the one they have; the
+//     packet refuses null for someone new to the site), or from one of that person's proposed
+//     clips, 4 or more words, at most 280 characters,
 //     and word for word in that clip's transcript. Only curly quotes, runs of spaces and the ends
 //     are ignored when comparing. Case and punctuation must match, and the quote must start and end
 //     on a whole word. An apostrophe inside a word (don't) does not end the word.
@@ -104,15 +110,15 @@ function readContext(context, errors) {
 // The checks. Each one looks at a value and its path, and adds to `errors` whatever is wrong.
 // ---------------------------------------------------------------------------------------------
 
-// `value` must be an object with exactly the keys in `names`. Returns false when it is not an
-// object at all.
-function checkKeys(value, names, path, errors) {
+// `value` must be an object with exactly the keys in `names`, plus any of `optional`. Returns
+// false when it is not an object at all.
+function checkKeys(value, names, path, errors, optional = []) {
   if (!isObject(value)) {
     errors.push(`${path === '' ? '(top level)' : path}: not an object`);
     return false;
   }
   for (const key of Object.keys(value)) {
-    if (!names.includes(key)) errors.push(`${child(path, fieldLabel(key))}: unknown key`);
+    if (!names.includes(key) && !optional.includes(key)) errors.push(`${child(path, fieldLabel(key))}: unknown key`);
   }
   for (const name of names) {
     if (!has(value, name)) errors.push(`${child(path, name)}: missing`);
@@ -170,6 +176,15 @@ function checkClips(clips, path, personId, state, errors) {
     if (formatId !== null) proposed.push(formatId);
   });
   return proposed;
+}
+
+// Checks a person's alternates: the same checks as a proposed clip, and any number of them.
+function checkAlternates(alternates, path, personId, state, errors) {
+  if (!Array.isArray(alternates)) {
+    errors.push(`${path}: not a list`);
+    return;
+  }
+  alternates.forEach((clip, index) => checkClip(clip, `${path}[${index}]`, personId, state, errors));
 }
 
 // ---- the lead quote -------------------------------------------------------------------------
@@ -297,9 +312,12 @@ function checkBio(bio, path, source, errors) {
 
 function checkPerson(person, id, path, state, errors) {
   if (!isUuid(id)) errors.push(`${path}: participant id is not a uuid`);
-  if (!checkKeys(person, ['clips', 'lead_quote', 'bio'], path, errors)) return;
+  if (!checkKeys(person, ['clips', 'lead_quote', 'bio'], path, errors, ['alternates'])) return;
   const proposed = has(person, 'clips') ? checkClips(person.clips, child(path, 'clips'), id, state, errors) : [];
-  if (has(person, 'lead_quote')) checkLeadQuote(person.lead_quote, child(path, 'lead_quote'), proposed, state, errors);
+  if (has(person, 'alternates')) checkAlternates(person.alternates, child(path, 'alternates'), id, state, errors);
+  if (has(person, 'lead_quote') && person.lead_quote !== null) {
+    checkLeadQuote(person.lead_quote, child(path, 'lead_quote'), proposed, state, errors);
+  }
   if (has(person, 'bio')) checkBio(person.bio, child(path, 'bio'), bioSource(id, proposed, state.context), errors);
 }
 
