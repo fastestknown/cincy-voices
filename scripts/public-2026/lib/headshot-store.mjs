@@ -217,8 +217,9 @@ export function reencodeHeadshot(source, { sips = SIPS, run = execFileSync, temp
 // The public bucket
 // ---------------------------------------------------------------------------------------------
 
-// Only an https origin, or http on this computer for a local test stack, with nothing else in it.
-function storageOrigin(supabaseUrl) {
+// The storage service's origin, from the project address in the env file: only an https origin,
+// or http on this computer for a local test stack, with nothing else in it.
+export function storageOrigin(supabaseUrl) {
   let url;
   try {
     url = new URL(supabaseUrl);

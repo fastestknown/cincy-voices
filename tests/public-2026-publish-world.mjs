@@ -6,10 +6,12 @@ import { PUBLIC_HEADSHOT_BUCKET } from '../scripts/public-2026/lib/headshot-stor
 import { MUX_API_ORIGIN } from '../scripts/public-2026/lib/mux.mjs';
 import { stagingContent } from '../scripts/public-2026/lib/packet.mjs';
 import { buildStagePlan } from '../scripts/public-2026/lib/stage-plan.mjs';
-import { IMAGE_SHA256, NEWCOMER, NOW, batch } from './public-2026-packet-world.mjs';
+import { IMAGE_SHA256, KEY_ID, NEWCOMER, NOW, SIGNING_KEY, batch } from './public-2026-packet-world.mjs';
 
 export const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
 export const STORAGE_ORIGIN = 'https://sample.supabase.co';
+export const STREAM_ORIGIN = 'https://stream.mux.com';
+export const SITE_ORIGIN = 'https://voices.sample.test';
 
 // ---------------------------------------------------------------------------------------------
 // JPEG files, built from their segments
@@ -209,16 +211,30 @@ export function applyGoLive(snapshot, goLive, { publishedAt, newId = counter('1e
 // The video host and the public bucket, answering from memory
 // ---------------------------------------------------------------------------------------------
 
+// A signed link's token is good when the sample signing key made it, for this video.
+function goodToken(token, playbackId) {
+  const parts = typeof token === 'string' ? token.split('.') : [];
+  if (parts.length !== 3) return false;
+  const signed = crypto.verify('sha256', Buffer.from(`${parts[0]}.${parts[1]}`), crypto.createPublicKey(SIGNING_KEY), Buffer.from(parts[2], 'base64url'));
+  const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  return signed && payload.sub === playbackId && payload.aud === 'v' && payload.kid === KEY_ID;
+}
+
 // assets: { [asset id]: { status, playback_ids: [{ id, policy }] } }. `hosts.trouble(call)` may
 // answer 'fail' (no answer, nothing done) or 'lost' (done, but the answer never arrives).
+// The video host's stream addresses play what the assets hold: a public ID as it is, a signed one
+// with a good token. The public bucket serves its files. `hosts.site` holds the site's pages, by
+// path: { status, html }; a path it does not hold answers 404.
 export function fakeHosts(assets = {}) {
   const hosts = {
     assets: structuredClone(assets),
     files: new Map(),
+    site: new Map(),
     calls: [],
     trouble: () => null,
     made: 0,
   };
+  const text = (status, body) => new Response(body, { status, headers: { 'Content-Type': 'text/plain' } });
   const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
   async function answer(url, init) {
     const method = init.method ?? 'GET';
@@ -257,13 +273,31 @@ export function fakeHosts(assets = {}) {
       if (method === 'POST' && url.pathname === `/storage/v1/object/list/${PUBLIC_HEADSHOT_BUCKET}`) {
         return json(200, [...hosts.files.keys()].sort().map((name) => ({ name })));
       }
+      const publicPrefix = `/storage/v1/object/public/${PUBLIC_HEADSHOT_BUCKET}/`;
+      if (method === 'GET' && url.pathname.startsWith(publicPrefix)) {
+        const name = url.pathname.slice(publicPrefix.length);
+        // The storage service answers 400 for a file that is not there.
+        return hosts.files.has(name) ? new Response(hosts.files.get(name), { status: 200, headers: { 'Content-Type': 'image/jpeg' } }) : json(400, { error: 'not_found' });
+      }
       return json(400, { error: 'unexpected' });
+    }
+    if (url.origin === STREAM_ORIGIN) {
+      const id = /^\/([A-Za-z0-9]+)\.m3u8$/.exec(url.pathname)?.[1];
+      const entry = Object.values(hosts.assets).flatMap((asset) => asset.playback_ids).find((playback) => playback.id === id);
+      if (!entry) return text(404, 'not found');
+      if (entry.policy === 'public') return text(200, '#EXTM3U');
+      return goodToken(url.searchParams.get('token'), id) ? text(200, '#EXTM3U') : text(403, 'forbidden');
+    }
+    if (url.origin === SITE_ORIGIN) {
+      const page = hosts.site.get(url.pathname);
+      return page ? new Response(page.html, { status: page.status, headers: { 'Content-Type': 'text/html' } }) : text(404, 'not found');
     }
     throw new Error(`no such host: ${url.origin}`);
   }
+  const hostName = { [MUX_API_ORIGIN]: 'mux', [STORAGE_ORIGIN]: 'storage', [STREAM_ORIGIN]: 'stream', [SITE_ORIGIN]: 'site' };
   hosts.fetchImpl = async (address, init = {}) => {
     const url = new URL(address);
-    const call = `${init.method ?? 'GET'} ${url.origin === MUX_API_ORIGIN ? 'mux' : 'storage'} ${decodeURIComponent(url.pathname)}`;
+    const call = `${init.method ?? 'GET'} ${hostName[url.origin] ?? url.origin} ${decodeURIComponent(url.pathname)}`;
     hosts.calls.push(call);
     const trouble = hosts.trouble(call);
     if (trouble === 'fail') throw new TypeError('fetch failed');

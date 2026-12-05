@@ -22,13 +22,21 @@
 //   takedown-plan  --batch <id> (--person <id> | --clip <format id> | --headshot <id>) --reason <text> --by <name>
 //   prepare        --batch <id> --op <operation> --proof <dry run error text> [--env-file <file>]
 //   confirm        --batch <id> --op <operation> --read-back <hex> [--env-file <file>]
+//   verify         --batch <id> --op <operation> --site <site address> --env-file <file>
+//   audit          --batch <id> --env-file <file>
+//   preview-link   --batch <id> --site <site address> --env-file <file with STAGED_PREVIEW_SECRET> [--days <1-14>]
 //
 // Staging goes one person at a time (stage-prepare, run the write, stage-confirm). The go-live,
-// a withdrawal and a takedown are one write each (prepare, run the write, confirm).
+// a withdrawal and a takedown are one write each (prepare, run the write, confirm). After each
+// confirm: redeploy the site, then verify, which asks the site as a visitor would (lib/verify.mjs).
+// audit changes nothing; it reads a fresh snapshot, the video host and the public bucket.
+// scripts/public-2026/README.md is the runbook.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
   ET_DATE,
+  MUX_KEY_ID,
+  MUX_PRIVATE_KEY,
   MUX_TOKEN_ID,
   MUX_TOKEN_SECRET,
   SERVICE_KEY,
@@ -50,12 +58,14 @@ import {
 import { PUBLISH_MAX_SNAPSHOT_AGE_MS } from './eligibility.mjs';
 import { readEnvFile } from './env-file.mjs';
 import { GO_LIVE_PLAN_KIND, buildGoLive, checkGoLivePlan, goLiveBrief, goLiveSql } from './go-live-plan.mjs';
-import { reencodeHeadshot, storageClient } from './headshot-store.mjs';
+import { reencodeHeadshot, storageClient, storageOrigin } from './headshot-store.mjs';
 import { isUuid } from './inputs.mjs';
 import { appendJournal, lastEntry, newAttemptId, objectsOf, readJournal } from './journal.mjs';
 import { assetProblems, muxClient } from './mux.mjs';
 import { stagingContent } from './packet.mjs';
 import { batchDir, readPrivateFile, resolveInBatch, writePrivateFile } from './paths.mjs';
+import { decodeSigningKey, previewLinks } from './preview-links.mjs';
+import { signPreviewLink } from '../../../lib/preview-token.ts';
 import { captureLabel, sha256Hex } from './snapshot.mjs';
 import { isReadBack, readDryRunProof } from './sql.mjs';
 import {
@@ -74,11 +84,17 @@ import {
   withdrawalSql,
 } from './stage-plan.mjs';
 import { TAKEDOWN_PLAN_KIND, buildTakedown, checkTakedownPlan, takedownObjects, takedownSql } from './takedown-plan.mjs';
+import { auditAssetIds, auditFindings, auditReport, resultLine, runChecks, siteOrigin, verifyChecks } from './verify.mjs';
 
 // A staging run goes one person at a time; after an hour its snapshot is too old to trust.
 const STAGE_PLAN_MAX_AGE_MS = 60 * 60 * 1000;
 // A go-live, withdrawal or takedown is written within the snapshot's own limit.
 const OP_PLAN_MAX_AGE_MS = PUBLISH_MAX_SNAPSHOT_AGE_MS;
+// verify signs its links to the private videos for this long.
+const VERIFY_LINK_SECONDS = 10 * 60;
+// The site's setting that signs the owner's preview links.
+const PREVIEW_SECRET = 'STAGED_PREVIEW_SECRET';
+const DAY_MS = 24 * 60 * 60 * 1000;
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const OP_ID = new RegExp(`^(go-live|withdraw|takedown)-${UUID}$`);
 const OP_KINDS = { 'go-live': GO_LIVE_PLAN_KIND, withdraw: WITHDRAWAL_KIND, takedown: TAKEDOWN_PLAN_KIND };
@@ -632,6 +648,92 @@ async function confirmCommand(argv, opts) {
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Checking: verify and audit
+// ---------------------------------------------------------------------------------------------
+
+// The snapshot an operation was planned from, found by its hash among the batch's snapshots.
+function opSnapshot(batch, plan, opts) {
+  const dir = batchDir(batch, opts);
+  const names = fs.readdirSync(dir).filter((name) => /^snapshot-\d{8}T\d{6}Z\.json$/.test(name)).sort().reverse();
+  for (const name of names) {
+    const text = readPrivateFile(batch, name, opts).toString('utf8');
+    if (sha256Hex(text) === plan.snapshot?.sha256) return JSON.parse(text);
+  }
+  throw new Error(`the snapshot this operation was planned from is no longer in ${dir}`);
+}
+
+const timeLabel = (now) => now.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+
+async function verifyCommand(argv, opts) {
+  const args = parseArgs(argv, { values: ['batch', 'op', 'site', 'env-file'] });
+  const batch = need(args, 'batch');
+  const op = need(args, 'op');
+  const site = siteOrigin(need(args, 'site'));
+  const { kind, plan } = readOp(batch, op, opts);
+  if (!lastEntry(journal(batch, op, opts).entries(), 'written')) throw new Error(`${op} is not confirmed yet. Run verify after confirm.`);
+  const snapshot = opSnapshot(batch, plan, opts);
+  const env = readEnvFile(need(args, 'env-file'), [SUPABASE_URL, MUX_KEY_ID, MUX_PRIVATE_KEY]);
+  const privateKey = decodeSigningKey(env[MUX_PRIVATE_KEY]);
+  const now = clockNow(opts);
+  const { checks, notes } = verifyChecks({ kind, plan, snapshot, site, storageOrigin: storageOrigin(env[SUPABASE_URL]) });
+  const results = await runChecks(checks, {
+    fetchImpl: fetchOf(opts),
+    sign: (playbackId) => previewLinks({ playbackId, keyId: env[MUX_KEY_ID], privateKey, now, ttlSeconds: VERIFY_LINK_SECONDS }).stream,
+  });
+  const lines = [...results.map(resultLine), ...notes.map((note) => `note      ${note}`)];
+  const failed = results.filter((result) => result.outcome === 'fail').length;
+  const open = results.filter((result) => result.outcome === 'unchecked').length;
+  const summary = `verify ${op} on ${site}: ${results.length - failed - open} ok, ${failed} failed, ${open} not checked`;
+  const file = writePrivateFile(batch, `${folder(op)}/verify-${timeLabel(now)}.txt`, `${summary}\n${lines.join('\n')}\n`, opts);
+  for (const line of lines) console.log(line);
+  console.log(summary);
+  if (failed > 0) {
+    throw new Error(`${plural(failed, 'check')} failed (saved in ${file}). Pages can be cached for up to an hour: redeploy, then run verify again. If it still fails, look at the page itself.`);
+  }
+  if (open > 0) throw new Error(`${plural(open, 'check')} got no clear answer (saved in ${file}). Run verify again.`);
+}
+
+async function auditCommand(argv, opts) {
+  const args = parseArgs(argv, { values: ['batch', 'env-file'] });
+  const batch = need(args, 'batch');
+  const files = { snapshot: loadSnapshot(batch, opts), inputs: loadInputs(opts) };
+  const snapshot = files.snapshot.doc;
+  const now = clockNow(opts);
+  requireFreshSnapshot(snapshot, now);
+  const evaluation = judge(files, now);
+  const api = clients(need(args, 'env-file'), opts);
+  const assets = {};
+  for (const assetId of auditAssetIds(snapshot)) assets[assetId] = await api.mux.getAsset(assetId);
+  const result = auditFindings({ snapshot, evaluation, assets, files: await api.storage.list() });
+  const report = auditReport(result, { capturedAt: snapshot.captured_at, auditedAt: now.toISOString() });
+  const file = writePrivateFile(batch, `audit-${captureLabel(snapshot)}.md`, report, opts);
+  for (const finding of result.findings) console.log(`${finding.what}: ${finding.detail}`);
+  console.log(`audit: ${plural(result.findings.length, 'finding')}, saved in ${file}. Nothing was changed.`);
+  if (result.findings.length > 0) {
+    throw new Error(`the audit found ${plural(result.findings.length, 'problem')}. Each one is for the owner to decide: a takedown, a withdrawal, or a fix by hand (see the runbook).`);
+  }
+}
+
+// The owner's private preview link (decision 37): the site's /api/preview address with an expiry
+// and a signature made with the site's STAGED_PREVIEW_SECRET, read from a local env file. Whoever
+// holds the link sees what is staged until it expires (at most 14 days) or the setting changes,
+// so it is saved to a private file in the batch folder and never printed.
+async function previewLinkCommand(argv, opts) {
+  const args = parseArgs(argv, { values: ['batch', 'site', 'env-file', 'days'] });
+  const batch = need(args, 'batch');
+  const site = siteOrigin(need(args, 'site'));
+  if (args.days !== undefined && !/^(?:[1-9]|1[0-4])$/.test(args.days)) throw new UsageError('--days is a whole number from 1 to 14');
+  const days = args.days === undefined ? 3 : Number(args.days);
+  const secret = readEnvFile(need(args, 'env-file'), [PREVIEW_SECRET])[PREVIEW_SECRET];
+  const now = clockNow(opts);
+  const { exp, sig } = await signPreviewLink(secret, now.getTime() + days * DAY_MS, now.getTime());
+  const file = writePrivateFile(batch, `preview-link-${timeLabel(now)}.txt`, `${site}/api/preview?${new URLSearchParams({ exp, sig })}\n`, opts);
+  console.log(`preview link saved in ${file}; it works until ${new Date(Number(exp)).toISOString()}`);
+  console.log(`  for the owner only: whoever holds it sees what is staged. Changing ${PREVIEW_SECRET} on the site ends it.`);
+  console.log('  after each deploy of the site, open it again.');
+}
+
 export const PUBLISH_COMMANDS = {
   'stage-plan': stagePlanCommand,
   'stage-prepare': stagePrepareCommand,
@@ -643,6 +745,9 @@ export const PUBLISH_COMMANDS = {
   'takedown-plan': takedownPlanCommand,
   prepare: prepareCommand,
   confirm: confirmCommand,
+  verify: verifyCommand,
+  audit: auditCommand,
+  'preview-link': previewLinkCommand,
 };
 
 // For the runbook and tests: where an operation's files are.

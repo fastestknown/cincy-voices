@@ -5,99 +5,30 @@
 // against the real migration in tests/public-2026-publish-db.mjs.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { main } from '../scripts/public-2026/cli.mjs';
 import { goLiveSql } from '../scripts/public-2026/lib/go-live-plan.mjs';
-import { readJournal, objectsOf } from '../scripts/public-2026/lib/journal.mjs';
-import { captureLabel } from '../scripts/public-2026/lib/snapshot.mjs';
-import { EMPTY_READ_BACK, sha256Hex } from '../scripts/public-2026/lib/sql.mjs';
-import { stageDryRunSql, stageWriteSql, withdrawalSql } from '../scripts/public-2026/lib/stage-plan.mjs';
+import { EMPTY_READ_BACK } from '../scripts/public-2026/lib/sql.mjs';
+import { withdrawalSql } from '../scripts/public-2026/lib/stage-plan.mjs';
 import { takedownSql } from '../scripts/public-2026/lib/takedown-plan.mjs';
+import { verifyPreviewLink } from '../lib/preview-token.ts';
+import { N3, NEWCOMER, NOW, RETURNING, RG } from './public-2026-packet-world.mjs';
 import {
-  IMAGE_BYTES,
-  N3,
-  NEWCOMER,
-  NOW,
-  RETURNING,
-  RG,
-  baseInputs,
-  baseProposals,
-  baseSnapshot,
-  headshotsFor,
-  transcriptsFor,
-} from './public-2026-packet-world.mjs';
-import { CLEAN_JPEG, NONCE, STORAGE_ORIGIN, applyGoLive, counter, fakeHosts, later, sampleAssets, sha256, stagedRows } from './public-2026-publish-world.mjs';
-
-const BATCH = 'pilot';
-const RUN = 'cv-stage-2026-12-01-pilot-001';
-const STAGED_AT = '2026-12-01T12:10:00Z';
-const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
-
-function saveSnapshot(dir, snapshot) {
-  const text = JSON.stringify(snapshot);
-  const label = captureLabel(snapshot);
-  fs.writeFileSync(path.join(dir, `snapshot-${label}.json`), text);
-  fs.writeFileSync(path.join(dir, `snapshot-${label}.stamp.json`), JSON.stringify({ snapshot_sha256: sha256Hex(text) }));
-}
-
-// A temporary output folder laid out as the earlier commands leave it, an env file with made-up
-// keys, and the fake hosts.
-function setup() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cv-publish-cli-'));
-  const dir = path.join(root, BATCH);
-  fs.mkdirSync(path.join(dir, 'assets', 'headshots'), { recursive: true, mode: 0o700 });
-  const snapshot = baseSnapshot();
-  saveSnapshot(dir, snapshot);
-  fs.writeFileSync(path.join(root, 'inputs.json'), JSON.stringify(baseInputs()));
-  fs.writeFileSync(path.join(dir, 'proposals.json'), JSON.stringify(baseProposals()));
-  fs.writeFileSync(path.join(dir, 'assets', 'transcripts.json'), JSON.stringify(transcriptsFor(snapshot)));
-  const image = `assets/headshots/${NEWCOMER}.jpg`;
-  fs.writeFileSync(path.join(dir, image), IMAGE_BYTES);
-  fs.writeFileSync(path.join(dir, 'assets', 'headshots.json'), JSON.stringify({ [NEWCOMER]: { ...headshotsFor(snapshot)[NEWCOMER], image } }));
-  const envFile = path.join(root, 'portal.env');
-  fs.writeFileSync(envFile, [
-    'MUX_TOKEN_ID=sampletokenid', 'MUX_TOKEN_SECRET=sampletokensecret',
-    `NEXT_PUBLIC_SUPABASE_URL=${STORAGE_ORIGIN}`, 'SUPABASE_SERVICE_ROLE_KEY=sample-service-key', '',
-  ].join('\n'));
-  const hosts = fakeHosts(sampleAssets(snapshot));
-  const reencode = (source) => ({
-    bytes: CLEAN_JPEG, sha256: sha256(CLEAN_JPEG), width: 1280, height: 1600, quality: 82,
-    source_sha256: sha256(fs.readFileSync(source)), source_had_location: false,
-  });
-  const opts = { env: { CV_PUBLIC_2026_OUTPUT_ROOT: root }, fetchImpl: hosts.fetchImpl, now: NOW, newId: counter(), newNonce: () => NONCE, reencode };
-  const publish = (op) => path.join(dir, 'publish', op);
-  return { root, dir, snapshot, envFile, hosts, opts, publish, at: (now) => ({ ...opts, now }) };
-}
-
-async function run(t, argv, opts) {
-  const lines = [];
-  t.mock.method(console, 'log', (...parts) => { lines.push(parts.join(' ')); });
-  try {
-    await main(argv, opts);
-  } finally {
-    t.mock.restoreAll();
-  }
-  return lines;
-}
-
-const stagePlan = (s) => readJson(path.join(s.publish(RUN), 'plan.json'));
-const journalOf = (s, op) => readJournal(BATCH, `publish/${op}/journal.jsonl`, s.opts);
-const proofText = (proof) => `ERROR:  cv-dry-run-ok ${proof}\nCONTEXT:  PL/pgSQL function inline_code_block line 90 at RAISE`;
-
-// The public video IDs the journal says were made, by staged item.
-const madeIds = (s) => Object.fromEntries(objectsOf(journalOf(s, RUN)).filter((o) => o.object === 'playback' && o.state === 'created').map((o) => [o.item_id, o.playback_id]));
-
-async function planAndProve(t, s) {
-  const lines = await run(t, ['stage-plan', '--batch', BATCH, '--staged-by', 'Sample Stager'], s.opts);
-  const plan = stagePlan(s);
-  return { lines, plan, proof: proofText(stageDryRunSql(plan).proof) };
-}
-
-const prepare = (t, s, extra = []) => run(t, ['stage-prepare', '--batch', BATCH, '--run', RUN, '--env-file', s.envFile, ...extra], s.opts);
-const confirm = (t, s, person, readBack) => run(t, ['stage-confirm', '--batch', BATCH, '--run', RUN, '--person', person, '--read-back', readBack], s.opts);
-const expectedFor = (s, plan, person) => stageWriteSql(plan, person, madeIds(s)).expected;
+  BATCH,
+  RUN,
+  confirm,
+  expectedFor,
+  madeIds,
+  planAndProve,
+  prepare,
+  proofText,
+  readJson,
+  run,
+  saveSnapshot,
+  setup,
+  stagedBatch,
+} from './public-2026-publish-flow.mjs';
+import { CLEAN_JPEG, NONCE, applyGoLive, later } from './public-2026-publish-world.mjs';
 
 test('staging goes one person at a time: proof, video IDs and headshot, write, read-back', async (t) => {
   const s = setup();
@@ -170,21 +101,6 @@ test('nothing is made when an asset has a public ID nothing accounts for, or the
   await assert.rejects(() => prepare(t, s), /public headshot copy for Nell Newcomer changed after the plan was made\. Nothing was made/);
 });
 
-// Staging done; the snapshot the session takes next, with every item staged at STAGED_AT.
-async function stagedBatch(t) {
-  const s = setup();
-  const { plan, proof } = await planAndProve(t, s);
-  await prepare(t, s, ['--proof', proof]);
-  await confirm(t, s, RETURNING, expectedFor(s, plan, RETURNING));
-  await prepare(t, s);
-  await confirm(t, s, NEWCOMER, expectedFor(s, plan, NEWCOMER));
-  const snapshot = later(s.snapshot, '2026-12-01T12:20:00Z', (next) => {
-    next.public_state.staged = stagedRows(plan, { stagedAt: STAGED_AT, playbacks: madeIds(s) });
-  });
-  saveSnapshot(s.dir, snapshot);
-  return { s, plan, snapshot };
-}
-
 test('the go-live: brief, plan with a hold, dry run, write, and the held clip\'s video ID removed after', async (t) => {
   const { s, plan } = await stagedBatch(t);
   const opts = s.at('2026-12-01T12:21:00Z');
@@ -248,4 +164,25 @@ test('a takedown stops the clips playing first, then writes, then removes the he
   const confirmed = await run(t, ['confirm', '--batch', BATCH, '--op', op, '--read-back', takedownSql(takedown).expected, '--env-file', s.envFile], opts);
   assert.deepEqual(confirmed, ['  1 outside object removed', 'takedown confirmed: 3 clips, 1 headshot taken down']);
   assert.equal(s.hosts.files.size, 0);
+});
+
+test('the owner\'s preview link is saved to a private file, never printed, and the site accepts it', async (t) => {
+  const s = setup();
+  const env = path.join(s.root, 'site.env');
+  const secret = 'sample-preview-setting-made-up-for-tests';
+  fs.writeFileSync(env, `STAGED_PREVIEW_SECRET=${secret}\n`);
+  const args = ['preview-link', '--batch', BATCH, '--site', 'https://voices.sample.test', '--env-file', env];
+  const lines = await run(t, [...args, '--days', '2'], s.opts);
+  const file = path.join(s.dir, 'preview-link-20261201T120500Z.txt');
+  assert.equal(lines[0], `preview link saved in ${file}; it works until 2026-12-03T12:05:00.000Z`);
+  assert.ok(lines.every((line) => !line.includes('sig=') && !line.includes(secret)));
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  const link = new URL(fs.readFileSync(file, 'utf8').trim());
+  assert.equal(`${link.origin}${link.pathname}`, 'https://voices.sample.test/api/preview');
+  assert.equal(await verifyPreviewLink(secret, link.searchParams.get('exp'), link.searchParams.get('sig'), Date.parse(NOW)), true);
+  assert.equal(await verifyPreviewLink(`${secret}-changed`, link.searchParams.get('exp'), link.searchParams.get('sig'), Date.parse(NOW)), false);
+  await assert.rejects(() => run(t, [...args, '--days', '15'], s.opts), /--days is a whole number from 1 to 14/);
+  await assert.rejects(() => run(t, ['preview-link', '--batch', BATCH, '--site', 'https://voices.sample.test/api', '--env-file', env], s.opts), /--site is the site's address alone/);
+  fs.writeFileSync(env, 'STAGED_PREVIEW_SECRET=too-short\n');
+  await assert.rejects(() => run(t, args, s.opts), /the preview setting is missing or too short/);
 });
