@@ -3,7 +3,7 @@
 // cincy_voices_public_clip_fingerprint in supabase/migrations/20261204190000_public_2026_clips.sql.
 //
 // The same value is used three times and must be the same each time:
-//   - the review packet records it as what Ford saw and approved,
+//   - the review packet records it as what the owner saw and approved,
 //   - the publisher writes it to the ledger row,
 //   - the database works it out again from the public row being inserted and refuses a row
 //     that does not match the ledger.

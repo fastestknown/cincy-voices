@@ -4,7 +4,7 @@
 //
 //   snapshot    a saved snapshot that passes validateSnapshot (snapshot.mjs)
 //   inputs      the inputs file, passing validateInputs (inputs.mjs)
-//   decisions   Ford's decisions from one review packet, passing validateDecisions below, or
+//   decisions   the owner's decisions from one review packet, passing validateDecisions below, or
 //               null when a packet is being built and nothing has been decided yet
 //   now         the current time: a Date, or a timestamp with a zone
 //   hostAssets  optional. What the video host says about each asset, keyed by asset ID:
@@ -12,9 +12,9 @@
 //
 // It returns, for every person, clip and headshot choice:
 //   eligible          may be public now
-//   ready_for_packet  nothing stands in the way except a decision Ford makes in a packet
+//   ready_for_packet  nothing stands in the way except a decision the owner makes in a packet
 //   reasons           why not, as codes in a fixed order, with one plain sentence per code in `details`
-//   warnings          shown to Ford, never blocking, with a sentence per code in `warning_details`
+//   warnings          shown to the owner, never blocking, with a sentence per code in `warning_details`
 //
 // The packet builder and the publisher take their items from packetItems() and publishItems(),
 // and the audit takes its findings from liveFindings(). All three accept only an object this
@@ -25,16 +25,16 @@
 // live and unchanged), a packet shows it as already public and asks nothing about it.
 //
 // Rules of thumb used throughout:
-//   - Permission and privacy never hold anything back. Ford cleared every 2026 clip for release
+//   - Permission and privacy never hold anything back. The owner cleared every 2026 clip for release
 //     on 2026-12-05 and said no one's approval is needed (decision 34). What the portal records
 //     about a person's wishes (their status, a signed release, a withdrawal, feedback, a hold, an
-//     open edit) and any recorded sensitive range is shown to him as a warning.
+//     open edit) and any recorded sensitive range is shown to the owner as a warning.
 //   - Nothing waits on a review window. Everything is staged privately and goes live only when
-//     Ford approves it (decision 35). His approval is the only gate besides the facts a public
+//     the owner approves it (decision 35). That approval is the only gate besides the facts a public
 //     page needs: a finished video, a transcript, a usable profile.
 //   - Unknown means no, for those facts. A state the code does not recognize counts as the
 //     blocking one.
-//   - Approval binds to what Ford saw. A decision carries the facts of the item as shown in the
+//   - Approval binds to what the owner saw. A decision carries the facts of the item as shown in the
 //     packet, and any difference from the snapshot voids it. So does a takedown after it.
 //   - Someone already public keeps their standing approval from the ledger, bound to the exact
 //     version that is live, so the same rules can be re-run on live items (the audit).
@@ -47,8 +47,8 @@ export const EVALUATION_KIND = 'cv-public-2026-evaluation';
 export const EVALUATION_SCHEMA_VERSION = 1;
 export const DECISIONS_SCHEMA_VERSION = 1;
 
-// What the ledger records as the reason an item may be public: Ford's own approval, as the owner
-// of the footage (decisions 33 and 34). A signed release is not required and does not change it.
+// What the ledger records as the reason an item may be public: the site owner's own approval, as the
+// owner of the footage (decisions 33 and 34). A signed release is not required and does not change it.
 export const PERMISSION_BASIS = 'owner_approval';
 // The publisher refuses a snapshot older than this, and a local clock this far behind the database's.
 export const PUBLISH_MAX_SNAPSHOT_AGE_MS = 15 * 60 * 1000;
@@ -62,12 +62,12 @@ export const TAKEDOWN_REASON_PERSON_REQUEST = 'participant_request';
 // ---------------------------------------------------------------------------------------------
 
 export const PERSON_REASONS = Object.freeze({
-  match_unconfirmed: 'Ford has not confirmed their 2025 profile, or that they are new',
+  match_unconfirmed: 'The owner has not confirmed their 2025 profile, or that they are new',
   leader_row_unusable: 'The profile row they would be published under cannot be used as it stands',
   profile_incomplete: 'New in 2026, and role or company is not confirmed',
   no_headshot: 'New in 2026 with no approved headshot',
-  approval_stale: 'What Ford approved for them has changed since',
-  not_approved: 'Ford has not approved their packet',
+  approval_stale: 'What the owner approved for them has changed since',
+  not_approved: 'The owner has not approved their packet',
 });
 
 export const CLIP_REASONS = Object.freeze({
@@ -77,19 +77,19 @@ export const CLIP_REASONS = Object.freeze({
   client_confidential: 'Marked confidential to a client',
   no_captioned_landscape_video: 'No ready captioned landscape video at this version',
   no_transcript: 'The caption file is missing or empty',
-  approval_stale: 'What Ford approved has changed since',
-  not_approved: 'Ford has not approved it',
+  approval_stale: 'What the owner approved has changed since',
+  not_approved: 'The owner has not approved it',
 });
 
 export const HEADSHOT_REASONS = Object.freeze({
   owner_not_eligible: 'The person does not qualify',
   headshot_unusable: 'The chosen file cannot be used',
-  approval_stale: 'What Ford approved has changed since',
-  not_approved: 'Ford has not approved it',
+  approval_stale: 'What the owner approved has changed since',
+  not_approved: 'The owner has not approved it',
 });
 
-// Shown to Ford, never blocking. Since 2026-12-05 (decision 34) this is where everything about a
-// person's wishes and privacy goes: he sees it, and nothing waits on it.
+// Shown to the owner, never blocking. Since 2026-12-05 (decision 34) this is where everything about a
+// person's wishes and privacy goes: the owner sees it, and nothing waits on it.
 export const WARNINGS = Object.freeze({
   portal_status: 'The portal lists them as declined, withdrawn, or a status the tools do not know',
   release_says_no: 'Their latest signed release withholds the content licence or name and likeness',
@@ -339,7 +339,7 @@ function deepFreeze(value) {
   return value;
 }
 
-// The feedback on the current version, as one hash. The packet records it as part of what Ford
+// The feedback on the current version, as one hash. The packet records it as part of what the owner
 // saw. Since 2026-12-05 feedback never blocks, so a later note does not void an approval.
 export function feedbackFingerprint(rows) {
   const lines = rows
@@ -393,9 +393,9 @@ function readLedger(snapshot) {
 
 const GRANT_NAMES = { content_license: 'the content licence', name_likeness: 'name and likeness' };
 
-// Whether their latest signed participant release says no to a grant, as a sentence for Ford, or
+// Whether their latest signed participant release says no to a grant, as a sentence for the owner, or
 // null. Since 2026-12-05 a release is neither required nor able to stop anything (decision 34):
-// a refusal is only shown to him. Rows signed at the same moment are read together, and a
+// a refusal is only shown to the owner. Rows signed at the same moment are read together, and a
 // refusal in any of them counts. A grant the document does not mention is not a refusal.
 function releaseRefusal(person) {
   const rows = person.releases.filter((row) => row.subject_type === 'participant' && row.document_key === 'participant_release');
@@ -446,8 +446,8 @@ function personBase(ctx, person) {
   const warnings = warningList();
 
   // What the portal records about their wishes. Since 2026-12-05 none of it holds anything back
-  // (decision 34). Ford sees it. A takedown he made at their request still voids any approval
-  // dated before it (see personApproval), so it stays down until he approves it again.
+  // (decision 34). The owner sees it. A takedown made at their request still voids any approval
+  // dated before it (see personApproval), so it stays down until the owner approves it again.
   if (!PARTICIPATING.has(person.status)) warnings.add('portal_status', `Their status in the portal is "${person.status}".`);
   const refusal = releaseRefusal(person);
   if (refusal) warnings.add('release_says_no', refusal);
@@ -466,7 +466,7 @@ function personBase(ctx, person) {
   // Which profile.
   const match = entry.match ?? null;
   const target = publishTarget(person, match, ctx.leaders);
-  if (!match) reasons.add('match_unconfirmed', 'Ford has not confirmed whether they have a 2025 profile.');
+  if (!match) reasons.add('match_unconfirmed', 'The owner has not confirmed whether they have a 2025 profile.');
   for (const problem of target.problems) reasons.add('leader_row_unusable', problem);
   if (match && match.public_leader_id === null && person.match_hint.candidate_count > 0) {
     warnings.add('portal_suggests_match', 'The portal lists a possible 2025 match for them. Publishing them as new would give them a second profile.');
@@ -479,7 +479,7 @@ function personBase(ctx, person) {
   }
 
   // No delivery notice, portal access or review window is needed since 2026-12-05: everything is
-  // staged privately and goes live only when Ford approves it (decision 35).
+  // staged privately and goes live only when the owner approves it (decision 35).
   if (target.new_to_site === true && !entry.profile) reasons.add('profile_incomplete', 'Their role and company are not confirmed in the inputs file.');
 
   if (person.portal.review_opened_at === null) warnings.add('portal_never_opened', 'The portal has no record that they opened their review.');
@@ -515,7 +515,7 @@ function headshotOwn(ctx, state) {
   const decision = own(ctx.decisions?.headshots, id);
   const live = ctx.ledger.liveHeadshot.get(id) ?? null;
   // Is the live picture the one chosen here? The ledger names the file it was made from, and
-  // keeps the version and stored location Ford saw when the publisher recorded them.
+  // keeps the version and stored location the owner saw when the publisher recorded them.
   const shown = live !== null && isObject(live.evidence?.seen) ? live.evidence.seen : null;
   const liveIsChoice = live !== null
     && live.source_deliverable_id === choice.deliverable_id
@@ -537,8 +537,8 @@ function headshotOwn(ctx, state) {
       } else if (seen.file !== location) reasons.add('approval_stale', 'The stored file changed after the decision.', { approval: true });
     }
   } else if (liveIsChoice) approval = ledgerApproval(live);
-  else if (live) reasons.add('not_approved', 'A different file is chosen now than the one that is live, and Ford has not approved it.', { approval: true });
-  else reasons.add('not_approved', 'Ford has not approved it.', { approval: true });
+  else if (live) reasons.add('not_approved', 'A different file is chosen now than the one that is live, and the owner has not approved it.', { approval: true });
+  else reasons.add('not_approved', 'The owner has not approved it.', { approval: true });
 
   if ((ctx.ledger.downByParticipant.get(id) ?? []).some((row) => row.item_kind === 'headshot')) {
     warnings.add('taken_down_before', 'A headshot of theirs was published and then taken down.');
@@ -562,8 +562,8 @@ const packetApproval = (ctx, decision) => ({
   decided_at: decision.decided_at,
 });
 
-// A takedown recorded after a decision voids it, so what Ford took down stays down until he
-// approves it again in a newer packet.
+// A takedown recorded after a decision voids it, so what the owner took down stays down until they
+// approve it again in a newer packet.
 const takenDownSince = (rows, decision) => rows.some((row) => ms(row.takedown_at) > ms(decision.decided_at));
 
 const ledgerApproval = (row) => ({
@@ -608,7 +608,7 @@ function personApproval(ctx, state) {
     if (target.leader_id !== null && ownLive.some((row) => row.leader_id !== target.leader_id)) {
       reasons.add('approval_stale', 'Their live items sit under a different profile than the confirmed match.', { approval: true });
     }
-  } else reasons.add('not_approved', 'Ford has not approved their packet.', { approval: true });
+  } else reasons.add('not_approved', 'The owner has not approved their packet.', { approval: true });
 
   // Someone new to the site needs a usable, approved headshot, or their card would show a gap.
   // A headshot of theirs that is already live fills it, whatever is chosen to replace it.
@@ -724,7 +724,7 @@ function recordingTies(clip, snapshot) {
 }
 
 // `shown` is everyone the clip shows: its owner and the other participants on camera. A recorded
-// sensitive range is shown to Ford as a warning and never blocks (decision 34).
+// sensitive range is shown to the owner as a warning and never blocks (decision 34).
 function checkSensitive(ctx, clip, shown, warnings) {
   const ties = recordingTies(clip, ctx.snapshot);
   if (ties.length === 0) {
@@ -783,7 +783,7 @@ function clipItem(ctx, clip) {
     reasons.add('leader_row_mismatch', 'The portal files this clip under a different profile row than its owner\'s.');
   }
 
-  // What the portal records about this clip's review is shown to Ford and never blocks, and no
+  // What the portal records about this clip's review is shown to the owner and never blocks, and no
   // review window applies (decisions 34 and 35).
   if (!clip.holds_readable) warnings.add('open_hold', 'The portal\'s hold notes on this clip could not be read.');
   else if (clip.holds.length > 0) warnings.add('open_hold', `The portal shows ${clip.holds.length} hold note${clip.holds.length === 1 ? '' : 's'} on this clip.`);
@@ -829,14 +829,14 @@ function clipItem(ctx, clip) {
   if (captions === null || !captions.key) reasons.add('no_transcript', 'No caption file is on record.');
   else if (!(captionBytes > 0)) reasons.add('no_transcript', 'The caption file is empty or its size is not on record.');
 
-  // The others on camera need nothing either (decision 34). Ford sees what is not on record.
+  // The others on camera need nothing either (decision 34). The owner sees what is not on record.
   if (!cast.known) warnings.add('cast_unknown', 'No confirmed list of who is on camera, for this clip or its session.');
   if (cast.others.length > 0) {
     const count = cast.others.length;
     warnings.add('others_on_camera', count === 1 ? '1 person on camera is not a participant.' : `${count} people on camera are not participants.`);
   }
 
-  // Ford's decision, or the standing one in the ledger when the clip is already public.
+  // The owner's decision, or the standing one in the ledger when the clip is already public.
   const decision = own(ctx.decisions?.clips, clip.format_id);
   let approval = null;
   if (decision) {
@@ -859,7 +859,7 @@ function clipItem(ctx, clip) {
         reasons.add('approval_stale', 'This clip was taken down after the decision.', { approval: true });
       }
       if (seen.review_version !== clip.review_version) {
-        reasons.add('version_changed', `Ford approved version ${seen.review_version}. The portal's active version is ${clip.review_version}.`, { approval: true });
+        reasons.add('version_changed', `The owner approved version ${seen.review_version}. The portal's active version is ${clip.review_version}.`, { approval: true });
       } else {
         const changed = [];
         if (seen.manifest_sha256 !== clip.manifest_sha256) changed.push('the version\'s file list');
@@ -885,7 +885,7 @@ function clipItem(ctx, clip) {
         reasons.add('approval_stale', 'The caption file changed after it was published.', { approval: true });
       }
     }
-  } else reasons.add('not_approved', 'Ford has not approved it.', { approval: true });
+  } else reasons.add('not_approved', 'The owner has not approved it.', { approval: true });
 
   const labels = clip.labels;
   if (/private draft/i.test(labels.editorial_acceptance ?? '') || /draft/i.test(labels.stage_state ?? '')) {
@@ -925,7 +925,7 @@ function clipItem(ctx, clip) {
   };
 }
 
-// A clip Ford approved, or one that is live, with no active landscape version in the snapshot.
+// A clip the owner approved, or one that is live, with no active landscape version in the snapshot.
 function missingClipItem(formatId, approval, live) {
   const reasons = reasonList(CLIP_CODES);
   reasons.add('version_changed', 'No active landscape version of this clip is in the snapshot.', { approval: true });
