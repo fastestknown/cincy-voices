@@ -223,9 +223,10 @@ Either way the owner's word that it may come back goes in the inputs file as
 `people.<participant id>.restage`, with where their words are kept (`reference`) and when they gave
 them (`recorded_at`). It covers every request of that person's made before that time, never a later
 one. The person is the clip's owner or the headshot's subject, except after a person's takedown,
-where it is the person taken down for everything it covered. If someone asks while nothing of
-theirs is live or staged, there is nothing to take down and nothing is recorded: leave them out of
-every proposals file until the owner says otherwise.
+where it is the person taken down for everything it covered. If the owner asks for something to
+come down while it is neither live nor staged, there is nothing to take down and nothing is
+recorded: leave it out of every proposals file until the owner says otherwise, and for everything
+of someone's, leave the person out.
 
 1. Run `dry-run.sql`.
 2. `prepare --batch <id> --op <takedown id> --proof "<error text>" --env-file <portal env file>`.
