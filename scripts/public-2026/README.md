@@ -14,6 +14,18 @@ public. Every command is run as `node scripts/public-2026/cli.mjs <command> ...`
   `cv-dry-run-ok <nonce>:<count>`. That error is the proof: the whole write ran, changed the
   planned number of rows, and was rolled back. Only then is the real write produced. Its last
   result is a `read_back` value, and the next command checks it against the plan.
+- **What the tools can and cannot check.** A proof is accepted only for the plan and the dry run
+  on disk when it was given; the journal keeps both hashes, and a plan or dry run changed after
+  that is refused. The tools never print a proof or a read-back before the SQL has run. They
+  still cannot tell a value that came back from the connector from one typed in by hand: the
+  session must pass on only what the connector returned.
+- **A write has a run-by time.** A go-live, withdrawal or takedown write refuses to run more than
+  30 minutes after its plan was made (`cv-expired`), and changes nothing. Plan it again.
+- **One command at a time.** The commands that call the video host or the bucket, or record a
+  write (`stage-prepare`, `stage-confirm`, `stage-undo`, `prepare`, `confirm`), hold a lock file,
+  `.publish.lock`, at the top of the output folder while they run. A second one is refused. If a
+  command was killed, the lock stays: the refusal names the file, and it is removed by hand once
+  no command is running.
 - **Outside calls are written down first.** Adding or deleting a public video ID at the video
   host, and storing or removing a file in the public headshot bucket, are each written to the
   operation's journal before the call and again after it, so a call that never answered can be
@@ -37,7 +49,7 @@ needs, and never print a value.
 | `MUX_SIGNING_KEY_ID`, `MUX_SIGNING_PRIVATE_KEY` | verify | signed links to the private videos |
 
 The site's preview setting, `STAGED_PREVIEW_SECRET` (at least 32 characters), lives on the site
-and in a separate local env file that only `preview-link` reads.
+and in a separate local env file that only `preview-access` and `preview-link` read.
 
 ## The batch folder
 
@@ -49,6 +61,7 @@ and in a separate local env file that only `preview-link` reads.
 | `go-live-brief-<time>.md` | what the go-live question is asked with |
 | `audit-<time>.md` | an audit's report |
 | `preview-link-<time>.txt` | a preview link for the owner |
+| `preview-access-<time>.sql`, `preview-access-off-<time>.sql` | the preview's key, set or removed |
 | `publish/<operation>/plan.json` | what one operation does |
 | `publish/<operation>/dry-run.sql` | its dry run |
 | `publish/<operation>/write.sql`, `write-NN.sql` | its write and read-back (one per person for staging) |
@@ -58,7 +71,8 @@ and in a separate local env file that only `preview-link` reads.
 | `publish/<operation>/verify-<time>.txt` | each verify's result |
 
 An operation is a staging run (`cv-stage-<date>-<batch>-<nnn>`), a go-live (`go-live-<id>`), a
-withdrawal (`withdraw-<id>`) or a takedown (`takedown-<id>`).
+withdrawal (`withdraw-<id>`) or a takedown (`takedown-<id>`). The lock file, `.publish.lock`, sits
+one level up, in `docs/review-packets/public-2026/`, while a command runs.
 
 ## 1. A fresh snapshot
 
@@ -89,7 +103,9 @@ public video ID to each clip, stores the headshot, and writes `write-NN.sql`. Ru
     stage-confirm --batch <id> --run <run id> --person <participant id> --read-back <read_back>
 
 Repeat `stage-prepare` (no `--proof` needed again) and `stage-confirm` for each person. A staging
-plan is good for one hour.
+plan is good for one hour. If `stage-prepare` stopped part way for someone (a crash, a lost
+connection) after every call it made had answered, run it again: it makes only what is still
+missing for them, then writes their `write-NN.sql`.
 
 **If a write fails, or a call never answered:**
 
@@ -99,9 +115,21 @@ It writes `absence-NN.sql`. Run it, then pass its `read_back` with `--absent`. T
 what was made at the video host and in the bucket only once that proves nothing of theirs was
 written. If their rows are there, the write went through: confirm it instead.
 
+A call that never answered may still finish a little later. Until 10 minutes after it was made,
+finding nothing of it is not taken as proof that nothing was made: the undo removes what it can,
+then says when to run it again. Run it again after that time. A call that finishes later still is
+found by the audit (`orphan_public_id` or `orphan_file`).
+
 ## 3. Preview (decision 37, G8)
 
-Once, with the owner's yes: set `STAGED_PREVIEW_SECRET` on the site, then deploy. Then:
+Once, with the owner's yes (G8): set `STAGED_PREVIEW_SECRET` on the site, and keep the same value
+in a local env file outside the repository. Then put its key in the database:
+
+    preview-access --batch <id> --env-file <file holding STAGED_PREVIEW_SECRET> --set-by "<name>"
+
+It writes `preview-access-<time>.sql`, which holds only the setting's SHA-256. Run it, then run
+the same command again with `--read-back <read_back>`. The preview opens only when the setting the
+site holds hashes to that key. Deploy the site. Then:
 
     preview-link --batch <id> --site https://<site> --env-file <file holding STAGED_PREVIEW_SECRET> [--days <1-14>]
 
@@ -109,7 +137,11 @@ The link is saved in the batch folder, never printed. It is for the owner only: 
 sees what is staged. Opening it turns the preview on in that browser for up to 12 hours (never
 past the link's own end, 3 days unless `--days` says otherwise). Each page then shows the staged
 items over the live site, with a banner saying it is a preview and a link to leave. Open the link
-again after each deploy. Changing the setting ends every link at once.
+again after each deploy.
+
+To change the setting: change it on the site and in the local file, run `preview-access` again
+(set, run, read back), and deploy. Every earlier link stops at once. To end the preview for
+everyone: `preview-access --batch <id> --off`, run it, then the same with `--read-back`.
 
 What the owner wants changed is withdrawn (step 5) and staged again, then shown to them again.
 
@@ -128,12 +160,22 @@ them to a file outside the repository.
 A hold is `person:<participant id>`, `profile:<participant id>`, `headshot:<participant id>`,
 `clip:<format id>`, or a staged item id; the brief shows each one. The rules run again on the
 fresh snapshot, and anything that changed since staging stays staged, with the reason printed.
+Two rules keep a profile whole:
+
+- A profile's lead quote comes from one of the person's clips. It goes live only with that clip,
+  or while that clip is live already. Holding the clip, or the clip failing its check, keeps the
+  profile staged too, until it is staged again with another quote.
+- Someone new to the site goes live all at once: their profile, a headshot and at least one clip
+  of theirs, or nothing of theirs.
 Then, as for every operation (`prepare` refuses a plan more than 15 minutes old):
 
 1. Run `dry-run.sql`.
 2. `prepare --batch <id> --op <go-live id> --proof "<error text>"`
-3. Run `write.sql`. One transaction withdraws the holds, records the owner's yes with the exact
-   items and fingerprints it covers, and publishes. Everyone appears at once or nobody does.
+3. Run `write.sql`, within 30 minutes of the plan. One transaction withdraws the holds, records
+   the owner's yes with the exact items and fingerprints it covers, and publishes. Everyone
+   appears at once or nobody does. It refuses, changing nothing, if a profile row it would write
+   was changed after the item was staged (`cv-go-live: the profile row ...`): take a new snapshot
+   and plan again.
 4. `confirm --batch <id> --op <go-live id> --read-back <read_back> --env-file <portal env file>`
    (removes the held items' public video IDs and files).
 5. Redeploy the site, then **verify** (step 7).
@@ -154,9 +196,18 @@ video ID or file once the read-back proves the withdrawal. Then verify.
 
 A person's takedown covers their clips, every group clip they are on camera in (including clips
 that belong to someone else, which the plan lists for the owner to decide), their headshot, their
-profile row put back as it was, and anything of theirs still staged. With `--reason
-participant_request` it is recorded as their own request, and the rules then keep anything of
-theirs from being staged again. A clip's takedown also takes back a lead quote that came from it.
+profile row put back as it was, and anything of theirs still staged. A clip's takedown also takes
+back a lead quote that came from it, and never puts back an older quote whose own clip is down.
+When someone new to the site in 2026 would have no clip left, their profile goes back to private
+and their headshot comes down with it.
+
+With `--reason participant_request` it is recorded as their own request, whether what comes down
+is live or only staged. The rules then keep anything of theirs, and any group clip they are in,
+from being staged again until the owner says they may be. The owner's word goes in the inputs file
+as `people.<participant id>.restage`, with where their words are kept (`reference`) and when they
+gave them (`recorded_at`). It covers requests made before that time, never a later one. If someone
+asks while nothing of theirs is live or staged, there is nothing to take down and nothing is
+recorded: leave them out of every proposals file until the owner says otherwise.
 
 1. Run `dry-run.sql`.
 2. `prepare --batch <id> --op <takedown id> --proof "<error text>" --env-file <portal env file>`.
@@ -182,7 +233,11 @@ asks as a visitor would, signed out, with no cookies:
   portal plays it.
 
 Each line is `ok`, `FAIL`, or `unchecked`. An answer that is not clear (no connection, a server
-error, a redirect) is `unchecked`, never a pass. The result is saved in the operation's folder.
+error, a redirect) is `unchecked`, never a pass. Something that must have stopped counts as
+stopped only when it answers 400, 403, 404 or 410; a rate limit (429) or any other answer leaves
+it `unchecked`. When the portal now plays a clip from another video, its private check uses that
+one and says so; when the snapshot has no private copy to check, the check is `unchecked`. The
+result is saved in the operation's folder.
 A failure is most often a cached copy:
 
 | Copy | Lasts | Cleared by |
@@ -207,7 +262,7 @@ owner's to decide:
 
 | Finding | What it means | Usually |
 | --- | --- | --- |
-| `no_longer_qualifies` | the rules no longer pass a live item (a newer version in the portal, its owner no longer qualifies, ...) | a takedown, then stage the new version |
+| `no_longer_qualifies` | the rules no longer pass a live item (a newer version in the portal, the live version's files, kind or length changed, its owner no longer qualifies, ...) | a takedown, then stage the new version |
 | `not_checked` | live items the snapshot did not cover | a snapshot of everyone |
 | `video_missing`, `video_not_ready` | a live or staged clip's video is gone or not ready at the video host | a takedown or withdrawal |
 | `public_id_missing` | a live or staged clip's public video ID is gone, so its player plays nothing | a takedown or withdrawal, then stage again |
@@ -238,6 +293,7 @@ When a command cannot be used:
 ## Tests
 
 - `npm test`: every command against made-up data, a fake video host, bucket and site.
-- `node tests/public-2026-publish-db.mjs`: staging, preview, go-live, withdrawal and takedowns
-  against the real migration in a throwaway PostgreSQL container (Docker).
+- `node tests/public-2026-publish-db.mjs`: staging, the preview's key, go-live (and its refusals
+  past the run-by time or after a profile row changed), withdrawal and takedowns against the real
+  migration in a throwaway PostgreSQL container (Docker).
 - `node tests/public-2026-snapshot-db.mjs`: the snapshot query against the same.

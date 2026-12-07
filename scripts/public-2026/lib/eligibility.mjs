@@ -56,6 +56,8 @@ export const CLOCK_SKEW_ALLOWED_MS = 2 * 60 * 1000;
 // The takedown tool stamps the ledger with this reason when the person asked for the takedown,
 // followed by ":<participant id>" when the person who asked is not the item's owner.
 export const TAKEDOWN_REASON_PERSON_REQUEST = 'participant_request';
+// A staged item that a takedown withdrew carries its reason after this, as withdrawn_reason.
+export const STAGED_TAKEDOWN_PREFIX = 'taken down: ';
 
 // ---------------------------------------------------------------------------------------------
 // Reason and warning codes. The order here is the order they are reported in.
@@ -66,6 +68,7 @@ export const PERSON_REASONS = Object.freeze({
   leader_row_unusable: 'The profile row they would be published under cannot be used as it stands',
   profile_incomplete: 'New in 2026, and role or company is not confirmed',
   no_headshot: 'New in 2026 with no approved headshot',
+  asked_for_takedown: 'Something of theirs was taken down at their own request, and the owner has not said they may be staged again',
   approval_stale: 'What the owner approved for them has changed since',
   not_approved: 'The owner has not approved their packet',
 });
@@ -77,6 +80,7 @@ export const CLIP_REASONS = Object.freeze({
   client_confidential: 'Marked confidential to a client',
   no_captioned_landscape_video: 'No ready captioned landscape video at this version',
   no_transcript: 'The caption file is missing or empty',
+  on_camera_asked_for_takedown: 'Someone in it asked for a takedown, and the owner has not said they may be staged again',
   approval_stale: 'What the owner approved has changed since',
   not_approved: 'The owner has not approved it',
 });
@@ -361,9 +365,16 @@ function readLedger(snapshot) {
     downByParticipant: new Map(),
     downByFormat: new Map(),
     askedForTakedown: new Map(), // participant id -> latest takedown time (ms) at their own request
+    askedForFormat: new Map(), // format id -> the participant ids whose request took it down
     publicClip: new Map(), // ledger id -> public clip row
   };
   if (!out.known) return out;
+  const asked = (reason, row, at) => {
+    const who = requestedBy(reason, row.participant_id);
+    if (!who) return;
+    out.askedForTakedown.set(who, Math.max(out.askedForTakedown.get(who) ?? 0, ms(at)));
+    if (row.item_kind === 'clip' && row.format_id) pushTo(out.askedForFormat, row.format_id, who);
+  };
   for (const row of snapshot.public_state.clips) out.publicClip.set(row.ledger_id, row);
   for (const row of snapshot.public_state.ledger) {
     if (row.is_drill) continue;
@@ -376,15 +387,34 @@ function readLedger(snapshot) {
     }
     if (row.participant_id) pushTo(out.downByParticipant, row.participant_id, row);
     if (row.item_kind === 'clip' && row.format_id) pushTo(out.downByFormat, row.format_id, row);
-    const reason = row.takedown_reason ?? '';
-    if (reason === TAKEDOWN_REASON_PERSON_REQUEST || reason.startsWith(`${TAKEDOWN_REASON_PERSON_REQUEST}:`)) {
-      const named = reason.slice(TAKEDOWN_REASON_PERSON_REQUEST.length + 1).trim();
-      // A reason that names nobody readable counts against the item's owner.
-      const who = isUuid(named) ? named : row.participant_id;
-      if (who) out.askedForTakedown.set(who, Math.max(out.askedForTakedown.get(who) ?? 0, ms(row.takedown_at)));
-    }
+    asked(row.takedown_reason, row, row.takedown_at);
+  }
+  // A request made while their items were only staged withdraws them instead, and counts the same.
+  for (const row of snapshot.public_state.staged) {
+    if (row.is_drill || row.status !== 'withdrawn' || typeof row.withdrawn_reason !== 'string') continue;
+    if (!row.withdrawn_reason.startsWith(STAGED_TAKEDOWN_PREFIX)) continue;
+    asked(row.withdrawn_reason.slice(STAGED_TAKEDOWN_PREFIX.length), row, row.status_at);
   }
   return out;
+}
+
+// Who asked for a takedown, from its reason: the participant it names, else the item's owner. A
+// reason that names nobody readable counts against the owner. Null when no participant asked.
+function requestedBy(reason, owner) {
+  if (typeof reason !== 'string') return null;
+  if (reason !== TAKEDOWN_REASON_PERSON_REQUEST && !reason.startsWith(`${TAKEDOWN_REASON_PERSON_REQUEST}:`)) return null;
+  const named = reason.slice(TAKEDOWN_REASON_PERSON_REQUEST.length + 1).trim();
+  return isUuid(named) ? named : owner ?? null;
+}
+
+// When they asked for a takedown that still holds them back, or null. Nothing lifts a request on
+// its own: only the owner's word, recorded in the inputs file after the request (people.<id>.restage).
+function standingRequest(ctx, id) {
+  const asked = ctx.ledger.askedForTakedown.get(id);
+  if (asked === undefined) return null;
+  const restage = own(ctx.inputs.people, id)?.restage ?? null;
+  const lifted = restage !== null && ms(restage.recorded_at) > asked && ms(restage.recorded_at) <= ctx.nowMs + CLOCK_SKEW_ALLOWED_MS;
+  return lifted ? null : asked;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -446,8 +476,9 @@ function personBase(ctx, person) {
   const warnings = warningList();
 
   // What the portal records about their wishes. Since 2026-12-05 none of it holds anything back
-  // (decision 34). The owner sees it. A takedown made at their request still voids any approval
-  // dated before it (see personApproval), so it stays down until the owner approves it again.
+  // (decision 34). The owner sees it. A takedown carried out at their own request is different: it
+  // keeps everything of theirs from being staged again until the owner records that it may be
+  // (people.<id>.restage in the inputs file), and it voids any approval dated before it.
   if (!PARTICIPATING.has(person.status)) warnings.add('portal_status', `Their status in the portal is "${person.status}".`);
   const refusal = releaseRefusal(person);
   if (refusal) warnings.add('release_says_no', refusal);
@@ -457,7 +488,11 @@ function personBase(ctx, person) {
   }
   const asked = ctx.ledger.askedForTakedown.get(id);
   if (asked !== undefined) {
-    warnings.add('asked_for_takedown', `Something of theirs was taken down at their own request on ${iso(asked).slice(0, 10)}.`);
+    const when = iso(asked).slice(0, 10);
+    if (standingRequest(ctx, id) !== null) {
+      reasons.add('asked_for_takedown', `Something of theirs was taken down at their own request on ${when}. Nothing of theirs is staged again until the owner says so (people.<id>.restage in the inputs file).`);
+    }
+    warnings.add('asked_for_takedown', `Something of theirs was taken down at their own request on ${when}.`);
   }
   if (person.portal.restricted === true) {
     warnings.add('review_restricted', 'A rights hold, a withheld 2025 clip or a no-use request is on their profile row.');
@@ -782,6 +817,15 @@ function clipItem(ctx, clip) {
   if (clip.leader_id !== owner.leader_id) {
     reasons.add('leader_row_mismatch', 'The portal files this clip under a different profile row than its owner\'s.');
   }
+  // Their own request holds back what they appear in, as well as what they own (the owner's own
+  // request is in owner_not_eligible).
+  const askers = [...new Set([...shown, ...(ctx.ledger.askedForFormat.get(clip.format_id) ?? [])])]
+    .filter((id) => id !== clip.owner_participant_id && standingRequest(ctx, id) !== null)
+    .sort();
+  if (askers.length > 0) {
+    const count = askers.length === 1 ? 'Someone in it' : `${askers.length} people in it`;
+    reasons.add('on_camera_asked_for_takedown', `${count} asked for a takedown, and the owner has not said they may be staged again.`);
+  }
 
   // What the portal records about this clip's review is shown to the owner and never blocks, and no
   // review window applies (decisions 34 and 35).
@@ -884,6 +928,12 @@ function clipItem(ctx, clip) {
       if (evidence !== null && typeof evidence.captions_sha256 === 'string' && evidence.captions_sha256 !== (captions?.sha256 ?? null)) {
         reasons.add('approval_stale', 'The caption file changed after it was published.', { approval: true });
       }
+      // The same comparisons as for a new approval, for what the publisher recorded.
+      const changed = [];
+      if (evidence !== null && typeof evidence.manifest_sha256 === 'string' && evidence.manifest_sha256 !== clip.manifest_sha256) changed.push('the version\'s file list');
+      if (evidence !== null && typeof evidence.kind === 'string' && evidence.kind !== clip.kind) changed.push('solo or group');
+      if (evidence !== null && Number.isInteger(evidence.duration_ms) && evidence.duration_ms !== clip.duration_ms) changed.push('the length');
+      if (changed.length > 0) reasons.add('approval_stale', `Changed since it was published: ${changed.join(', ')}.`, { approval: true });
     }
   } else reasons.add('not_approved', 'The owner has not approved it.', { approval: true });
 

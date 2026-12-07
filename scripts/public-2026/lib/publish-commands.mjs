@@ -24,6 +24,7 @@
 //   confirm        --batch <id> --op <operation> --read-back <hex> [--env-file <file>]
 //   verify         --batch <id> --op <operation> --site <site address> --env-file <file>
 //   audit          --batch <id> --env-file <file>
+//   preview-access --batch <id> (--env-file <file with STAGED_PREVIEW_SECRET> --set-by <name> | --off) [--read-back <hex>]
 //   preview-link   --batch <id> --site <site address> --env-file <file with STAGED_PREVIEW_SECRET> [--days <1-14>]
 //
 // Staging goes one person at a time (stage-prepare, run the write, stage-confirm). The go-live,
@@ -31,8 +32,16 @@
 // confirm: redeploy the site, then verify, which asks the site as a visitor would (lib/verify.mjs).
 // audit changes nothing; it reads a fresh snapshot, the video host and the public bucket.
 // scripts/public-2026/README.md is the runbook.
+//
+// One of stage-prepare, stage-confirm, stage-undo, prepare and confirm runs at a time: each holds
+// a lock file in the output folder while it works, so two can never make a public video ID for
+// the same clip. The proof and the read-back catch mistakes (the wrong file run, a run that
+// failed or stopped part way, a plan edited after its dry run); they rest on the session running
+// the SQL and passing back what the connector returned. They are not a defence against someone
+// who types a value in without running anything.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import {
   ET_DATE,
   MUX_KEY_ID,
@@ -63,7 +72,8 @@ import { isUuid } from './inputs.mjs';
 import { appendJournal, lastEntry, newAttemptId, objectsOf, readJournal } from './journal.mjs';
 import { assetProblems, muxClient } from './mux.mjs';
 import { stagingContent } from './packet.mjs';
-import { batchDir, readPrivateFile, resolveInBatch, writePrivateFile } from './paths.mjs';
+import { assertIgnored, batchDir, outputRoot, readPrivateFile, resolveInBatch, writePrivateFile } from './paths.mjs';
+import { previewAccessSql } from './preview-access.mjs';
 import { decodeSigningKey, previewLinks } from './preview-links.mjs';
 import { signPreviewLink } from '../../../lib/preview-token.ts';
 import { captureLabel, sha256Hex } from './snapshot.mjs';
@@ -94,6 +104,11 @@ const OP_PLAN_MAX_AGE_MS = PUBLISH_MAX_SNAPSHOT_AGE_MS;
 const VERIFY_LINK_SECONDS = 10 * 60;
 // The site's setting that signs the owner's preview links.
 const PREVIEW_SECRET = 'STAGED_PREVIEW_SECRET';
+// A call that never answered may still finish at the video host or the bucket a little later.
+// Until this long after it was made, finding nothing of it is not proof that nothing was made.
+const SETTLE_MS = 10 * 60 * 1000;
+// The lock file, at the top of the output folder.
+const LOCK_FILE = '.publish.lock';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const OP_ID = new RegExp(`^(go-live|withdraw|takedown)-${UUID}$`);
@@ -131,14 +146,85 @@ function refuseOld(createdAt, now, limit, what) {
   if (!(age <= limit)) throw new Error(`this ${what} was planned ${Math.round(age / 60000)} minutes ago, past its ${limit / 60000}-minute limit. Take a new snapshot and plan again.`);
 }
 
-// The proof a dry run raised, checked once and written down.
-function proveDryRun(log, entries, proofText, want, sqlFile) {
-  if (lastEntry(entries, 'dry_run_ok')) return;
+// One publishing command at a time. The lock is a file only one command can create ("wx"); it
+// is removed when the command ends, however it ends. A command that is not async keeps
+// throwing straight away when it refuses.
+function takeLock(opts) {
+  assertIgnored(opts);
+  const root = outputRoot(opts);
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const file = path.join(root, LOCK_FILE);
+  let fd;
+  try {
+    fd = fs.openSync(file, 'wx', 0o600);
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error;
+    let since = '';
+    try {
+      const held = JSON.parse(fs.readFileSync(file, 'utf8'));
+      since = ` (process ${held.pid}, since ${held.at})`;
+    } catch {
+      since = '';
+    }
+    throw new Error(`another publishing command is running${since}. Wait for it to finish. If none is running, one stopped without cleaning up: remove ${file} and run this again.`);
+  }
+  try {
+    fs.writeFileSync(fd, `${JSON.stringify({ pid: process.pid, at: clockNow(opts).toISOString() })}\n`);
+  } catch (error) {
+    fs.closeSync(fd);
+    fs.rmSync(file, { force: true });
+    throw error;
+  }
+  fs.closeSync(fd);
+  return () => fs.rmSync(file, { force: true });
+}
+
+const locked = (command) => (argv, opts) => {
+  const release = takeLock(opts);
+  let result;
+  try {
+    result = command(argv, opts);
+  } catch (error) {
+    release();
+    throw error;
+  }
+  if (result && typeof result.then === 'function') return result.finally(release);
+  release();
+  return result;
+};
+
+const changedPlan = (planFile) => new Error(`${planFile} changed after its dry run was proved. A plan is never edited: plan again.`);
+
+// The dry run's proof, checked once and written down with the hashes of the plan and of the dry
+// run it belongs to. The dry run on disk must be the one this plan writes. Later steps refuse a
+// plan, or a dry run as the tools now write it, that differs from the one that was proved.
+function proveDryRun(batch, log, entries, proofText, { want, planSha256, planFile, drySql, sqlFile }, opts) {
+  const drySha256 = sha256Hex(drySql);
+  const proved = lastEntry(entries, 'dry_run_ok');
+  if (proved) {
+    if (proved.plan_sha256 !== planSha256) throw changedPlan(planFile);
+    if (proved.dry_run_sha256 !== drySha256) throw new Error(`the tools now write a different ${sqlFile} from the one that was proved. Plan again.`);
+    return;
+  }
   if (proofText === undefined) throw new UsageError(`the dry run is not proved yet: run ${sqlFile} through the connector and pass its error text with --proof`);
+  let onDisk = null;
+  try {
+    onDisk = readPrivateFile(batch, sqlFile, opts).toString('utf8');
+  } catch {
+    onDisk = null;
+  }
+  if (onDisk !== drySql) throw new Error(`${sqlFile} is not the dry run this plan writes: it was changed or is missing. Plan again.`);
   if (readDryRunProof(proofText) !== want) {
     throw new Error(`that is not the proof this plan's dry run raises. Run ${sqlFile} again and pass the error text it ends with.`);
   }
-  log.add({ event: 'dry_run_ok', proof: want });
+  log.add({ event: 'dry_run_ok', proof: want, plan_sha256: planSha256, dry_run_sha256: drySha256 });
+}
+
+// The plan must be the one whose dry run was proved, when one was.
+function sameAsProved(entries, planSha256, planFile) {
+  const proved = lastEntry(entries, 'dry_run_ok');
+  if (proved && proved.plan_sha256 !== planSha256) throw changedPlan(planFile);
+  return proved;
 }
 
 function readBackArg(args) {
@@ -207,7 +293,8 @@ function nextRunSequence(batch, date, opts) {
 
 function readStagePlan(batch, run, opts) {
   if (!isRunId(run)) throw new UsageError('--run is not a staging run id (cv-stage-<date>-<batch>-<nnn>)');
-  return checkStagePlan(readBatchJson(batch, planRel(run), opts).value);
+  const { value, sha256 } = readBatchJson(batch, planRel(run), opts);
+  return { plan: checkStagePlan(value), planSha256: sha256 };
 }
 
 const writeFileFor = (plan, participantId) => `${folder(plan.run_id)}/write-${String(plan.people.findIndex((person) => person.participant_id === participantId) + 1).padStart(2, '0')}.sql`;
@@ -297,96 +384,104 @@ function stagePlanCommand(argv, opts) {
     for (const skipped of person.skipped) console.log(`  ${person.name}: ${skipped.what} left out (${skipped.why})`);
     for (const note of person.notes) console.log(`  ${person.name}: ${note}`);
   }
-  console.log(`  next: run ${dryFile} through the connector. It must fail with "cv-dry-run-ok ${dry.proof}".`);
+  console.log(`  next: run ${dryFile} through the connector. It must fail with an error that starts "cv-dry-run-ok".`);
   console.log(`  then: stage-prepare --batch ${batch} --run ${runId} --env-file <portal env file> --proof "<that error text>"`);
 }
 
 async function stagePrepareCommand(argv, opts) {
   const args = parseArgs(argv, { values: ['batch', 'run', 'env-file', 'proof'] });
   const batch = need(args, 'batch');
-  const plan = readStagePlan(batch, need(args, 'run'), opts);
+  const { plan, planSha256 } = readStagePlan(batch, need(args, 'run'), opts);
   const now = clockNow(opts);
   refuseOld(plan.created_at, now, STAGE_PLAN_MAX_AGE_MS, 'staging run');
   const log = journal(batch, plan.run_id, opts);
-  proveDryRun(log, log.entries(), args.proof, stageDryRunSql(plan).proof, `${folder(plan.run_id)}/dry-run.sql`);
+  const dry = stageDryRunSql(plan);
+  proveDryRun(batch, log, log.entries(), args.proof, {
+    want: dry.proof, planSha256, planFile: planRel(plan.run_id), drySql: dry.sql, sqlFile: `${folder(plan.run_id)}/dry-run.sql`,
+  }, opts);
 
   const entries = log.entries();
   const settled = (participantId) => Boolean(lastEntry(entries, 'written', (entry) => entry.person === participantId)
     || lastEntry(entries, 'absent', (entry) => entry.person === participantId));
+  // Someone whose video IDs or headshot exist and whose write is not confirmed comes first: what
+  // is still missing of theirs is made, then their write is written again.
   const open = objectsOf(entries).filter((object) => object.person && !settled(object.person) && ['unanswered', 'created'].includes(object.state));
-  if (open.length > 0) {
-    // Someone's video IDs or headshot exist and their write is not confirmed: their write again,
-    // or an undo when a call never answered.
-    const person = planPerson(plan, open[0].person);
-    const mine = open.filter((object) => object.person === person.participant_id);
-    if (mine.some((object) => object.state === 'unanswered')) {
-      throw new Error(`a call made for ${person.name} never answered. Run stage-undo --run ${plan.run_id} --person ${person.participant_id} first.`);
-    }
-    const playbacks = Object.fromEntries(mine.filter((object) => object.object === 'playback').map((object) => [object.item_id, object.playback_id]));
-    const file = writePrivateFile(batch, writeFileFor(plan, person.participant_id), stageWriteSql(plan, person.participant_id, playbacks).sql, opts);
-    console.log(`${person.name}: made earlier and not confirmed yet. Run ${file}, then stage-confirm --batch ${batch} --run ${plan.run_id} --person ${person.participant_id} --read-back <read_back>`);
-    return;
-  }
-  const person = plan.people.find((entry) => !settled(entry.participant_id));
+  const person = open.length > 0 ? planPerson(plan, open[0].person) : plan.people.find((entry) => !settled(entry.participant_id));
   if (!person) {
     console.log(`everyone in ${plan.run_id} is staged or undone`);
     return;
   }
+  const mine = objectsOf(entries).filter((object) => object.person === person.participant_id);
+  if (mine.some((object) => object.state === 'unanswered')) {
+    throw new Error(`a call made for ${person.name} never answered. Run stage-undo --run ${plan.run_id} --person ${person.participant_id} first.`);
+  }
+  const made = new Map(mine.filter((object) => object.state === 'created').map((object) => [object.item_id, object]));
+  const earlier = made.size;
+  const clips = person.items.filter((item) => item.item_kind === 'clip' && !made.has(item.id));
+  const shots = person.items.filter((item) => item.item_kind === 'headshot' && !made.has(item.id));
 
-  const api = clients(need(args, 'env-file'), opts);
-  const snapshot = planSnapshot(batch, plan, opts);
-  const known = knownPlaybackIds(snapshot, entries);
-  const clips = person.items.filter((item) => item.item_kind === 'clip');
-  const shots = person.items.filter((item) => item.item_kind === 'headshot');
-  // Everything is checked before anything is made.
-  for (const item of clips) {
-    const problems = assetProblems(await api.mux.getAsset(item.mux_asset_id), { assetId: item.mux_asset_id, signedPlaybackId: item.signed_playback_id, known });
-    if (problems.length > 0) throw new Error(`"${item.title}": ${problems.join('; ')}. Nothing was made for ${person.name}.`);
-  }
-  const bytes = {};
-  for (const item of shots) {
-    bytes[item.id] = readPrivateFile(batch, item.file, opts);
-    if (sha256Bytes(bytes[item.id]) !== item.content_sha256) throw new Error(`the public headshot copy for ${person.name} changed after the plan was made. Nothing was made.`);
-  }
+  if (clips.length + shots.length > 0) {
+    const api = clients(need(args, 'env-file'), opts);
+    const snapshot = planSnapshot(batch, plan, opts);
+    const known = knownPlaybackIds(snapshot, entries);
+    const nothing = earlier > 0 ? 'Nothing more was made' : 'Nothing was made';
+    // Everything still to make is checked before anything is made.
+    for (const item of clips) {
+      const problems = assetProblems(await api.mux.getAsset(item.mux_asset_id), { assetId: item.mux_asset_id, signedPlaybackId: item.signed_playback_id, known });
+      if (problems.length > 0) throw new Error(`"${item.title}": ${problems.join('; ')}. ${nothing} for ${person.name}.`);
+    }
+    const bytes = {};
+    for (const item of shots) {
+      bytes[item.id] = readPrivateFile(batch, item.file, opts);
+      if (sha256Bytes(bytes[item.id]) !== item.content_sha256) throw new Error(`the public headshot copy for ${person.name} changed after the plan was made. ${nothing}.`);
+    }
 
-  const undo = `stage-undo --batch ${batch} --run ${plan.run_id} --person ${person.participant_id} --env-file <portal env file>`;
-  const playbacks = {};
-  for (const item of clips) {
-    const attempt = newAttemptId();
-    log.add({ event: 'intent', attempt, object: 'playback', person: person.participant_id, item_id: item.id, asset_id: item.mux_asset_id });
-    let playbackId;
-    try {
-      playbackId = await api.mux.createPublicPlaybackId(item.mux_asset_id);
-    } catch (error) {
-      throw new Error(`${error.message}. Whether a video ID was made is not known: run ${undo}`);
+    const undo = `stage-undo --batch ${batch} --run ${plan.run_id} --person ${person.participant_id} --env-file <portal env file>`;
+    for (const item of clips) {
+      const attempt = newAttemptId();
+      log.add({ event: 'intent', attempt, object: 'playback', person: person.participant_id, item_id: item.id, asset_id: item.mux_asset_id });
+      let playbackId;
+      try {
+        playbackId = await api.mux.createPublicPlaybackId(item.mux_asset_id);
+      } catch (error) {
+        throw new Error(`${error.message}. Whether a video ID was made is not known: run ${undo}`);
+      }
+      log.add({ event: 'created', attempt, playback_id: playbackId });
+      made.set(item.id, { object: 'playback', item_id: item.id, playback_id: playbackId });
     }
-    log.add({ event: 'created', attempt, playback_id: playbackId });
-    playbacks[item.id] = playbackId;
-  }
-  for (const item of shots) {
-    const attempt = newAttemptId();
-    log.add({ event: 'intent', attempt, object: 'headshot', person: person.participant_id, item_id: item.id, name: item.headshot_path });
-    try {
-      await api.storage.upload(item.headshot_path, bytes[item.id]);
-    } catch (error) {
-      throw new Error(`${error.message}. Whether the file was stored is not known: run ${undo}`);
+    for (const item of shots) {
+      const attempt = newAttemptId();
+      log.add({ event: 'intent', attempt, object: 'headshot', person: person.participant_id, item_id: item.id, name: item.headshot_path });
+      try {
+        await api.storage.upload(item.headshot_path, bytes[item.id]);
+      } catch (error) {
+        throw new Error(`${error.message}. Whether the file was stored is not known: run ${undo}`);
+      }
+      log.add({ event: 'created', attempt, name: item.headshot_path });
+      made.set(item.id, { object: 'headshot', item_id: item.id, name: item.headshot_path });
     }
-    log.add({ event: 'created', attempt, name: item.headshot_path });
   }
+  const playbacks = Object.fromEntries([...made.values()].filter((object) => object.object === 'playback').map((object) => [object.item_id, object.playback_id]));
   const file = writePrivateFile(batch, writeFileFor(plan, person.participant_id), stageWriteSql(plan, person.participant_id, playbacks).sql, opts);
-  console.log(`${person.name}: ${plural(clips.length, 'public video ID')} made, ${plural(shots.length, 'headshot')} stored`);
+  const confirmLine = `stage-confirm --batch ${batch} --run ${plan.run_id} --person ${person.participant_id} --read-back <read_back>`;
+  if (earlier > 0 && clips.length + shots.length === 0) {
+    console.log(`${person.name}: made earlier and not confirmed yet. Run ${file}, then ${confirmLine}`);
+    return;
+  }
+  console.log(`${person.name}: ${plural(clips.length, 'public video ID')} made, ${plural(shots.length, 'headshot')} stored${earlier > 0 ? `, the rest made earlier (${earlier})` : ''}`);
   console.log(`  next: run ${file} through the connector, then:`);
-  console.log(`  stage-confirm --batch ${batch} --run ${plan.run_id} --person ${person.participant_id} --read-back <read_back>`);
+  console.log(`  ${confirmLine}`);
 }
 
 function stageConfirmCommand(argv, opts) {
   const args = parseArgs(argv, { values: ['batch', 'run', 'person', 'read-back'] });
   const batch = need(args, 'batch');
-  const plan = readStagePlan(batch, need(args, 'run'), opts);
+  const { plan, planSha256 } = readStagePlan(batch, need(args, 'run'), opts);
   const person = planPerson(plan, need(args, 'person'));
   const readBack = readBackArg(args);
   const log = journal(batch, plan.run_id, opts);
   const entries = log.entries();
+  if (!sameAsProved(entries, planSha256, planRel(plan.run_id))) throw new Error(`${plan.run_id} was never prepared`);
   if (lastEntry(entries, 'written', (entry) => entry.person === person.participant_id)) {
     console.log(`${person.name} was confirmed already`);
     return;
@@ -411,10 +506,11 @@ function stageConfirmCommand(argv, opts) {
 async function stageUndoCommand(argv, opts) {
   const args = parseArgs(argv, { values: ['batch', 'run', 'person', 'env-file', 'absent'] });
   const batch = need(args, 'batch');
-  const plan = readStagePlan(batch, need(args, 'run'), opts);
+  const { plan, planSha256 } = readStagePlan(batch, need(args, 'run'), opts);
   const person = planPerson(plan, need(args, 'person'));
   const log = journal(batch, plan.run_id, opts);
   const entries = log.entries();
+  sameAsProved(entries, planSha256, planRel(plan.run_id));
   if (lastEntry(entries, 'written', (entry) => entry.person === person.participant_id)) {
     throw new Error(`${person.name}'s write was confirmed. To take it back, withdraw the staged items (withdraw-plan).`);
   }
@@ -437,10 +533,20 @@ async function stageUndoCommand(argv, opts) {
   }
   const api = clients(need(args, 'env-file'), opts);
   const known = knownPlaybackIds(planSnapshot(batch, plan, opts), entries);
+  const nowMs = clockNow(opts).getTime();
+  const madeAt = (attempt) => Date.parse(lastEntry(entries, 'intent', (entry) => entry.attempt === attempt)?.at ?? '');
+  // A call that never answered and found nothing yet may still finish: it stays open until
+  // SETTLE_MS after it was made, and the undo is run again then.
+  const mayStillFinish = (object) => object.state === 'unanswered' && !(nowMs - madeAt(object.attempt) >= SETTLE_MS);
+  const waiting = [];
   let removed = 0;
   for (const object of objects) {
     if (object.object === 'headshot') {
       const done = await api.storage.remove(object.name);
+      if (!done && mayStillFinish(object)) {
+        waiting.push(object);
+        continue;
+      }
       log.add({ event: done ? 'deleted' : 'missing', attempt: object.attempt, object: 'headshot', name: object.name });
       removed += done ? 1 : 0;
       continue;
@@ -450,12 +556,23 @@ async function stageUndoCommand(argv, opts) {
       ? [object.playback_id]
       : ((await api.mux.getAsset(object.asset_id))?.playback_ids ?? [])
         .filter((entry) => entry.policy === 'public' && !known.includes(entry.id)).map((entry) => entry.id);
-    if (ids.length === 0) log.add({ event: 'missing', attempt: object.attempt, object: 'playback', asset_id: object.asset_id, playback_id: null });
+    if (ids.length === 0) {
+      if (mayStillFinish(object)) {
+        waiting.push(object);
+        continue;
+      }
+      log.add({ event: 'missing', attempt: object.attempt, object: 'playback', asset_id: object.asset_id, playback_id: null });
+    }
     for (const playbackId of ids) {
       const done = await api.mux.deletePlaybackId(object.asset_id, playbackId);
       log.add({ event: done ? 'deleted' : 'missing', attempt: object.attempt, object: 'playback', asset_id: object.asset_id, playback_id: playbackId });
       removed += done ? 1 : 0;
     }
+  }
+  if (waiting.length > 0) {
+    const after = new Date(Math.max(...waiting.map((object) => madeAt(object.attempt))) + SETTLE_MS).toISOString();
+    console.log(`${person.name}: ${plural(removed, 'outside object')} removed so far`);
+    throw new Error(`${plural(waiting.length, 'call')} that never answered may still finish, and nothing of it is there yet. Run this undo again after ${after}.`);
   }
   console.log(`${person.name}: undone; ${plural(removed, 'outside object')} removed`);
 }
@@ -467,13 +584,13 @@ async function stageUndoCommand(argv, opts) {
 function readOp(batch, op, opts) {
   const found = OP_ID.exec(op ?? '');
   if (!found) throw new UsageError('--op is an operation id (go-live-<id>, withdraw-<id> or takedown-<id>)');
-  const plan = readBatchJson(batch, planRel(op), opts).value;
+  const { value: plan, sha256: planSha256 } = readBatchJson(batch, planRel(op), opts);
   const kind = found[1];
   if (plan?.kind !== OP_KINDS[kind]) throw new Error(`${planRel(op)} is not a ${kind} plan`);
   if (kind === 'go-live') checkGoLivePlan(plan);
   if (kind === 'takedown') checkTakedownPlan(plan);
   if (kind === 'withdraw' && (!Array.isArray(plan.items) || plan.items.length === 0)) throw new Error('the withdrawal plan is incomplete');
-  return { kind, plan };
+  return { kind, plan, planSha256 };
 }
 
 function opSql(kind, plan, dryRun) {
@@ -487,7 +604,7 @@ function writeOpPlan(batch, op, kind, plan, opts) {
   const dry = opSql(kind, plan, true);
   writeJson(batch, planRel(op), plan, opts);
   const file = writePrivateFile(batch, `${folder(op)}/dry-run.sql`, dry.sql, opts);
-  console.log(`  next: run ${file} through the connector. It must fail with "cv-dry-run-ok ${dry.proof}".`);
+  console.log(`  next: run ${file} through the connector. It must fail with an error that starts "cv-dry-run-ok".`);
   console.log(`  then: prepare --batch ${batch} --op ${op} --proof "<that error text>"${kind === 'takedown' ? ' --env-file <portal env file>' : ''}`);
 }
 
@@ -599,11 +716,14 @@ async function prepareCommand(argv, opts) {
   const args = parseArgs(argv, { values: ['batch', 'op', 'proof', 'env-file'] });
   const batch = need(args, 'batch');
   const op = need(args, 'op');
-  const { kind, plan } = readOp(batch, op, opts);
+  const { kind, plan, planSha256 } = readOp(batch, op, opts);
   const log = journal(batch, op, opts);
   if (lastEntry(log.entries(), 'written')) throw new Error(`${op} is written and confirmed already`);
   refuseOld(plan.created_at, clockNow(opts), OP_PLAN_MAX_AGE_MS, kind);
-  proveDryRun(log, log.entries(), args.proof, opSql(kind, plan, true).proof, `${folder(op)}/dry-run.sql`);
+  const dry = opSql(kind, plan, true);
+  proveDryRun(batch, log, log.entries(), args.proof, {
+    want: dry.proof, planSha256, planFile: planRel(op), drySql: dry.sql, sqlFile: `${folder(op)}/dry-run.sql`,
+  }, opts);
 
   if (kind === 'takedown') {
     // The live clips stop playing before anything else changes.
@@ -621,10 +741,10 @@ async function confirmCommand(argv, opts) {
   const args = parseArgs(argv, { values: ['batch', 'op', 'read-back', 'env-file'] });
   const batch = need(args, 'batch');
   const op = need(args, 'op');
-  const { kind, plan } = readOp(batch, op, opts);
+  const { kind, plan, planSha256 } = readOp(batch, op, opts);
   const readBack = readBackArg(args);
   const log = journal(batch, op, opts);
-  if (!lastEntry(log.entries(), 'dry_run_ok')) throw new Error(`${op} was never prepared`);
+  if (!sameAsProved(log.entries(), planSha256, planRel(op))) throw new Error(`${op} was never prepared`);
   if (!lastEntry(log.entries(), 'written')) {
     if (readBack !== opSql(kind, plan, false).expected) {
       throw new Error('the read-back is not what the plan says. Nothing is confirmed; look at the tables before doing anything else.');
@@ -715,6 +835,33 @@ async function auditCommand(argv, opts) {
   }
 }
 
+// The preview's key in the database (decision 37, G8): the SHA-256 of the site's
+// STAGED_PREVIEW_SECRET, read from a local env file, or --off to remove it. Without --read-back it
+// writes the SQL to run through the connector; with it, it checks what the connector returned.
+// Neither the secret nor its hash is printed.
+function previewAccessCommand(argv, opts) {
+  const args = parseArgs(argv, { values: ['batch', 'env-file', 'set-by', 'read-back'], flags: ['off'] });
+  const batch = need(args, 'batch');
+  const off = args.off === true;
+  if (off && (args['env-file'] !== undefined || args['set-by'] !== undefined)) throw new UsageError('--off takes neither --env-file nor --set-by');
+  const secret = off ? null : readEnvFile(need(args, 'env-file'), [PREVIEW_SECRET])[PREVIEW_SECRET];
+  const { sql, expected } = previewAccessSql({ secret, setBy: off ? null : need(args, 'set-by'), off });
+  const again = `preview-access --batch ${batch} ${off ? '--off' : '--env-file <the same file> --set-by <the same name>'} --read-back <read_back>`;
+  if (args['read-back'] === undefined) {
+    const file = writePrivateFile(batch, `preview-access-${off ? 'off-' : ''}${timeLabel(clockNow(opts))}.sql`, sql, opts);
+    console.log(`next: run ${file} through the connector, then: ${again}`);
+    return;
+  }
+  if (readBackArg(args) !== expected) {
+    throw new Error(off
+      ? 'the read-back is not that of an empty table, so the preview is not off. Look at the table before doing anything else.'
+      : `the read-back is not what this ${PREVIEW_SECRET} gives, so the key in the database is not this one. Write the SQL again and run it.`);
+  }
+  console.log(off
+    ? 'the preview is off: no preview link opens the staged site until a key is set again'
+    : `the preview key is set: links signed with this ${PREVIEW_SECRET} open the staged site, and links signed with an earlier one no longer do`);
+}
+
 // The owner's private preview link (decision 37): the site's /api/preview address with an expiry
 // and a signature made with the site's STAGED_PREVIEW_SECRET, read from a local env file. Whoever
 // holds the link sees what is staged until it expires (at most 14 days) or the setting changes,
@@ -736,17 +883,18 @@ async function previewLinkCommand(argv, opts) {
 
 export const PUBLISH_COMMANDS = {
   'stage-plan': stagePlanCommand,
-  'stage-prepare': stagePrepareCommand,
-  'stage-confirm': stageConfirmCommand,
-  'stage-undo': stageUndoCommand,
+  'stage-prepare': locked(stagePrepareCommand),
+  'stage-confirm': locked(stageConfirmCommand),
+  'stage-undo': locked(stageUndoCommand),
   'go-live-brief': goLiveBriefCommand,
   'go-live-plan': goLivePlanCommand,
   'withdraw-plan': withdrawPlanCommand,
   'takedown-plan': takedownPlanCommand,
-  prepare: prepareCommand,
-  confirm: confirmCommand,
+  prepare: locked(prepareCommand),
+  confirm: locked(confirmCommand),
   verify: verifyCommand,
   audit: auditCommand,
+  'preview-access': previewAccessCommand,
   'preview-link': previewLinkCommand,
 };
 

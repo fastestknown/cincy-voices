@@ -25,6 +25,7 @@ import {
   pgJsonbText,
   readBackOf,
   readBackSql,
+  runByStatement,
   sha256Hex,
   sqlHex64,
   sqlInt,
@@ -114,6 +115,22 @@ export function leaderValue(leader, key) {
   if (key === 'expertise_tags') return Array.isArray(value) ? value.filter((tag) => typeof tag === 'string') : null;
   return typeof value === 'string' ? value : null;
 }
+
+// leaderValue in SQL, for use inside a block: what the leader row `l` holds for the key `k.key`,
+// as jsonb, in the form leaderValue gives. The two change together.
+export const LEADER_VALUE_SQL = `CASE k.key
+          WHEN 'downloads_enabled' THEN CASE WHEN (pg_catalog.to_jsonb(l) -> k.key) = 'true'::pg_catalog.jsonb
+                                             THEN 'true'::pg_catalog.jsonb ELSE 'false'::pg_catalog.jsonb END
+          WHEN 'visibility' THEN CASE WHEN (pg_catalog.to_jsonb(l) ->> k.key) = 'public'
+                                      THEN '"public"'::pg_catalog.jsonb ELSE '"private"'::pg_catalog.jsonb END
+          WHEN 'expertise_tags' THEN CASE WHEN pg_catalog.jsonb_typeof(pg_catalog.to_jsonb(l) -> k.key) = 'array'
+            THEN (SELECT coalesce(pg_catalog.jsonb_agg(e.value ORDER BY e.ordinality), '[]'::pg_catalog.jsonb)
+                    FROM pg_catalog.jsonb_array_elements(pg_catalog.to_jsonb(l) -> k.key) WITH ORDINALITY AS e(value, ordinality)
+                   WHERE pg_catalog.jsonb_typeof(e.value) = 'string')
+            ELSE 'null'::pg_catalog.jsonb END
+          ELSE CASE WHEN pg_catalog.jsonb_typeof(pg_catalog.to_jsonb(l) -> k.key) = 'string'
+                    THEN pg_catalog.to_jsonb(l) -> k.key ELSE 'null'::pg_catalog.jsonb END
+        END`;
 
 // The leader-row values a person's staged profile sets. Someone new whose row is still private
 // gets every public column set or cleared, together with the switch to public (Task B4): their
@@ -556,7 +573,7 @@ export function buildWithdrawal({ snapshot, itemIds, reason, by, withdrawalId, n
 export function withdrawalSql(plan, { dryRun = false } = {}) {
   if (!isObject(plan) || plan.kind !== WITHDRAWAL_KIND) throw refuse('not a withdrawal plan');
   const ids = plan.items.map((item) => item.id);
-  const body = [withdrawStatements(ids, plan.reason, plan.by), ...(dryRun ? [dryRunRaise(plan.nonce, 'v_rows')] : [])].join('\n');
+  const body = [runByStatement(plan.created_at), withdrawStatements(ids, plan.reason, plan.by), ...(dryRun ? [dryRunRaise(plan.nonce, 'v_rows')] : [])].join('\n');
   const block = doBlock({ declare: ['v_rows integer;'], body });
   if (dryRun) return { sql: `${block}\n`, proof: dryRunProof(plan.nonce, ids.length) };
   const readBack = readBackSql({

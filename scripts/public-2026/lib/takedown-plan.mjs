@@ -14,11 +14,18 @@
 // A person's takedown covers every live clip they own or appear in, and the group clips of
 // others too: the ledger lists who is on camera for exactly this. Taken down at their own
 // request, the reason names them ("participant_request:<their id>"), and the rules then keep
-// anything of theirs from being staged again (eligibility.mjs).
+// anything of theirs from being staged again until the owner says so (eligibility.mjs).
+//
+// A clip that comes down takes back the lead quote it gave. Undoing a quote never puts back an
+// older one whose own clip is no longer live. Someone new to the site in 2026 whose last live
+// clip comes down goes back to private, headshot and all (decision 26: a new profile is shown
+// with its clips).
+//
+// The block refuses to run more than RUN_BY_MS after the plan was made (sql.mjs).
 //
 // Pure: no files, network, environment or clock.
 import { isDeepStrictEqual } from 'node:util';
-import { TAKEDOWN_REASON_PERSON_REQUEST } from './eligibility.mjs';
+import { STAGED_TAKEDOWN_PREFIX, TAKEDOWN_REASON_PERSON_REQUEST } from './eligibility.mjs';
 import { isUuid } from './inputs.mjs';
 import {
   doBlock,
@@ -26,6 +33,7 @@ import {
   dryRunRaise,
   readBackOf,
   readBackSql,
+  runByStatement,
   sqlInt,
   sqlJsonb,
   sqlText,
@@ -160,7 +168,23 @@ export function buildTakedown({ snapshot, snapshotSha256 = null, target, reason,
     }
   }
 
-  // A clip that comes down takes back the lead quote it gave, on any profile that stays up.
+  // Someone new to the site in 2026 is shown with their clips (decision 26). One whose last live
+  // clip comes down goes back to private, with their headshot, as before they went live.
+  const down = new Set(clips.map((row) => row.id));
+  const joined = new Set(published.filter((profile) => profile.leader_values?.visibility === 'public').map((profile) => profile.leader_id));
+  for (const leaderId of [...new Set(clips.map((row) => row.leader_id))].sort()) {
+    const leader = leaders.get(leaderId);
+    if (restores.has(leaderId) || !joined.has(leaderId) || !leader || leaderValue(leader, 'visibility') !== 'public') continue;
+    if (live.some((row) => row.item_kind === 'clip' && row.leader_id === leaderId && !down.has(row.id))) continue;
+    restores.set(leaderId, { leader_id: leaderId, ...restoreValues(leader, published.filter((row) => row.leader_id === leaderId)) });
+    for (const row of live.filter((entry) => entry.item_kind === 'headshot' && entry.leader_id === leaderId)) if (!shots.includes(row)) shots.push(row);
+    const who = names[published.find((profile) => profile.leader_id === leaderId)?.participant_id] ?? 'someone';
+    notes.push(`${who} joined the site in 2026 and would have no clip left on it, so their profile goes back to private and their headshot comes down too (decision 26)`);
+  }
+
+  // A clip that comes down takes back the lead quote it gave, on any profile that stays up. An
+  // older quote is put back only while the clip it came from is still live.
+  const liveFormats = new Set(live.filter((row) => row.item_kind === 'clip').map((row) => row.format_id));
   const formatsDown = new Map();
   for (const row of clips) {
     if (restores.has(row.leader_id)) continue;
@@ -172,7 +196,10 @@ export function buildTakedown({ snapshot, snapshotSha256 = null, target, reason,
     if (!leader) continue;
     const result = restoreValues(leader, published.filter((profile) => profile.leader_id === leaderId), {
       keys: ['hero_quote'],
-      undo: (profile) => formats.has(profile.evidence?.lead_quote?.format_id),
+      undo: (profile) => {
+        const source = profile.evidence?.lead_quote?.format_id ?? null;
+        return source !== null && (formats.has(source) || !liveFormats.has(source));
+      },
     });
     if (Object.keys(result.restore).length > 0) {
       restores.set(leaderId, { leader_id: leaderId, ...result });
@@ -309,7 +336,7 @@ ${countCheck('headshot paths cleared', row.shown ? 1 : 0)}`);
 ${countCheck('ledger rows stamped', stamped.length)}`);
   }
   if (plan.staged.length > 0) {
-    parts.push(`${withdrawStatements(plan.staged.map((row) => row.id), `taken down: ${plan.reason}`, plan.by)}
+    parts.push(`${withdrawStatements(plan.staged.map((row) => row.id), `${STAGED_TAKEDOWN_PREFIX}${plan.reason}`, plan.by)}
   v_total := v_total + v_rows;`);
   }
   return parts;
@@ -326,7 +353,7 @@ function plannedCount(plan) {
 
 export function takedownSql(plan, { dryRun = false } = {}) {
   checkTakedownPlan(plan);
-  const body = [...statements(plan), ...(dryRun ? [dryRunRaise(plan.nonce, 'v_total')] : [])].join('\n');
+  const body = [runByStatement(plan.created_at), ...statements(plan), ...(dryRun ? [dryRunRaise(plan.nonce, 'v_total')] : [])].join('\n');
   const block = doBlock({ declare: ['v_rows integer;', 'v_total integer := 0;'], body });
   if (dryRun) return { sql: `${block}\n`, proof: dryRunProof(plan.nonce, plannedCount(plan)) };
 

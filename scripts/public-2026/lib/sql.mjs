@@ -112,6 +112,22 @@ export function doBlock({ declare = [], body }) {
   return `DO ${tag}\n${inner}\n${tag};`;
 }
 
+// How long after it is planned a go-live, withdrawal or takedown may still run. Its block, dry run
+// and write alike, starts by refusing to run after that, so a write prepared and then forgotten
+// cannot be run later against a site that has moved on.
+export const RUN_BY_MS = 30 * 60 * 1000;
+
+export const runByTime = (createdAt) => new Date(Date.parse(createdAt) + RUN_BY_MS).toISOString();
+
+// The first statement of such a block.
+export function runByStatement(createdAt) {
+  if (typeof createdAt !== 'string' || Number.isNaN(Date.parse(createdAt))) throw refuse('a run-by time needs the time the plan was made');
+  const deadline = runByTime(createdAt);
+  return `  IF pg_catalog.clock_timestamp() > ${sqlTimestamp(deadline)} THEN
+    RAISE EXCEPTION 'cv-expired: this had to run by %. Nothing was changed. Plan it again.', ${sqlText(deadline)};
+  END IF;`;
+}
+
 // The last line of a dry run. `nonce` is the plan's own, `count` what the block wrote.
 export function dryRunRaise(nonce, countExpression) {
   if (typeof nonce !== 'string' || !/^[0-9a-f]{16,64}$/.test(nonce)) throw refuse('a dry run needs a hex nonce');

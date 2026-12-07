@@ -30,6 +30,9 @@ const YEAR_PAGE = '/2026';
 const SHOWN_ON_PROFILE = Object.freeze({ name: 'name', role: 'role', company: 'company', hero_quote: 'lead quote' });
 const REQUEST_TIMEOUT_MS = 20_000;
 const PAGE = new Set(['shows', 'lacks', 'gone']);
+// The answers that show an address no longer serves: missing (404, 410), refused (403), or the
+// storage service's answer for a missing file (400).
+const STOPPED = new Set([400, 403, 404, 410]);
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const filled = (value) => typeof value === 'string' && value.trim() !== '';
@@ -77,7 +80,8 @@ const holds = (text, find) => find.any.some((needle) => text.includes(needle));
 //   lacks    the page answers 200 without `find`, or is not there
 //   gone     the page is not there
 //   plays    the address answers 200
-//   stopped  the address answers with a 4xx status
+//   stopped  the address answers 400, 403, 404 or 410 (a rate limit or any other 4xx is not
+//            proof that it stopped, so it leaves the check not checked)
 //
 // site            the site's origin (siteOrigin)
 // storageOrigin   the storage service's origin, where the public headshots are served
@@ -93,7 +97,7 @@ export function verifyChecks({ kind, plan, snapshot, site, storageOrigin } = {})
   const notes = [];
   const seen = new Set();
   const add = (check) => {
-    const key = JSON.stringify([check.expect, check.url ?? null, check.signed ?? null, check.find ?? null]);
+    const key = JSON.stringify([check.expect, check.url ?? null, check.signed ?? null, check.find ?? null, check.blocked ? check.what : null]);
     if (seen.has(key)) return;
     seen.add(key);
     checks.push(check);
@@ -113,14 +117,19 @@ export function verifyChecks({ kind, plan, snapshot, site, storageOrigin } = {})
   };
   const stream = (what, playbackId, expect) => add({ what, expect, url: `https://stream.mux.com/${playbackId}.m3u8` });
   const file = (what, name, expect) => add({ what, expect, url: `${storageOrigin}/storage/v1/object/public/${PUBLIC_HEADSHOT_BUCKET}/${name}` });
-  // The portal's own copy of a clip: the snapshot's video for that format, on the same asset.
+  // The portal's own copy of a clip: the snapshot's video for that format, on the same asset. When
+  // the portal has since moved the clip to another video, its copy is the one it plays now. When
+  // the snapshot has none at all, the check is listed as not checked, never left out.
   const privateCopy = (title, formatId, assetId) => {
-    const clip = snapshot.clips.find((entry) => entry.format_id === formatId && entry.video?.asset_id === assetId && filled(entry.video?.playback_id));
+    const what = `"${title}": the private version still plays with a signed link`;
+    const playable = snapshot.clips.filter((entry) => entry.format_id === formatId && filled(entry.video?.playback_id));
+    const clip = playable.find((entry) => entry.video?.asset_id === assetId) ?? playable[0];
     if (!clip) {
-      notes.push(`"${title}": the portal's private copy is not in this snapshot (a newer version may have replaced it), so its playback was not checked`);
+      add({ what, expect: 'plays', url: null, blocked: 'the portal\'s private copy is not in this snapshot' });
       return;
     }
-    add({ what: `"${title}": the private version still plays with a signed link`, expect: 'plays', signed: clip.video.playback_id });
+    if (clip.video.asset_id !== assetId) notes.push(`"${title}": the portal now plays another video for this clip, so its private check uses that one`);
+    add({ what, expect: 'plays', signed: clip.video.playback_id });
   };
   const titleOf = (row) => row.title ?? row.format_id ?? 'a clip';
 
@@ -266,6 +275,7 @@ export function judgeAnswer(check, answer) {
   const { status } = answer;
   if (status >= 500) return unchecked(`the server answered ${status}`);
   if (status >= 300 && status < 400) return unchecked(`it answered with a redirect (${status})`);
+  if (status === 429) return unchecked('it answered 429 (too many requests)');
   const gone = status === 404 || status === 410;
   switch (check.expect) {
     case 'shows':
@@ -285,7 +295,7 @@ export function judgeAnswer(check, answer) {
       if (status >= 400) return fail(`it answered ${status}`);
       return unchecked(`it answered ${status}`);
     case 'stopped':
-      if (status >= 400) return ok();
+      if (STOPPED.has(status)) return ok();
       if (status === 200) return fail('it still answers');
       return unchecked(`it answered ${status}`);
     default:

@@ -39,7 +39,7 @@ import {
 const FIXTURE_URL = new URL('./fixtures/public-2026/inputs.valid.json', import.meta.url);
 const FIXTURE = JSON.parse(fs.readFileSync(FIXTURE_URL, 'utf8'));
 
-const FULL = '00000000-0000-4000-8000-0000000000a1'; // has all five sections
+const FULL = '00000000-0000-4000-8000-0000000000a1'; // has all six sections
 const NEW_IN_2026 = '00000000-0000-4000-8000-0000000000a2'; // public_leader_id is null
 const EMPTY = '00000000-0000-4000-8000-0000000000a3'; // an empty object
 const FAMILY = 'sample-clip-family-1';
@@ -65,6 +65,7 @@ const SECTION_FIELDS = {
   delivery: ['notice_at', 'gmail_message_id', 'confirmed_at'],
   exception: ['reference', 'recorded_at'],
   headshot: ['deliverable_id', 'use_retouched'],
+  restage: ['reference', 'recorded_at'],
 };
 const TIMESTAMP_FIELDS = [
   ['match', 'confirmed_at'],
@@ -72,6 +73,7 @@ const TIMESTAMP_FIELDS = [
   ['delivery', 'notice_at'],
   ['delivery', 'confirmed_at'],
   ['exception', 'recorded_at'],
+  ['restage', 'recorded_at'],
 ];
 
 test('the valid fixture is accepted and has the shapes it should', () => {

@@ -35,7 +35,9 @@ test('staging goes one person at a time: proof, video IDs and headshot, write, r
   const { lines, plan, proof } = await planAndProve(t, s);
   assert.equal(lines[0], `staging run ${RUN} planned`);
   assert.equal(lines[1], '  2 people: 1 profile, 1 headshot, 5 clips');
-  assert.ok(lines.some((line) => line.includes(`cv-dry-run-ok ${NONCE}:7`)));
+  // The proof the dry run must raise is never printed, so it cannot be passed back without running it.
+  assert.ok(lines.some((line) => line.includes('It must fail with an error that starts "cv-dry-run-ok"')));
+  assert.ok(!lines.some((line) => line.includes(`${NONCE}:7`)));
   const shot = plan.people[1].items.find((item) => item.item_kind === 'headshot');
   assert.deepEqual(fs.readFileSync(path.join(s.dir, shot.file)), CLEAN_JPEG);
   assert.ok(fs.existsSync(path.join(s.publish(RUN), 'dry-run.sql')));

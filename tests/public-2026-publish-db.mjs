@@ -1,6 +1,7 @@
 // The publishing commands against the real migration, in a throwaway PostgreSQL 17 container with
-// no network: staging, a withdrawal, the go-live with a hold, and three takedowns, in the order the
-// runbook gives them. The session's part is played by psql here: each SQL file a command writes is
+// no network: staging, the preview's key, a withdrawal, the go-live with a hold, and two takedowns,
+// in the order the runbook gives them, with the go-live's own refusals (past its run-by time, or a
+// profile row changed after the plan) tried first. The session's part is played by psql here: each SQL file a command writes is
 // sent as one string, the way the Supabase connector sends it, and what comes back (the dry run's
 // error text, the read_back value) goes to the next command. The video host and the public bucket
 // are the fakes from the command tests. Each snapshot is the sample batch's, with the site's leader
@@ -17,7 +18,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { main } from '../scripts/public-2026/cli.mjs';
 import { captureLabel, publicStateSql, sha256Hex, siteLeadersSql } from '../scripts/public-2026/lib/snapshot.mjs';
-import { EMPTY_READ_BACK, sqlText, sqlTextOrNull, sqlUuid } from '../scripts/public-2026/lib/sql.mjs';
+import { EMPTY_READ_BACK, runByTime, sqlText, sqlTextOrNull, sqlUuid } from '../scripts/public-2026/lib/sql.mjs';
 import {
   GUEST,
   IMAGE_BYTES,
@@ -89,6 +90,7 @@ function seedSql(snapshot) {
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cv-publishtest-'));
 const dir = path.join(tmp, BATCH);
 const envFile = path.join(tmp, 'portal.env');
+const siteEnv = path.join(tmp, 'site.env');
 const base = baseSnapshot();
 const hosts = fakeHosts(sampleAssets(base));
 const reencode = (source) => ({
@@ -151,7 +153,20 @@ function dryRun(op) {
 const writeFile = (op, name) => value(sqlOf(op, name));
 const visitorLeaders = () => asVisitor('SELECT coalesce(string_agg(name, \'|\' ORDER BY name), \'\') FROM public.cincy_voices_leaders');
 const visitorClips = () => asVisitor('SELECT coalesce(string_agg(title, \'|\' ORDER BY title), \'\') FROM public.cincy_voices_public_clips');
-const preview = () => JSON.parse(asVisitor(`SELECT public.cincy_voices_staged_preview(${sqlText(SECRET)})::text`));
+const preview = (secret = SECRET) => JSON.parse(asVisitor(`SELECT public.cincy_voices_staged_preview(${sqlText(secret)})::text`));
+const previewRefused = (secret = SECRET) => {
+  const result = psql(`SELECT public.cincy_voices_staged_preview(${sqlText(secret)})::text`, { role: 'anon' });
+  return result.status !== 0 && /preview refused/.test(result.stderr);
+};
+
+// preview-access as the session runs it: the command writes the SQL, the connector runs it, and
+// the command checks the read-back.
+async function previewAccess(args) {
+  const written = await run(['preview-access', '--batch', BATCH, ...args]);
+  const file = /^next: run (\S+) through the connector/.exec(written[0])?.[1];
+  assert.ok(file, written.join('\n'));
+  return run(['preview-access', '--batch', BATCH, ...args, '--read-back', value(fs.readFileSync(file, 'utf8'))]);
+}
 const leaderRow = (id) => JSON.parse(value(`SELECT pg_catalog.jsonb_build_object('name', name, 'role', role, 'company', company,
     'bio_summary', bio_summary, 'hero_quote', hero_quote, 'expertise_tags', expertise_tags, 'headshot_path', headshot_path,
     'visibility', visibility)::text FROM public.cincy_voices_leaders WHERE id = ${sqlUuid(id)}`));
@@ -189,6 +204,7 @@ try {
     'MUX_TOKEN_ID=sampletokenid', 'MUX_TOKEN_SECRET=sampletokensecret',
     `NEXT_PUBLIC_SUPABASE_URL=${STORAGE_ORIGIN}`, 'SUPABASE_SERVICE_ROLE_KEY=sample-service-key', '',
   ].join('\n'));
+  fs.writeFileSync(siteEnv, `STAGED_PREVIEW_SECRET=${SECRET}\n`);
   const before = { leaders: visitorLeaders(), clips: visitorClips() };
   assert.deepEqual(before, { leaders: 'Robin Returning', clips: '' });
 
@@ -232,8 +248,10 @@ try {
   assert.match(hidden.stderr, /permission denied/);
   ok('staging changes nothing a visitor sees, and a visitor cannot read what is staged');
 
-  value(`INSERT INTO public.cincy_voices_preview_access (secret_sha256, set_by)
-         VALUES (pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(${sqlText(SECRET)}, 'UTF8')), 'hex'), 'Sample Owner')`);
+  assert.ok(previewRefused(), 'no key, no preview');
+  const keySet = await previewAccess(['--env-file', siteEnv, '--set-by', 'Sample Owner']);
+  assert.deepEqual(keySet, ['the preview key is set: links signed with this STAGED_PREVIEW_SECRET open the staged site, and links signed with an earlier one no longer do']);
+  assert.equal(value('SELECT set_by FROM public.cincy_voices_preview_access'), 'Sample Owner');
   const shown = preview();
   assert.deepEqual(shown.leaders.map((l) => l.name).sort(), ['Nell Newcomer', 'Robin Returning']);
   const shot = stagePlan.people[1].items.find((item) => item.item_kind === 'headshot');
@@ -244,7 +262,20 @@ try {
   assert.deepEqual(shown.clips.map((c) => c.title).sort(), [TITLES.n1, TITLES.n2, TITLES.n3, TITLES.rg, TITLES.r1]);
   assert.ok(shown.clips.every((c) => /^madepublic\d+$/.test(c.mux_playback_id)));
   assert.deepEqual(hosts.files.get(shot.headshot_path), CLEAN_JPEG);
-  ok('the private preview shows the staged people and clips as they will look');
+  ok('preview-access sets the key; the private preview shows the staged people and clips as they will look');
+
+  const ROTATED = `${SECRET}-rotated`;
+  fs.writeFileSync(siteEnv, `STAGED_PREVIEW_SECRET=${ROTATED}\n`);
+  await previewAccess(['--env-file', siteEnv, '--set-by', 'Sample Owner']);
+  assert.ok(previewRefused(SECRET), 'a new key ends the old one');
+  assert.equal(preview(ROTATED).leaders.length, 2);
+  assert.deepEqual(await previewAccess(['--off']), ['the preview is off: no preview link opens the staged site until a key is set again']);
+  assert.equal(value('SELECT count(*) FROM public.cincy_voices_preview_access'), '0');
+  assert.ok(previewRefused(ROTATED));
+  fs.writeFileSync(siteEnv, `STAGED_PREVIEW_SECRET=${SECRET}\n`);
+  await previewAccess(['--env-file', siteEnv, '--set-by', 'Sample Owner']);
+  assert.equal(preview().leaders.length, 2);
+  ok('a new key ends the old one at once, --off ends the preview for everyone, and the key can be set again');
 
   // 2. A withdrawal before the go-live.
   snapshotNow();
@@ -280,6 +311,24 @@ try {
   ok('the go-live dry run ends in its proof and leaves nothing behind');
 
   await run(['prepare', '--batch', BATCH, '--op', goLiveOp, '--proof', goLiveProof]);
+  const deadline = runByTime(readJson(opFile(goLiveOp, 'plan.json')).created_at);
+  const expired = psql(sqlOf(goLiveOp, 'write.sql').replaceAll(deadline, '2026-01-01T00:00:00.000Z'));
+  assert.notEqual(expired.status, 0);
+  assert.match(expired.stderr, /cv-expired: this had to run by 2026-01-01T00:00:00\.000Z\. Nothing was changed\. Plan it again\./);
+  assert.equal(value(`SELECT (SELECT count(*) FROM public.cincy_voices_go_lives) || '|'
+    || (SELECT count(*) FROM public.cincy_voices_staged_items WHERE status = 'staged')`), '0|6');
+  ok('the go-live write refuses to run past its run-by time, and changes nothing');
+
+  value(`UPDATE public.cincy_voices_leaders SET role = 'Changed by hand' WHERE id = ${sqlUuid(ROW_NEWCOMER)}`);
+  const moved = psql(sqlOf(goLiveOp, 'write.sql'));
+  assert.notEqual(moved.status, 0);
+  const profileItem = stagePlan.people[1].items.find((item) => item.item_kind === 'profile');
+  assert.match(moved.stderr, new RegExp(`cv-go-live: the profile row of staged item ${profileItem.id} changed after it was staged\\. Nothing was changed\\.`));
+  assert.equal(value(`SELECT (SELECT count(*) FROM public.cincy_voices_go_lives) || '|' || role FROM public.cincy_voices_leaders
+    WHERE id = ${sqlUuid(ROW_NEWCOMER)}`), '0|Changed by hand');
+  value(`UPDATE public.cincy_voices_leaders SET role = NULL WHERE id = ${sqlUuid(ROW_NEWCOMER)}`);
+  ok('the go-live write refuses when a profile row it would write changed after the plan, and changes nothing');
+
   const goLiveReadBack = writeFile(goLiveOp, 'write.sql');
   assert.notEqual(psql(sqlOf(goLiveOp, 'write.sql')).status, 0, 'the same go-live a second time is refused');
   assert.deepEqual(await run(['confirm', '--batch', BATCH, '--op', goLiveOp, '--read-back', goLiveReadBack, '--env-file', envFile]),
@@ -297,22 +346,35 @@ try {
   assert.deepEqual(preview(), { leaders: [], clips: [] }, 'nothing is left staged');
   ok('the go-live publishes exactly what the plan lists in one write, withdraws the hold and removes its video ID');
 
-  // 4. One clip taken down; the lead quote it gave goes with it.
+  // 4. The newcomer's one live clip taken down: with no clip left, their profile goes back to
+  // private and their headshot comes down too (decision 26).
   snapshotNow();
   const clipDown = await run(['takedown-plan', '--batch', BATCH, '--clip', N1, '--reason', 'owner decision', '--by', 'Sample Owner']);
   const clipOp = /^takedown (takedown-\S+) planned \(reason: owner decision\)$/.exec(clipDown[0])?.[1];
   assert.ok(clipOp, clipDown.join('\n'));
-  assert.ok(clipDown.includes(`  clip "${TITLES.n1}" (Nell Newcomer)`), clipDown.join('\n'));
-  assert.ok(clipDown.includes('  profile row put back: hero_quote'), clipDown.join('\n'));
+  assert.deepEqual(clipDown.slice(1), [
+    `  clip "${TITLES.n1}" (Nell Newcomer)`,
+    '  headshot of Nell Newcomer',
+    '  profile row put back: name, role, company, bio_summary, hero_quote, visibility',
+    '  note: Nell Newcomer joined the site in 2026 and would have no clip left on it, so their profile goes back to private and their headshot comes down too (decision 26)',
+    `  next: run ${opFile(clipOp, 'dry-run.sql')} through the connector. It must fail with an error that starts "cv-dry-run-ok".`,
+    `  then: prepare --batch ${BATCH} --op ${clipOp} --proof "<that error text>" --env-file <portal env file>`,
+  ]);
   const clipPrepared = await run(['prepare', '--batch', BATCH, '--op', clipOp, '--proof', dryRun(clipOp), '--env-file', envFile]);
   assert.equal(clipPrepared[0], '  1 public video ID deleted at the video host');
   assert.deepEqual(publicIdsAt('asset3'), [], 'the clip stops playing before the write');
-  assert.deepEqual(await run(['confirm', '--batch', BATCH, '--op', clipOp, '--read-back', writeFile(clipOp, 'write.sql')]),
-    ['takedown confirmed: 1 clip, 0 headshots taken down']);
+  assert.equal(hosts.files.size, 1, 'the headshot file stays until the write is proved');
+  assert.deepEqual(await run(['confirm', '--batch', BATCH, '--op', clipOp, '--read-back', writeFile(clipOp, 'write.sql'), '--env-file', envFile]),
+    ['  1 outside object removed', 'takedown confirmed: 1 clip, 1 headshot taken down']);
   assert.equal(visitorClips(), [TITLES.rg, TITLES.r1].join('|'));
-  assert.equal(leaderRow(ROW_NEWCOMER).hero_quote, null);
-  assert.equal(value(`SELECT takedown_reason FROM public.cincy_voices_publication_ledger WHERE format_id = ${sqlText(N1)}`), 'owner decision');
-  ok('a clip takedown stops it playing first, then removes it and the lead quote it gave');
+  assert.equal(visitorLeaders(), 'Robin Returning');
+  assert.deepEqual(leaderRow(ROW_NEWCOMER), {
+    name: 'Sample Person', role: null, company: null, bio_summary: null, hero_quote: null, expertise_tags: [], headshot_path: null, visibility: 'private',
+  });
+  assert.equal(hosts.files.size, 0);
+  assert.equal(value(`SELECT string_agg(item_kind || ':' || takedown_reason, '|' ORDER BY item_kind) FROM public.cincy_voices_publication_ledger
+    WHERE participant_id = ${sqlUuid(NEWCOMER)}`), 'clip:owner decision|headshot:owner decision');
+  ok('the last clip of someone new comes down with their headshot, and their row goes back to what it was before');
 
   // 5. A guest taken down at their own request: the group clip they appear in comes down.
   snapshotNow();
@@ -328,23 +390,11 @@ try {
   assert.equal(value(`SELECT takedown_reason FROM public.cincy_voices_publication_ledger WHERE format_id = ${sqlText(RG)}`), `participant_request:${GUEST}`);
   ok('a person taken down at their request takes the group clip they appear in down with them');
 
-  // 6. The newcomer taken down at their own request: their row goes back to what it was.
+  // 6. Nothing of the newcomer's is left live or staged, so a takedown of them finds nothing to do.
   snapshotNow();
-  const newcomerDown = await run(['takedown-plan', '--batch', BATCH, '--person', NEWCOMER, '--reason', 'participant_request', '--by', 'Sample Owner']);
-  const newcomerOp = new RegExp(`^takedown (takedown-\\S+) planned \\(reason: participant_request:${NEWCOMER}\\)$`).exec(newcomerDown[0])?.[1];
-  assert.ok(newcomerOp, newcomerDown.join('\n'));
-  assert.ok(newcomerDown.includes('  headshot of Nell Newcomer'), newcomerDown.join('\n'));
-  assert.ok(newcomerDown.includes('  profile row put back: name, role, company, bio_summary, visibility'), newcomerDown.join('\n'));
-  await run(['prepare', '--batch', BATCH, '--op', newcomerOp, '--proof', dryRun(newcomerOp)]);
-  assert.equal(hosts.files.size, 1, 'the headshot file stays until the write is proved');
-  assert.deepEqual(await run(['confirm', '--batch', BATCH, '--op', newcomerOp, '--read-back', writeFile(newcomerOp, 'write.sql'), '--env-file', envFile]),
-    ['  1 outside object removed', 'takedown confirmed: 0 clips, 1 headshot taken down']);
-  assert.equal(visitorLeaders(), 'Robin Returning');
-  assert.deepEqual(leaderRow(ROW_NEWCOMER), {
-    name: 'Sample Person', role: null, company: null, bio_summary: null, hero_quote: null, expertise_tags: [], headshot_path: null, visibility: 'private',
-  });
-  assert.equal(hosts.files.size, 0);
-  ok('a person taken down at their request leaves their row as it was before, and their headshot file is gone');
+  await assert.rejects(() => run(['takedown-plan', '--batch', BATCH, '--person', NEWCOMER, '--reason', 'participant_request', '--by', 'Sample Owner']),
+    /nothing of that is live or staged/);
+  ok('once someone new is down, a takedown of them finds nothing more to take down');
 
   // What is left outside matches what is left live.
   const live = value('SELECT string_agg(mux_playback_id, \'|\') FROM public.cincy_voices_public_clips');

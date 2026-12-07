@@ -224,6 +224,11 @@ test('an answer that is not clear is never a pass', async () => {
   assert.equal(judgeAnswer({ what: 'file', expect: 'stopped', url: 'x' }, { status: 400 }).outcome, 'ok');
   assert.equal(judgeAnswer({ what: 'file', expect: 'stopped', url: 'x' }, { status: 200 }).outcome, 'fail');
   assert.equal(judgeAnswer({ what: 'video', expect: 'plays', url: 'x' }, { status: 403 }).outcome, 'fail');
+  // Only an answer that shows the address no longer serves counts as stopped.
+  for (const status of [403, 404, 410]) assert.equal(judgeAnswer({ what: 'video', expect: 'stopped', url: 'x' }, { status }).outcome, 'ok', String(status));
+  for (const status of [401, 408, 412, 429]) assert.equal(judgeAnswer({ what: 'video', expect: 'stopped', url: 'x' }, { status }).outcome, 'unchecked', String(status));
+  assert.equal(judgeAnswer({ what: 'video', expect: 'plays', url: 'x' }, { status: 429 }).outcome, 'unchecked');
+  assert.equal(judgeAnswer(page, { status: 429 }).outcome, 'unchecked');
 
   const checks = [
     page,

@@ -22,13 +22,14 @@ import {
   dryRunRaise,
   readBackOf,
   readBackSql,
+  runByStatement,
   sqlJsonb,
   sqlText,
   sqlTimestamp,
   sqlUuid,
   sqlUuidArray,
 } from './sql.mjs';
-import { PLAN_SCHEMA_VERSION, leaderValue, leftOutside, requireFreshSnapshot, withdrawStatements } from './stage-plan.mjs';
+import { LEADER_VALUE_SQL, PLAN_SCHEMA_VERSION, leaderValue, leftOutside, requireFreshSnapshot, withdrawStatements } from './stage-plan.mjs';
 
 export const GO_LIVE_PLAN_KIND = 'cv-public-2026-go-live-plan';
 export const HOLD_REASON = 'held at the go-live';
@@ -202,12 +203,26 @@ export function sortStaged({ snapshot, inputs, now, approvedAt, approvedBy, goLi
     return { row, why };
   });
 
-  // Someone whose profile is not public yet goes public all at once: their profile and a
-  // headshot (this one, or one already live) together, or nothing of theirs, as at staging. A
-  // held headshot holds them all.
-  const liveShots = new Set(snapshot.public_state.ledger
-    .filter((row) => row.item_kind === 'headshot' && row.takedown_at === null && !row.is_drill)
-    .map((row) => row.leader_id));
+  // A lead quote comes from one of their clips. It goes live only with that clip, or while that
+  // clip is live already: holding the clip, or the clip failing its check, keeps the profile
+  // staged too, until the profile is staged again with another quote.
+  const live = snapshot.public_state.ledger.filter((row) => row.takedown_at === null && !row.is_drill);
+  const liveFormats = new Set(live.filter((row) => row.item_kind === 'clip').map((row) => row.format_id));
+  const goingFormats = new Set(verdicts.filter((verdict) => verdict.row.item_kind === 'clip' && verdict.why.length === 0).map((verdict) => verdict.row.format_id));
+  for (const verdict of verdicts) {
+    const { row } = verdict;
+    if (row.item_kind !== 'profile' || !isObject(row.leader_values) || !Object.hasOwn(row.leader_values, 'hero_quote')) continue;
+    const source = row.evidence?.lead_quote?.format_id ?? null;
+    if (source === null || goingFormats.has(source) || liveFormats.has(source)) continue;
+    const title = staged.find((other) => other.item_kind === 'clip' && other.format_id === source)?.title ?? source;
+    verdict.why.push(`its lead quote comes from the clip "${title}", which is not going live with it; let that clip go live too, or stage the profile again with another quote`);
+  }
+
+  // Someone whose profile is not public yet goes public all at once: their profile, a headshot
+  // (this one, or one already live) and at least one clip (going now, or live already) together,
+  // or nothing of theirs, as at staging. A held headshot holds them all.
+  const liveShots = new Set(live.filter((row) => row.item_kind === 'headshot').map((row) => row.leader_id));
+  const liveClipLeaders = new Set(live.filter((row) => row.item_kind === 'clip').map((row) => row.leader_id));
   const byPerson = new Map();
   for (const verdict of verdicts) {
     if (!byPerson.has(verdict.row.participant_id)) byPerson.set(verdict.row.participant_id, []);
@@ -222,7 +237,9 @@ export function sortStaged({ snapshot, inputs, now, approvedAt, approvedBy, goLi
       ? 'their profile is not public and is not going live with them, so nothing of theirs would show'
       : !going('profile') || !(going('headshot') || liveShots.has(leaderId))
         ? 'they are new to the site, and their profile or headshot is not going live with them'
-        : null;
+        : !(going('clip') || liveClipLeaders.has(leaderId))
+          ? 'they are new to the site, and no clip of theirs is going live with them'
+          : null;
     if (missing) for (const verdict of group) if (!verdict.why.includes(missing)) verdict.why.push(missing);
   }
 
@@ -375,14 +392,33 @@ export function checkGoLivePlan(plan) {
 // The SQL
 // ---------------------------------------------------------------------------------------------
 
-// The block: withdraw the holds, record the yes, publish, and check that the database published
-// exactly what the plan lists. With dryRun it ends by raising its proof, so nothing persists.
+// The block: refuse once its run-by time has passed, refuse if a profile row it changes moved
+// after the plan, withdraw the holds, record the yes, publish, and check that the database
+// published exactly what the plan lists. With dryRun it ends by raising its proof, so nothing
+// persists.
 export function goLiveSql(plan, { dryRun = false } = {}) {
   checkGoLivePlan(plan);
   const heldIds = plan.held.map((item) => item.id);
   const listed = plan.items.map((item) => ({ staged_item_id: item.id, content_sha256: item.content_sha256 }));
   const expected = { go_live_id: plan.go_live_id, ...plan.expected };
-  const body = [];
+  const profileIds = plan.items.filter((item) => item.item_kind === 'profile').map((item) => item.id);
+  const body = [runByStatement(plan.created_at)];
+  // A profile writes its values over the row. Each value the row held when it was staged is in
+  // the staged item's evidence; a row that holds anything else now was changed since, and the
+  // go-live would overwrite that change.
+  if (profileIds.length > 0) {
+    body.push(`  SELECT pg_catalog.string_agg(s.id::text, ', ' ORDER BY s.id) INTO v_moved
+    FROM public.cincy_voices_staged_items s
+    LEFT JOIN public.cincy_voices_leaders l ON l.id = s.leader_id
+   WHERE s.id = ANY (${sqlUuidArray(profileIds)})
+     AND (l.id IS NULL OR EXISTS (
+       SELECT 1 FROM pg_catalog.jsonb_object_keys(s.leader_values) AS k(key)
+        WHERE ${LEADER_VALUE_SQL}
+              IS DISTINCT FROM coalesce(s.evidence -> 'before' -> k.key, 'null'::pg_catalog.jsonb)));
+  IF v_moved IS NOT NULL THEN
+    RAISE EXCEPTION 'cv-go-live: the profile row of staged item % changed after it was staged. Nothing was changed. Take a new snapshot and plan again.', v_moved;
+  END IF;`);
+  }
   if (heldIds.length > 0) body.push(withdrawStatements(heldIds, HOLD_REASON, plan.approved_by), '  v_total := v_total + v_rows;');
   body.push(`  INSERT INTO public.cincy_voices_go_lives
     (id, is_drill, approved_by, approved_words, approved_at, items, recorded_by)
@@ -396,7 +432,7 @@ export function goLiveSql(plan, { dryRun = false } = {}) {
   v_total := v_total + (v_result ->> 'profiles')::integer + (v_result ->> 'headshots')::integer
                      + (v_result ->> 'clips')::integer;`);
   if (dryRun) body.push(dryRunRaise(plan.nonce, 'v_total'));
-  const block = doBlock({ declare: ['v_rows integer;', 'v_total integer := 0;', 'v_result jsonb;'], body: body.join('\n') });
+  const block = doBlock({ declare: ['v_rows integer;', 'v_total integer := 0;', 'v_result jsonb;', 'v_moved text;'], body: body.join('\n') });
   if (dryRun) return { sql: `${block}\n`, proof: dryRunProof(plan.nonce, plan.items.length + heldIds.length) };
 
   const ids = [...plan.items.map((item) => item.id), ...heldIds];

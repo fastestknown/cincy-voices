@@ -9,7 +9,8 @@
 //         "profile":   { "role": "...", "company": "...", "confirmed_at": "..." },
 //         "delivery":  { "notice_at": "...", "gmail_message_id": "...", "confirmed_at": "..." },
 //         "exception": { "reference": "...", "recorded_at": "..." },
-//         "headshot":  { "deliverable_id": "<uuid>", "use_retouched": true }
+//         "headshot":  { "deliverable_id": "<uuid>", "use_retouched": true },
+//         "restage":   { "reference": "...", "recorded_at": "..." }
 //       }
 //     },
 //     "group_rosters": {
@@ -19,7 +20,11 @@
 //     "confidential_clips": ["<format id>"]
 //   }
 //
-// A person may have any of the five sections, or none, but a section that is there must be
+// `restage` is the owner's word that someone who asked for a takedown may be staged again. It
+// covers requests made before recorded_at, never a later one. `reference` says where the owner's
+// words are kept.
+//
+// A person may have any of the six sections, or none, but a section that is there must be
 // complete. Unknown keys at any level are errors, so a misspelled name is caught instead of
 // being ignored. Timestamps carry a zone, for example 2026-12-04T15:30:00-05:00.
 //
@@ -177,6 +182,7 @@ const PERSON_SECTIONS = {
   delivery: { notice_at: timestamp, gmail_message_id: trimmedText, confirmed_at: timestamp },
   exception: { reference: trimmedText, recorded_at: timestamp },
   headshot: { deliverable_id: uuid, use_retouched: flag },
+  restage: { reference: trimmedText, recorded_at: timestamp },
 };
 
 function checkPeople(people, path, errors) {
