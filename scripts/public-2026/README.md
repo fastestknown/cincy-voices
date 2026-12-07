@@ -189,6 +189,11 @@ The email to the attendees comes after, as its own approval.
 Then the dry run, `prepare`, the write, and `confirm --env-file`, which deletes the item's public
 video ID or file once the read-back proves the withdrawal. Then verify.
 
+Before go-live, when someone asks for a clip or a headshot of theirs to come down, withdraw it with
+`--reason participant_request`. It then stays off staging the way a takedown at their request does
+(section 6). A profile cannot be withdrawn that way, because the rules hold no profile back on its
+own: to take someone off, take the person down (section 6), which withdraws everything of theirs.
+
 ## 6. Take something down (G9)
 
     takedown-plan --batch <id> (--person <participant id> | --clip <format id> | --headshot <participant id>) \
@@ -201,13 +206,26 @@ back a lead quote that came from it, and never puts back an older quote whose ow
 When someone new to the site in 2026 would have no clip left, their profile goes back to private
 and their headshot comes down with it.
 
-With `--reason participant_request` it is recorded as their own request, whether what comes down
-is live or only staged. The rules then keep anything of theirs, and any group clip they are in,
-from being staged again until the owner says they may be. The owner's word goes in the inputs file
-as `people.<participant id>.restage`, with where their words are kept (`reference`) and when they
-gave them (`recorded_at`). It covers requests made before that time, never a later one. If someone
-asks while nothing of theirs is live or staged, there is nothing to take down and nothing is
-recorded: leave them out of every proposals file until the owner says otherwise.
+With `--reason participant_request` it is recorded as a participant's own request. Give it plain:
+the tool adds the person's id on a person's takedown, and refuses the reason with an id typed in.
+What the rules then hold back follows what the owner named (decision 39):
+
+- A clip or a headshot: that item alone stays off staging. The rest of theirs carries on, and the
+  staging list notes that something of theirs was taken down at a participant's request. A
+  headshot hold covers any headshot of theirs, whichever file is chosen. Someone new whose profile
+  is not public yet goes public only with a headshot, so the rest of theirs can be staged but
+  waits at go-live. A clip or headshot that is only staged comes off with a withdrawal instead
+  (section 5).
+- A person: everything of theirs, live or only staged, and any group clip they are in, stays off
+  staging. This includes anything of theirs that is new since.
+
+Either way the owner's word that it may come back goes in the inputs file as
+`people.<participant id>.restage`, with where their words are kept (`reference`) and when they gave
+them (`recorded_at`). It covers every request of that person's made before that time, never a later
+one. The person is the clip's owner or the headshot's subject, except after a person's takedown,
+where it is the person taken down for everything it covered. If someone asks while nothing of
+theirs is live or staged, there is nothing to take down and nothing is recorded: leave them out of
+every proposals file until the owner says otherwise.
 
 1. Run `dry-run.sql`.
 2. `prepare --batch <id> --op <takedown id> --proof "<error text>" --env-file <portal env file>`.

@@ -53,8 +53,9 @@ export const PERMISSION_BASIS = 'owner_approval';
 // The publisher refuses a snapshot older than this, and a local clock this far behind the database's.
 export const PUBLISH_MAX_SNAPSHOT_AGE_MS = 15 * 60 * 1000;
 export const CLOCK_SKEW_ALLOWED_MS = 2 * 60 * 1000;
-// The takedown tool stamps the ledger with this reason when the person asked for the takedown,
-// followed by ":<participant id>" when the person who asked is not the item's owner.
+// The takedown tool stamps the ledger with this reason when a participant asked for the takedown.
+// A takedown of everything of someone's adds ":<their participant id>". A clip or a headshot taken
+// down on its own keeps the reason bare. The rules read the two differently (decision 39).
 export const TAKEDOWN_REASON_PERSON_REQUEST = 'participant_request';
 // A staged item that a takedown withdrew carries its reason after this, as withdrawn_reason.
 export const STAGED_TAKEDOWN_PREFIX = 'taken down: ';
@@ -68,7 +69,7 @@ export const PERSON_REASONS = Object.freeze({
   leader_row_unusable: 'The profile row they would be published under cannot be used as it stands',
   profile_incomplete: 'New in 2026, and role or company is not confirmed',
   no_headshot: 'New in 2026 with no approved headshot',
-  asked_for_takedown: 'Something of theirs was taken down at their own request, and the owner has not said they may be staged again',
+  asked_for_takedown: 'They asked for everything of theirs to be taken down, and the owner has not said they may be staged again',
   approval_stale: 'What the owner approved for them has changed since',
   not_approved: 'The owner has not approved their packet',
 });
@@ -80,7 +81,8 @@ export const CLIP_REASONS = Object.freeze({
   client_confidential: 'Marked confidential to a client',
   no_captioned_landscape_video: 'No ready captioned landscape video at this version',
   no_transcript: 'The caption file is missing or empty',
-  on_camera_asked_for_takedown: 'Someone in it asked for a takedown, and the owner has not said they may be staged again',
+  taken_down_on_request: 'It was taken down at someone\'s request, and the owner has not said it may be staged again',
+  on_camera_asked_for_takedown: 'Someone in it asked for everything of theirs to be taken down, and the owner has not said they may be staged again',
   approval_stale: 'What the owner approved has changed since',
   not_approved: 'The owner has not approved it',
 });
@@ -88,6 +90,7 @@ export const CLIP_REASONS = Object.freeze({
 export const HEADSHOT_REASONS = Object.freeze({
   owner_not_eligible: 'The person does not qualify',
   headshot_unusable: 'The chosen file cannot be used',
+  taken_down_on_request: 'A headshot of theirs was taken down at their request, and the owner has not said one may be staged again',
   approval_stale: 'What the owner approved has changed since',
   not_approved: 'The owner has not approved it',
 });
@@ -98,7 +101,7 @@ export const WARNINGS = Object.freeze({
   portal_status: 'The portal lists them as declined, withdrawn, or a status the tools do not know',
   release_says_no: 'Their latest signed release withholds the content licence or name and likeness',
   withdrawal_on_record: 'The portal records a withdrawal from them',
-  asked_for_takedown: 'Something of theirs was taken down at their own request',
+  asked_for_takedown: 'Something of theirs was taken down at a participant\'s request',
   review_restricted: 'The portal marks their review as restricted',
   portal_never_opened: 'The portal has no record that they opened their review',
   portal_suggests_match: 'The portal lists a possible 2025 match, and the inputs file says they are new',
@@ -364,16 +367,22 @@ function readLedger(snapshot) {
     liveAppearances: new Map(), // participant id -> live rows they own or appear in
     downByParticipant: new Map(),
     downByFormat: new Map(),
-    askedForTakedown: new Map(), // participant id -> latest takedown time (ms) at their own request
-    askedForFormat: new Map(), // format id -> the participant ids whose request took it down
+    askedForTakedown: new Map(), // participant id -> latest takedown time (ms) at a request counted as theirs
+    askedForEverything: new Map(), // participant id -> latest time (ms) they asked for everything of theirs to come down
+    requestsByFormat: new Map(), // format id -> { who, at } for each request that took that clip down
+    requestsByHeadshot: new Map(), // participant id -> { who, at } for each request that took their headshot down
     publicClip: new Map(), // ledger id -> public clip row
   };
   if (!out.known) return out;
   const asked = (reason, row, at) => {
-    const who = requestedBy(reason, row.participant_id);
-    if (!who) return;
-    out.askedForTakedown.set(who, Math.max(out.askedForTakedown.get(who) ?? 0, ms(at)));
-    if (row.item_kind === 'clip' && row.format_id) pushTo(out.askedForFormat, row.format_id, who);
+    const request = readRequest(reason, row.participant_id);
+    if (!request) return;
+    const when = ms(at);
+    const latest = (map, id) => map.set(id, Math.max(map.get(id) ?? 0, when));
+    if (request.who !== null) latest(out.askedForTakedown, request.who);
+    if (request.who !== null && request.everything) latest(out.askedForEverything, request.who);
+    if (row.item_kind === 'clip' && row.format_id) pushTo(out.requestsByFormat, row.format_id, { who: request.who, at: when });
+    if (row.item_kind === 'headshot' && row.participant_id) pushTo(out.requestsByHeadshot, row.participant_id, { who: request.who, at: when });
   };
   for (const row of snapshot.public_state.clips) out.publicClip.set(row.ledger_id, row);
   for (const row of snapshot.public_state.ledger) {
@@ -389,32 +398,50 @@ function readLedger(snapshot) {
     if (row.item_kind === 'clip' && row.format_id) pushTo(out.downByFormat, row.format_id, row);
     asked(row.takedown_reason, row, row.takedown_at);
   }
-  // A request made while their items were only staged withdraws them instead, and counts the same.
+  // A request made while their items were only staged withdraws them instead, and counts the same:
+  // a person's takedown withdraws what of theirs is staged, and a clip or a headshot can be
+  // withdrawn on its own at someone's request.
   for (const row of snapshot.public_state.staged) {
     if (row.is_drill || row.status !== 'withdrawn' || typeof row.withdrawn_reason !== 'string') continue;
-    if (!row.withdrawn_reason.startsWith(STAGED_TAKEDOWN_PREFIX)) continue;
-    asked(row.withdrawn_reason.slice(STAGED_TAKEDOWN_PREFIX.length), row, row.status_at);
+    const reason = row.withdrawn_reason.startsWith(STAGED_TAKEDOWN_PREFIX)
+      ? row.withdrawn_reason.slice(STAGED_TAKEDOWN_PREFIX.length)
+      : row.withdrawn_reason;
+    asked(reason, row, row.status_at);
   }
   return out;
 }
 
-// Who asked for a takedown, from its reason: the participant it names, else the item's owner. A
-// reason that names nobody readable counts against the owner. Null when no participant asked.
-function requestedBy(reason, owner) {
+// What a takedown's reason says, as { who asked, whether they asked for everything of theirs },
+// or null when no participant asked. A bare reason is the item's owner asking for that item
+// alone. With ":<id>" the person it names asked for everything of theirs; a reason that names
+// nobody readable counts against the owner.
+function readRequest(reason, owner) {
   if (typeof reason !== 'string') return null;
-  if (reason !== TAKEDOWN_REASON_PERSON_REQUEST && !reason.startsWith(`${TAKEDOWN_REASON_PERSON_REQUEST}:`)) return null;
+  if (reason === TAKEDOWN_REASON_PERSON_REQUEST) return { who: owner ?? null, everything: false };
+  if (!reason.startsWith(`${TAKEDOWN_REASON_PERSON_REQUEST}:`)) return null;
   const named = reason.slice(TAKEDOWN_REASON_PERSON_REQUEST.length + 1).trim();
-  return isUuid(named) ? named : owner ?? null;
+  return { who: isUuid(named) ? named : owner ?? null, everything: true };
 }
 
-// When they asked for a takedown that still holds them back, or null. Nothing lifts a request on
-// its own: only the owner's word, recorded in the inputs file after the request (people.<id>.restage).
+// Whether the owner has said that a request `who` made at `at` holds nothing back any more.
+// Nothing lifts a request on its own: only the owner's word, recorded in the inputs file after
+// the request (people.<who>.restage). It covers every request of theirs made before it.
+function lifted(ctx, who, at) {
+  const restage = who === null ? null : own(ctx.inputs.people, who)?.restage ?? null;
+  return restage !== null && ms(restage.recorded_at) > at && ms(restage.recorded_at) <= ctx.nowMs + CLOCK_SKEW_ALLOWED_MS;
+}
+
+// When they asked for everything of theirs to be taken down, while that still holds them back,
+// else null.
 function standingRequest(ctx, id) {
-  const asked = ctx.ledger.askedForTakedown.get(id);
-  if (asked === undefined) return null;
-  const restage = own(ctx.inputs.people, id)?.restage ?? null;
-  const lifted = restage !== null && ms(restage.recorded_at) > asked && ms(restage.recorded_at) <= ctx.nowMs + CLOCK_SKEW_ALLOWED_MS;
-  return lifted ? null : asked;
+  const asked = ctx.ledger.askedForEverything.get(id);
+  return asked === undefined || lifted(ctx, id, asked) ? null : asked;
+}
+
+// The latest request that took this item down and still holds it back (ms), or null.
+function standingItemRequest(ctx, requests) {
+  const standing = (requests ?? []).filter((request) => !lifted(ctx, request.who, request.at)).map((request) => request.at);
+  return standing.length === 0 ? null : Math.max(...standing);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -476,9 +503,11 @@ function personBase(ctx, person) {
   const warnings = warningList();
 
   // What the portal records about their wishes. Since 2026-12-05 none of it holds anything back
-  // (decision 34). The owner sees it. A takedown carried out at their own request is different: it
-  // keeps everything of theirs from being staged again until the owner records that it may be
-  // (people.<id>.restage in the inputs file), and it voids any approval dated before it.
+  // (decision 34). The owner sees it. A takedown carried out at their own request is different.
+  // A clip or a headshot taken down at their request holds back that item alone (decision 39; see
+  // clipItem and headshotOwn), and here it is only shown. A request for everything of theirs to
+  // come down keeps everything of theirs from being staged again until the owner records that it
+  // may be (people.<id>.restage in the inputs file), and voids any approval dated before it.
   if (!PARTICIPATING.has(person.status)) warnings.add('portal_status', `Their status in the portal is "${person.status}".`);
   const refusal = releaseRefusal(person);
   if (refusal) warnings.add('release_says_no', refusal);
@@ -487,12 +516,10 @@ function personBase(ctx, person) {
     warnings.add('withdrawal_on_record', `The portal records ${person.revocations.length} withdrawal${person.revocations.length === 1 ? '' : 's'} (scope: ${scopes}).`);
   }
   const asked = ctx.ledger.askedForTakedown.get(id);
-  if (asked !== undefined) {
-    const when = iso(asked).slice(0, 10);
-    if (standingRequest(ctx, id) !== null) {
-      reasons.add('asked_for_takedown', `Something of theirs was taken down at their own request on ${when}. Nothing of theirs is staged again until the owner says so (people.<id>.restage in the inputs file).`);
-    }
-    warnings.add('asked_for_takedown', `Something of theirs was taken down at their own request on ${when}.`);
+  if (asked !== undefined) warnings.add('asked_for_takedown', `Something of theirs was taken down at a participant's request on ${iso(asked).slice(0, 10)}.`);
+  const everything = standingRequest(ctx, id);
+  if (everything !== null) {
+    reasons.add('asked_for_takedown', `They asked on ${iso(everything).slice(0, 10)} for everything of theirs to be taken down. Nothing of theirs is staged again until the owner says so (people.<id>.restage in the inputs file).`);
   }
   if (person.portal.restricted === true) {
     warnings.add('review_restricted', 'A rights hold, a withheld 2025 clip or a no-use request is on their profile row.');
@@ -545,6 +572,12 @@ function headshotOwn(ctx, state) {
     // Shown, never blocking, since 2026-12-05 (decision 34).
     if (file.delivered_at === null) warnings.add('headshot_not_delivered', 'The chosen file was never delivered to them in the portal.');
     if (choice.use_retouched && file.retouched_reviewed_at === null) warnings.add('retouch_not_reviewed', 'The retouched version has not been reviewed.');
+  }
+  // A headshot taken down at their request stays down, whichever file is chosen now, until the
+  // owner says one may be staged again (decision 39).
+  const request = standingItemRequest(ctx, ctx.ledger.requestsByHeadshot.get(id));
+  if (request !== null) {
+    reasons.add('taken_down_on_request', `A headshot of theirs was taken down at their request on ${iso(request).slice(0, 10)}. None is staged again until the owner says so (people.<id>.restage in the inputs file).`);
   }
 
   const decision = own(ctx.decisions?.headshots, id);
@@ -625,9 +658,9 @@ function personApproval(ctx, state) {
       const { seen } = decision;
       state.approval = { ...packetApproval(ctx, decision), content_sha256: seen.content_sha256 };
       if (decision.stale === true) reasons.add('approval_stale', 'The packet content for them changed after the decision.', { approval: true });
-      const asked = ctx.ledger.askedForTakedown.get(id);
-      if (asked !== undefined && asked > ms(decision.decided_at)) {
-        reasons.add('approval_stale', 'Something of theirs was taken down at their request after this decision.', { approval: true });
+      const everything = ctx.ledger.askedForEverything.get(id);
+      if (everything !== undefined && everything > ms(decision.decided_at)) {
+        reasons.add('approval_stale', 'They asked for everything of theirs to be taken down after this decision.', { approval: true });
       }
       if (seen.publish_under !== target.leader_id || seen.new_to_site !== target.new_to_site) {
         reasons.add('approval_stale', 'The confirmed profile match changed after the decision.', { approval: true });
@@ -651,7 +684,11 @@ function personApproval(ctx, state) {
     const shot = state.headshot;
     if (!shot) reasons.add('no_headshot', 'No headshot is chosen for them in the inputs file.');
     else if (shot.reasons.has('headshot_unusable')) reasons.add('no_headshot', 'The chosen headshot cannot be used.');
-    else if (shot.reasons.any()) reasons.add('no_headshot', 'Their headshot is not approved yet.', { approval: true });
+    // Only the headshot waits (decision 39). Someone whose profile is not public yet still goes
+    // live with nothing of theirs until a headshot goes with them (go-live-plan.mjs).
+    else if (shot.reasons.has('taken_down_on_request')) {
+      reasons.add('no_headshot', 'A headshot of theirs was taken down at their request, and the owner has not said one may be staged again.', { approval: true });
+    } else if (shot.reasons.any()) reasons.add('no_headshot', 'Their headshot is not approved yet.', { approval: true });
   }
 }
 
@@ -817,14 +854,17 @@ function clipItem(ctx, clip) {
   if (clip.leader_id !== owner.leader_id) {
     reasons.add('leader_row_mismatch', 'The portal files this clip under a different profile row than its owner\'s.');
   }
-  // Their own request holds back what they appear in, as well as what they own (the owner's own
-  // request is in owner_not_eligible).
-  const askers = [...new Set([...shown, ...(ctx.ledger.askedForFormat.get(clip.format_id) ?? [])])]
-    .filter((id) => id !== clip.owner_participant_id && standingRequest(ctx, id) !== null)
-    .sort();
+  // A clip taken down at someone's request stays down until the owner says it may be staged again
+  // (decision 39). Someone who asked for everything of theirs to come down also holds back every
+  // clip they are in, whoever owns it (the owner's own request is in owner_not_eligible).
+  const request = standingItemRequest(ctx, ctx.ledger.requestsByFormat.get(clip.format_id));
+  if (request !== null) {
+    reasons.add('taken_down_on_request', `It was taken down at someone's request on ${iso(request).slice(0, 10)}. It is not staged again until the owner says so (people.<id>.restage in the inputs file, for whoever asked).`);
+  }
+  const askers = shown.filter((id) => id !== clip.owner_participant_id && standingRequest(ctx, id) !== null);
   if (askers.length > 0) {
     const count = askers.length === 1 ? 'Someone in it' : `${askers.length} people in it`;
-    reasons.add('on_camera_asked_for_takedown', `${count} asked for a takedown, and the owner has not said they may be staged again.`);
+    reasons.add('on_camera_asked_for_takedown', `${count} asked for everything of theirs to be taken down, and the owner has not said they may be staged again.`);
   }
 
   // What the portal records about this clip's review is shown to the owner and never blocks, and no

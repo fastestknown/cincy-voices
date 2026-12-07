@@ -14,7 +14,9 @@
 // A person's takedown covers every live clip they own or appear in, and the group clips of
 // others too: the ledger lists who is on camera for exactly this. Taken down at their own
 // request, the reason names them ("participant_request:<their id>"), and the rules then keep
-// anything of theirs from being staged again until the owner says so (eligibility.mjs).
+// everything of theirs from being staged again until the owner says so. A clip or a headshot
+// taken down at someone's request keeps the bare reason, and the rules hold back that item
+// alone (decision 39, eligibility.mjs).
 //
 // A clip that comes down takes back the lead quote it gave. Undoing a quote never puts back an
 // older one whose own clip is no longer live. Someone new to the site in 2026 whose last live
@@ -111,7 +113,9 @@ export function restoreValues(leader, profiles, { keys = PROFILE_KEYS, undo = ()
 
 // target   { person: <participant id> } | { clip: <format id> } | { headshot: <participant id> }
 // reason   why, as the ledger keeps it. "participant_request" on a person's takedown is stored
-//          as "participant_request:<their id>", so their group clips count as their request.
+//          as "participant_request:<their id>", so their group clips count as their request and
+//          everything of theirs is held back. On a clip or a headshot it stays bare, and only
+//          that item is held back. The named form is refused as typed: only the tool writes it.
 // by       who asked for it
 // names    { participant id: name }, for the plan's own description only
 export function buildTakedown({ snapshot, snapshotSha256 = null, target, reason, by, takedownId, nonce, now, names = {} } = {}) {
@@ -119,6 +123,10 @@ export function buildTakedown({ snapshot, snapshotSha256 = null, target, reason,
   if (!isUuid(takedownId)) throw refuse('buildTakedown: the takedown needs an id');
   if (typeof nonce !== 'string' || !NONCE.test(nonce)) throw refuse('buildTakedown: the nonce must be 32 hex characters');
   if (!filled(reason) || !filled(by)) throw refuse('a takedown needs a reason and who asked for it');
+  // The named form means "everything of theirs" to the rules, so only a person's takedown writes it.
+  if (reason.startsWith(`${TAKEDOWN_REASON_PERSON_REQUEST}:`)) {
+    throw refuse(`give the reason as plain "${TAKEDOWN_REASON_PERSON_REQUEST}". A person's takedown adds their id itself, and a clip or headshot takedown holds back that item alone`);
+  }
   if (!isObject(target) || Object.keys(target).length !== 1) throw refuse('name one person, one clip or one headshot');
   const [scope, id] = Object.entries(target)[0];
   if (!['person', 'clip', 'headshot'].includes(scope)) throw refuse('name one person, one clip or one headshot');

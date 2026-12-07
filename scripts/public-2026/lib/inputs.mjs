@@ -20,9 +20,10 @@
 //     "confidential_clips": ["<format id>"]
 //   }
 //
-// `restage` is the owner's word that someone who asked for a takedown may be staged again. It
-// covers requests made before recorded_at, never a later one. `reference` says where the owner's
-// words are kept.
+// `restage` is the owner's word that what was taken down at someone's request may be staged
+// again: the clip or headshot taken down, or everything of theirs after a person's takedown. It
+// covers their requests made before recorded_at, never a later one. `reference` says where the
+// owner's words are kept.
 //
 // A person may have any of the six sections, or none, but a section that is there must be
 // complete. Unknown keys at any level are errors, so a misspelled name is caught instead of

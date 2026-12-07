@@ -1,6 +1,6 @@
 // The safeguards a review of the publishing tools asked for, one test each: a lead quote goes
 // live only with the clip it comes from, a takedown never brings back a quote whose clip is down,
-// a request to take something down keeps that person off staging until the owner says so, every
+// a request to take something down keeps what was named off staging until the owner says so, every
 // write has a run-by time and the go-live refuses a profile row that moved, a run that stopped
 // part way finishes what is missing, one command runs at a time, an unanswered call is waited
 // for, a proof belongs to one plan and one dry run, someone new goes private with their last
@@ -20,7 +20,7 @@ import { EMPTY_READ_BACK, RUN_BY_MS, readBackOf, runByTime, sha256Hex } from '..
 import { buildWithdrawal, withdrawalSql } from '../scripts/public-2026/lib/stage-plan.mjs';
 import { buildTakedown, takedownSql } from '../scripts/public-2026/lib/takedown-plan.mjs';
 import { auditFindings, runChecks, verifyChecks } from '../scripts/public-2026/lib/verify.mjs';
-import { GUEST, N1, N2, N3, NEWCOMER, R1, RETURNING, RG, ROW_NEWCOMER } from './public-2026-packet-world.mjs';
+import { GUEST, N1, N2, N3, N4, NEWCOMER, R1, RETURNING, RG, ROW_NEWCOMER } from './public-2026-packet-world.mjs';
 import {
   BATCH,
   RUN,
@@ -213,10 +213,10 @@ test('a takedown never puts back a lead quote whose own clip is already down', (
 });
 
 // ---------------------------------------------------------------------------------------------
-// A request to take something down (R3-3)
+// A request to take something down (R3-3, and decision 39 since 2026-12-07)
 // ---------------------------------------------------------------------------------------------
 
-test('a request made while their items were only staged keeps them off staging until the owner says so', () => {
+test('a request for everything of theirs, made while it was only staged, keeps them off staging until the owner says so', () => {
   const world = staged();
   const request = takedown(world, { person: NEWCOMER }, { reason: 'participant_request', now: NOW_2 });
   assert.equal(request.reason, `participant_request:${NEWCOMER}`);
@@ -238,7 +238,7 @@ test('a request made while their items were only staged keeps them off staging u
   assert.deepEqual(lifted.people.map((item) => item.participant_id), [NEWCOMER]);
 });
 
-test('a request that took live items down keeps them off staging too, and their group clips with them', () => {
+test('a request for everything of theirs that took live items down keeps them off staging too, and their group clips with them', () => {
   const world = live();
   const request = takedown(world, { person: NEWCOMER }, { reason: 'participant_request' });
   const after = later(applyTakedown(world.snapshot, request, '2026-12-01T12:32:00Z'), '2026-12-01T12:33:00Z');
@@ -253,6 +253,79 @@ test('a request that took live items down keeps them off staging too, and their 
   const clips = evaluate({ snapshot: down, inputs: world.w.inputs, now: '2026-12-01T12:34:00Z' }).clips;
   assert.ok(clips.find((clip) => clip.format_id === RG).reasons.includes('on_camera_asked_for_takedown'));
   assert.equal(clips.find((clip) => clip.format_id === R1).reasons.includes('on_camera_asked_for_takedown'), false);
+});
+
+test('a request about one clip keeps that clip alone off staging, and the rest of theirs carries on', () => {
+  const world = live();
+  const request = takedown(world, { clip: N2 }, { reason: 'participant_request' });
+  assert.equal(request.reason, 'participant_request');
+  assert.deepEqual(request.clips.map((row) => row.format_id), [N2]);
+  const after = later(applyTakedown(world.snapshot, request, '2026-12-01T12:32:00Z'), '2026-12-01T12:33:00Z');
+  const evaluation = evaluate({ snapshot: after, inputs: world.w.inputs, now: '2026-12-01T12:34:00Z' });
+  const person = evaluation.people.find((item) => item.participant_id === NEWCOMER);
+  assert.deepEqual(person.reasons, []);
+  assert.ok(person.warnings.includes('asked_for_takedown'));
+  assert.deepEqual(evaluation.clips.find((clip) => clip.format_id === N2).reasons, ['taken_down_on_request', 'not_approved']);
+  for (const formatId of [N1, N3, N4]) assert.ok(!evaluation.clips.find((clip) => clip.format_id === formatId).reasons.includes('taken_down_on_request'), formatId);
+
+  // Proposed again, the clip is refused. Another clip of theirs is staged with no word from the owner.
+  const proposing = (clip, quote) => {
+    const proposals = proposalsFor(world, NEWCOMER);
+    Object.assign(proposals.people[NEWCOMER], { clips: [clip], alternates: [], lead_quote: quote });
+    return stagingContent({
+      evaluation, snapshot: after, inputs: world.w.inputs, proposals, transcripts: world.w.transcripts, headshots: world.w.headshots, batchId: 'pilot',
+    });
+  };
+  const again = proposing({ format_id: N2, title: 'Cash is a story about timing', topic_id: null }, { format_id: N2, text: 'Cash is a story about timing' });
+  assert.ok(again.problems.some((problem) => problem.includes(`clips ${N2}: taken_down_on_request`)), again.problems.join('\n'));
+  const other = proposing({ format_id: N4, title: 'Write it down first', topic_id: null }, { format_id: N4, text: 'Write the process down before you hand it to someone' });
+  assert.deepEqual(other.problems, []);
+  assert.deepEqual(other.people.map((item) => [item.participant_id, item.clips.map((clip) => clip.clip.item.format_id)]), [[NEWCOMER, [N4]]]);
+
+  // The owner's word, recorded after the request, lets the clip come back.
+  const lifted = evaluate({ snapshot: after, inputs: withRestage(world.w.inputs, '2026-12-01T12:33:30Z'), now: '2026-12-01T12:34:00Z' });
+  assert.deepEqual(lifted.clips.find((clip) => clip.format_id === N2).reasons, ['not_approved']);
+});
+
+test('the takedown tool writes a participant id into the reason itself, and refuses one typed in', () => {
+  const world = live();
+  for (const target of [{ clip: N2 }, { headshot: NEWCOMER }, { person: NEWCOMER }]) {
+    assert.throws(() => takedown(world, target, { reason: `participant_request:${GUEST}` }), /give the reason as plain "participant_request"/, JSON.stringify(target));
+  }
+  assert.equal(takedown(world, { person: NEWCOMER }, { reason: 'participant_request' }).reason, `participant_request:${NEWCOMER}`);
+  assert.equal(takedown(world, { headshot: NEWCOMER }, { reason: 'participant_request' }).reason, 'participant_request');
+});
+
+test('before go-live, a clip withdrawn at someone\'s request stays off staging alone, and a profile cannot be withdrawn that way', () => {
+  const world = staged();
+  const n2 = itemFor(world.plan, N2);
+  const withdraw = (itemIds, reason) => buildWithdrawal({
+    snapshot: world.snapshot, itemIds, reason, by: 'Sample Owner', withdrawalId: '80000000-0000-4000-8000-000000000002', nonce: NONCE, createdAt: NOW_2,
+  });
+  // What a confirmed withdrawal leaves in the database, applied to a snapshot.
+  const withdrawn = (reason) => later(world.snapshot, CAPTURE_3, (s) => {
+    Object.assign(s.public_state.staged.find((row) => row.id === n2.id), { status: 'withdrawn', status_at: PUBLISHED, withdrawn_reason: reason, withdrawn_by: 'Sample Owner' });
+  });
+  const after = withdrawn(withdraw([n2.id], 'participant_request').reason);
+  const evaluation = evaluate({ snapshot: after, inputs: world.w.inputs, now: NOW_3 });
+  assert.ok(evaluation.clips.find((clip) => clip.format_id === N2).reasons.includes('taken_down_on_request'));
+  const person = evaluation.people.find((item) => item.participant_id === NEWCOMER);
+  assert.ok(!person.reasons.includes('asked_for_takedown'));
+  assert.ok(person.warnings.includes('asked_for_takedown'));
+  for (const formatId of [N1, N3]) assert.ok(!evaluation.clips.find((clip) => clip.format_id === formatId).reasons.includes('taken_down_on_request'), formatId);
+
+  // The owner's word, recorded after it, lifts it. Withdrawn for any other reason, nothing is held back.
+  const lifted = evaluate({ snapshot: after, inputs: withRestage(world.w.inputs, '2026-12-01T12:25:00Z'), now: NOW_3 });
+  assert.ok(!lifted.clips.find((clip) => clip.format_id === N2).reasons.includes('taken_down_on_request'));
+  const changedMind = evaluate({ snapshot: withdrawn('owner changed their mind'), inputs: world.w.inputs, now: NOW_3 });
+  assert.ok(!changedMind.clips.find((clip) => clip.format_id === N2).reasons.includes('taken_down_on_request'));
+  assert.ok(!changedMind.people.find((item) => item.participant_id === NEWCOMER).warnings.includes('asked_for_takedown'));
+
+  // A profile is not withdrawn on its own at someone's request, and the named form is the takedown tool's.
+  const profile = itemFor(world.plan, 'profile');
+  assert.throws(() => withdraw([profile.id], 'participant_request'), /use takedown-plan --person/);
+  assert.throws(() => withdraw([n2.id], `participant_request:${NEWCOMER}`), /give the reason as plain "participant_request"/);
+  assert.equal(withdraw([profile.id], 'owner changed their mind').items.length, 1);
 });
 
 // ---------------------------------------------------------------------------------------------

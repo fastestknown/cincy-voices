@@ -574,64 +574,154 @@ test('a withdrawal on record in the portal is shown, and holds nothing back', ()
   }
 });
 
-// A takedown at their own request keeps everything of theirs from being staged again until the owner
-// records that it may be (people.<id>.restage), and voids an approval made before it. DECIDED is
-// 11:00, so a takedown at 11:30 came after the decision and one at 10:00 before.
-test('a takedown at their own request holds them back until the owner says otherwise, and voids their approval', () => {
-  const taken = (reason, at, change = {}, restage = null) => judged({ before: ({ snapshot, inputs }) => {
-    snapshot.public_state.ledger.push(ledgerRow({ takedown_at: at, takedown_reason: reason, takedown_by: 'Sample Publisher', ...change }));
-    if (restage) for (const [id, recordedAt] of Object.entries(restage)) inputs.people[id] = { ...inputs.people[id], restage: { reference: 'owner chat', recorded_at: recordedAt } };
-  } });
-  const after = personIn(taken(TAKEDOWN_REASON_PERSON_REQUEST, '2026-12-01T11:30:00Z'), RETURNING);
-  assert.deepEqual(after.reasons, ['asked_for_takedown', 'approval_stale']);
-  assert.equal(after.ready_for_packet, false);
-  assert.match(after.details.asked_for_takedown, /2026-12-01\. Nothing of theirs is staged again until the owner says so/);
-  assert.match(after.details.approval_stale, /taken down at their request after this decision/);
-  assert.deepEqual(after.warnings, ['asked_for_takedown', 'taken_down_before']);
-  assert.match(after.warning_details.asked_for_takedown, /2026-12-01/);
+// Since decision 39 a takedown at someone's request holds back what the owner named. A clip or a
+// headshot taken down on its own (the bare reason) holds back that item alone until the owner
+// records that it may come back (people.<id>.restage), and the person is only flagged. A request
+// for everything of theirs (the reason names them) holds back everything of theirs and every clip
+// they are in, and voids an approval made before it. DECIDED is 11:00, so a takedown at 11:30 came
+// after the decision and one at 10:00 before.
+const takenDown = (reason, at, change = {}, restage = null) => judged({ before: ({ snapshot, inputs }) => {
+  snapshot.public_state.ledger.push(ledgerRow({ takedown_at: at, takedown_reason: reason, takedown_by: 'Sample Publisher', ...change }));
+  if (restage) for (const [id, recordedAt] of Object.entries(restage)) inputs.people[id] = { ...inputs.people[id], restage: { reference: 'owner chat', recorded_at: recordedAt } };
+} });
 
-  const earlier = personIn(taken(TAKEDOWN_REASON_PERSON_REQUEST, '2026-12-01T10:00:00Z'), RETURNING);
-  assert.deepEqual(earlier.reasons, ['asked_for_takedown']);
+test('a clip taken down at its owner\'s request holds back that clip alone, until the owner says otherwise', () => {
+  const after = takenDown(TAKEDOWN_REASON_PERSON_REQUEST, '2026-12-01T11:30:00Z');
+  const solo = clipIn(after, SOLO);
+  assert.deepEqual(solo.reasons, ['taken_down_on_request', 'approval_stale']);
+  assert.equal(solo.ready_for_packet, false);
+  assert.match(solo.details.taken_down_on_request, /2026-12-01\. It is not staged again until the owner says so/);
+  // The rest of theirs carries on, and the request is shown.
+  const owner = personIn(after, RETURNING);
+  assert.deepEqual(owner.reasons, []);
+  assert.equal(owner.eligible, true);
+  assert.deepEqual(owner.warnings, ['asked_for_takedown', 'taken_down_before']);
+  assert.match(owner.warning_details.asked_for_takedown, /2026-12-01/);
+  assert.deepEqual(clipIn(after, GROUP).reasons, []);
+  assert.deepEqual(clipIn(after, NEW_SOLO).reasons, []);
+
+  const earlier = clipIn(takenDown(TAKEDOWN_REASON_PERSON_REQUEST, '2026-12-01T10:00:00Z'), SOLO);
+  assert.deepEqual(earlier.reasons, ['taken_down_on_request']);
   assert.equal(earlier.ready_for_packet, false);
-  assert.deepEqual(earlier.warnings, ['asked_for_takedown', 'taken_down_before']);
 
-  // The owner's word, recorded after the request, lets them be staged again. It stays on show.
-  const lifted = personIn(taken(TAKEDOWN_REASON_PERSON_REQUEST, '2026-12-01T10:00:00Z', {}, { [RETURNING]: '2026-12-01T10:30:00Z' }), RETURNING);
-  assert.deepEqual(lifted.reasons, []);
-  assert.deepEqual(lifted.warnings, ['asked_for_takedown', 'taken_down_before']);
-  const liftedThenStale = personIn(taken(TAKEDOWN_REASON_PERSON_REQUEST, '2026-12-01T11:30:00Z', {}, { [RETURNING]: '2026-12-01T11:45:00Z' }), RETURNING);
+  // The owner's word, recorded after the request, lets it be staged again. The request stays on show.
+  const lifted = takenDown(TAKEDOWN_REASON_PERSON_REQUEST, '2026-12-01T10:00:00Z', {}, { [RETURNING]: '2026-12-01T10:30:00Z' });
+  assert.deepEqual(clipIn(lifted, SOLO).reasons, []);
+  assert.deepEqual(personIn(lifted, RETURNING).warnings, ['asked_for_takedown', 'taken_down_before']);
+  const liftedThenStale = clipIn(takenDown(TAKEDOWN_REASON_PERSON_REQUEST, '2026-12-01T11:30:00Z', {}, { [RETURNING]: '2026-12-01T11:45:00Z' }), SOLO);
   assert.deepEqual(liftedThenStale.reasons, ['approval_stale']);
   assert.equal(liftedThenStale.ready_for_packet, true);
-  // Recorded before the request, or dated in the future, it lifts nothing.
-  for (const recordedAt of ['2026-12-01T09:00:00Z', '2026-12-02T09:00:00Z']) {
-    const still = personIn(taken(TAKEDOWN_REASON_PERSON_REQUEST, '2026-12-01T10:00:00Z', {}, { [RETURNING]: recordedAt }), RETURNING);
-    assert.deepEqual(still.reasons, ['asked_for_takedown'], recordedAt);
+  // Recorded before the request, dated in the future, or for someone else, it lifts nothing.
+  for (const restage of [{ [RETURNING]: '2026-12-01T09:00:00Z' }, { [RETURNING]: '2026-12-02T09:00:00Z' }, { [GUEST]: '2026-12-01T10:30:00Z' }]) {
+    const still = clipIn(takenDown(TAKEDOWN_REASON_PERSON_REQUEST, '2026-12-01T10:00:00Z', {}, restage), SOLO);
+    assert.deepEqual(still.reasons, ['taken_down_on_request'], JSON.stringify(restage));
   }
+  // A later request holds it back again.
+  const twice = judged({ before: ({ snapshot, inputs }) => {
+    snapshot.public_state.ledger.push(ledgerRow({ takedown_at: '2026-12-01T10:00:00Z', takedown_reason: TAKEDOWN_REASON_PERSON_REQUEST, takedown_by: 'Sample Publisher' }));
+    snapshot.public_state.ledger.push(ledgerRow({ id: uuid(102), staged_item_id: uuid(402), published_at: '2026-12-01T10:40:00Z', takedown_at: '2026-12-01T10:50:00Z', takedown_reason: TAKEDOWN_REASON_PERSON_REQUEST, takedown_by: 'Sample Publisher' }));
+    inputs.people[RETURNING].restage = { reference: 'owner chat', recorded_at: '2026-12-01T10:30:00Z' };
+  } });
+  assert.deepEqual(clipIn(twice, SOLO).reasons, ['taken_down_on_request']);
 
-  // The reason can name someone other than the clip's owner. Their request holds back the clip it
-  // took down as well as their own items.
-  const named = taken(`${TAKEDOWN_REASON_PERSON_REQUEST}:${GUEST}`, '2026-12-01T11:30:00Z');
-  assert.deepEqual(personIn(named, GUEST).reasons, ['asked_for_takedown', 'approval_stale']);
-  assert.deepEqual(personIn(named, GUEST).warnings, ['asked_for_takedown']);
-  assert.deepEqual(personIn(named, RETURNING).reasons, []);
-  assert.deepEqual(personIn(named, RETURNING).warnings, ['taken_down_before']);
-  assert.deepEqual(clipIn(named, SOLO).reasons, ['on_camera_asked_for_takedown', 'approval_stale']);
-  assert.equal(clipIn(named, SOLO).ready_for_packet, false);
-  // A group clip they are on camera in is held back too, whoever owns it.
-  assert.ok(clipIn(named, GROUP).reasons.includes('on_camera_asked_for_takedown'), clipIn(named, GROUP).reasons.join());
-  const namedLifted = taken(`${TAKEDOWN_REASON_PERSON_REQUEST}:${GUEST}`, '2026-12-01T11:30:00Z', {}, { [GUEST]: '2026-12-01T11:45:00Z' });
-  assert.deepEqual(clipIn(namedLifted, SOLO).reasons, ['approval_stale']);
-  assert.ok(!clipIn(namedLifted, GROUP).reasons.includes('on_camera_asked_for_takedown'));
-  // Any other reason says nothing about the person. The clip itself stays down either way.
-  const replaced = taken('version_replaced', '2026-12-01T11:30:00Z');
+  // Any other reason holds back nothing and says nothing about the person.
+  const replaced = takenDown('version_replaced', '2026-12-01T11:30:00Z');
   assert.deepEqual(personIn(replaced, RETURNING).reasons, []);
   assert.deepEqual(personIn(replaced, RETURNING).warnings, ['taken_down_before']);
   assert.deepEqual(clipIn(replaced, SOLO).reasons, ['approval_stale']);
   // A drill row never counts against anyone.
-  const drill = taken(TAKEDOWN_REASON_PERSON_REQUEST, '2026-12-01T11:30:00Z', { is_drill: true, permission_basis: 'drill' });
+  const drill = takenDown(TAKEDOWN_REASON_PERSON_REQUEST, '2026-12-01T11:30:00Z', { is_drill: true, permission_basis: 'drill' });
   assert.deepEqual(personIn(drill, RETURNING).reasons, []);
   assert.deepEqual(personIn(drill, RETURNING).warnings, []);
   assert.deepEqual(clipIn(drill, SOLO).reasons, []);
+});
+
+test('a headshot taken down at their request holds back a headshot of theirs alone', () => {
+  const shotDown = (reason, restage = null, change = () => {}) => judged({ before: ({ snapshot, inputs }) => {
+    snapshot.public_state.ledger.push(ledgerRow({
+      id: uuid(101), item_kind: 'headshot', leader_id: ROW_NEWCOMER, participant_id: NEWCOMER, on_camera_participant_ids: [], format_id: null,
+      review_version: null, source_deliverable_id: SHOT_NEWCOMER, mux_asset_id: null, mux_playback_id: null, public_clip_id: null,
+      headshot_path: 'sample/random-name.jpg', takedown_at: '2026-12-01T11:30:00Z', takedown_reason: reason, takedown_by: 'Sample Publisher',
+    }));
+    if (restage) inputs.people[NEWCOMER].restage = { reference: 'owner chat', recorded_at: restage };
+    change({ snapshot, inputs });
+  } });
+  const after = shotDown(TAKEDOWN_REASON_PERSON_REQUEST);
+  const shot = shotIn(after, NEWCOMER);
+  assert.deepEqual(shot.reasons, ['taken_down_on_request', 'approval_stale']);
+  assert.equal(shot.ready_for_packet, false);
+  assert.match(shot.details.taken_down_on_request, /2026-12-01\. None is staged again until the owner says so/);
+  // Someone new needs a headshot, so that waits too, and nothing else of theirs does.
+  const person = personIn(after, NEWCOMER);
+  assert.deepEqual(person.reasons, ['no_headshot']);
+  assert.match(person.details.no_headshot, /taken down at their request/);
+  assert.equal(person.ready_for_packet, true);
+  assert.deepEqual(person.warnings, ['asked_for_takedown', 'taken_down_before']);
+  assert.deepEqual(clipIn(after, NEW_SOLO).reasons, ['owner_not_eligible']);
+  assert.equal(clipIn(after, NEW_SOLO).ready_for_packet, true);
+  // Another file of theirs is held back the same way.
+  const other = shotDown(TAKEDOWN_REASON_PERSON_REQUEST, null, ({ snapshot, inputs }) => {
+    snapPerson(snapshot, NEWCOMER).headshots.push(headshotFile(uuid(78)));
+    inputs.people[NEWCOMER].headshot.deliverable_id = uuid(78);
+  });
+  assert.ok(shotIn(other, NEWCOMER).reasons.includes('taken_down_on_request'));
+  // Their word, recorded after the request, lifts it.
+  assert.deepEqual(shotIn(shotDown(TAKEDOWN_REASON_PERSON_REQUEST, '2026-12-01T11:45:00Z'), NEWCOMER).reasons, ['approval_stale']);
+  assert.ok(shotIn(shotDown(TAKEDOWN_REASON_PERSON_REQUEST, '2026-12-01T11:00:00Z'), NEWCOMER).reasons.includes('taken_down_on_request'));
+  // Any other reason holds nothing back.
+  assert.deepEqual(shotIn(shotDown('owner decision'), NEWCOMER).reasons, ['approval_stale']);
+});
+
+test('a request for everything of theirs holds back everything of theirs and every clip they are in', () => {
+  const all = `${TAKEDOWN_REASON_PERSON_REQUEST}:${RETURNING}`;
+  const after = personIn(takenDown(all, '2026-12-01T11:30:00Z'), RETURNING);
+  assert.deepEqual(after.reasons, ['asked_for_takedown', 'approval_stale']);
+  assert.equal(after.ready_for_packet, false);
+  assert.match(after.details.asked_for_takedown, /They asked on 2026-12-01 for everything of theirs to be taken down\. Nothing of theirs is staged again until the owner says so/);
+  assert.match(after.details.approval_stale, /asked for everything of theirs to be taken down after this decision/);
+  assert.deepEqual(after.warnings, ['asked_for_takedown', 'taken_down_before']);
+  const clips = takenDown(all, '2026-12-01T11:30:00Z');
+  assert.deepEqual(clipIn(clips, SOLO).reasons, ['owner_not_eligible', 'taken_down_on_request', 'approval_stale']);
+  assert.deepEqual(clipIn(clips, GROUP).reasons, ['owner_not_eligible']);
+  assert.equal(clipIn(clips, GROUP).ready_for_packet, false);
+
+  const earlier = personIn(takenDown(all, '2026-12-01T10:00:00Z'), RETURNING);
+  assert.deepEqual(earlier.reasons, ['asked_for_takedown']);
+  assert.equal(earlier.ready_for_packet, false);
+
+  // The owner's word, recorded after the request, lets them be staged again. It stays on show.
+  const lifted = personIn(takenDown(all, '2026-12-01T10:00:00Z', {}, { [RETURNING]: '2026-12-01T10:30:00Z' }), RETURNING);
+  assert.deepEqual(lifted.reasons, []);
+  assert.deepEqual(lifted.warnings, ['asked_for_takedown', 'taken_down_before']);
+  const liftedThenStale = personIn(takenDown(all, '2026-12-01T11:30:00Z', {}, { [RETURNING]: '2026-12-01T11:45:00Z' }), RETURNING);
+  assert.deepEqual(liftedThenStale.reasons, ['approval_stale']);
+  assert.equal(liftedThenStale.ready_for_packet, true);
+  // Recorded before the request, or dated in the future, it lifts nothing.
+  for (const recordedAt of ['2026-12-01T09:00:00Z', '2026-12-02T09:00:00Z']) {
+    const still = personIn(takenDown(all, '2026-12-01T10:00:00Z', {}, { [RETURNING]: recordedAt }), RETURNING);
+    assert.deepEqual(still.reasons, ['asked_for_takedown'], recordedAt);
+  }
+
+  // The reason can name someone other than the clip's owner. Their request holds back the clip it
+  // took down, their own items, and every clip they are on camera in, whoever owns it.
+  const named = takenDown(`${TAKEDOWN_REASON_PERSON_REQUEST}:${GUEST}`, '2026-12-01T11:30:00Z');
+  assert.deepEqual(personIn(named, GUEST).reasons, ['asked_for_takedown', 'approval_stale']);
+  assert.deepEqual(personIn(named, GUEST).warnings, ['asked_for_takedown']);
+  assert.deepEqual(personIn(named, RETURNING).reasons, []);
+  assert.deepEqual(personIn(named, RETURNING).warnings, ['taken_down_before']);
+  assert.deepEqual(clipIn(named, SOLO).reasons, ['taken_down_on_request', 'approval_stale']);
+  assert.equal(clipIn(named, SOLO).ready_for_packet, false);
+  assert.ok(clipIn(named, GROUP).reasons.includes('on_camera_asked_for_takedown'), clipIn(named, GROUP).reasons.join());
+  assert.match(clipIn(named, GROUP).details.on_camera_asked_for_takedown, /Someone in it asked for everything of theirs to be taken down/);
+  const namedLifted = takenDown(`${TAKEDOWN_REASON_PERSON_REQUEST}:${GUEST}`, '2026-12-01T11:30:00Z', {}, { [GUEST]: '2026-12-01T11:45:00Z' });
+  assert.deepEqual(clipIn(namedLifted, SOLO).reasons, ['approval_stale']);
+  assert.ok(!clipIn(namedLifted, GROUP).reasons.includes('on_camera_asked_for_takedown'));
+  // The clip owner's word does not lift a request someone else made.
+  const ownerSaid = takenDown(`${TAKEDOWN_REASON_PERSON_REQUEST}:${GUEST}`, '2026-12-01T11:30:00Z', {}, { [RETURNING]: '2026-12-01T11:45:00Z' });
+  assert.ok(clipIn(ownerSaid, SOLO).reasons.includes('taken_down_on_request'));
+  // A name that cannot be read counts against the clip's owner, as a request for everything.
+  const unreadable = takenDown(`${TAKEDOWN_REASON_PERSON_REQUEST}:someone`, '2026-12-01T11:30:00Z');
+  assert.deepEqual(personIn(unreadable, RETURNING).reasons, ['asked_for_takedown', 'approval_stale']);
 });
 
 test('person match_unconfirmed: the owner has not said whether they have a 2025 profile', () => {
@@ -1937,8 +2027,8 @@ test('validateDecisions names each problem by its field and never repeats a valu
 
 test('every code is here, in a fixed order, with a plain sentence', () => {
   assert.deepEqual(PERSON_CODES, ['match_unconfirmed', 'leader_row_unusable', 'profile_incomplete', 'no_headshot', 'asked_for_takedown', 'approval_stale', 'not_approved']);
-  assert.deepEqual(CLIP_CODES, ['owner_not_eligible', 'leader_row_mismatch', 'version_changed', 'client_confidential', 'no_captioned_landscape_video', 'no_transcript', 'on_camera_asked_for_takedown', 'approval_stale', 'not_approved']);
-  assert.deepEqual(HEADSHOT_CODES, ['owner_not_eligible', 'headshot_unusable', 'approval_stale', 'not_approved']);
+  assert.deepEqual(CLIP_CODES, ['owner_not_eligible', 'leader_row_mismatch', 'version_changed', 'client_confidential', 'no_captioned_landscape_video', 'no_transcript', 'taken_down_on_request', 'on_camera_asked_for_takedown', 'approval_stale', 'not_approved']);
+  assert.deepEqual(HEADSHOT_CODES, ['owner_not_eligible', 'headshot_unusable', 'taken_down_on_request', 'approval_stale', 'not_approved']);
   // Since 2026-12-05 (decisions 34 and 35) nothing about permission, privacy or a review window
   // blocks. What used to block is a warning now, or gone.
   const retired = ['not_participating', 'release_refused', 'takedown_requested', 'no_delivery_evidence', 'no_portal_access', 'review_restricted', 'window_open', 'version_window_open', 'open_hold', 'open_edit_request', 'unread_feedback', 'sensitive_range', 'group_roster_missing', 'group_member_not_eligible', 'others_not_cleared'];

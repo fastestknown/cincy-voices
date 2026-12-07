@@ -14,7 +14,7 @@
 // Pure: no files, network, environment or clock. IDs, the nonce and the made public headshot
 // files are passed in.
 import { isDeepStrictEqual } from 'node:util';
-import { CLOCK_SKEW_ALLOWED_MS, PUBLISH_MAX_SNAPSHOT_AGE_MS } from './eligibility.mjs';
+import { CLOCK_SKEW_ALLOWED_MS, PUBLISH_MAX_SNAPSHOT_AGE_MS, TAKEDOWN_REASON_PERSON_REQUEST } from './eligibility.mjs';
 import { isUuid } from './inputs.mjs';
 import { EVENT_YEAR } from './snapshot.mjs';
 import {
@@ -547,6 +547,16 @@ export function buildWithdrawal({ snapshot, itemIds, reason, by, withdrawalId, n
     if (!row) throw refuse(`${itemId} is not a staged item in this snapshot`);
     if (row.status !== 'staged') throw refuse(`${itemId} is ${row.status}, not staged`);
     items.push(row);
+  }
+  // At someone's request a clip or a headshot then stays off staging until the owner says it may
+  // come back (decision 39). The rules hold no profile back on its own, so a profile comes down at
+  // someone's request only with everything of theirs, through a person's takedown. The named form
+  // means everything of theirs, and only the takedown tool writes it.
+  if (reason.startsWith(`${TAKEDOWN_REASON_PERSON_REQUEST}:`)) {
+    throw refuse(`give the reason as plain "${TAKEDOWN_REASON_PERSON_REQUEST}"; to take everything of someone's down, use takedown-plan --person`);
+  }
+  if (reason === TAKEDOWN_REASON_PERSON_REQUEST && items.some((row) => row.item_kind === 'profile')) {
+    throw refuse(`a profile does not come down on its own at someone's request; use takedown-plan --person, which holds everything of theirs back`);
   }
   const notes = [];
   const leaving = new Set(items.map((row) => row.id));
