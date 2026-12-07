@@ -768,3 +768,26 @@ test('a share page asked for on purpose: the new site must not serve it', () => 
   const open = classifySharePage({ path: other, id: 'clip:S-P2', why: 'wrong-leader', base: answer(200), candidate: answer(200) });
   assert.deepEqual(open.unexpected, [{ kind: 'share-page-wrong-leader-served', id: 'clip:S-P2' }]);
 });
+
+test('a quote unlinked from a withheld clip is public text, even where it repeats that clip', () => {
+  // The clip stays withheld and its quote is kept. Once the quote has no clip, the site shows it
+  // as a stand-alone quote, so finding its words on a page is not a leak. While the quote is
+  // still linked to the withheld clip, the same page is reported.
+  const CLIP = 'My pitch in one breath? I help owners run the place. What sets my firm apart is that, besides the coaching, clients send their fee to a food bank instead of to me. The client gets the credit for it.';
+  const KEPT = 'What sets my firm apart: clients send their fee to a food bank instead of to me.';
+  const truthFor = segmentId => buildTruth({
+    leaders: [{ id: 'l9', slug: 'cal-moss', name: 'Cal Moss', role: 'Fractional COO', company: 'Moss Ops' }],
+    segments: [{ id: 's9', leader_id: 'l9', usage_rights: 'withheld', mux_playback_id: 'withheldvideo00000009Z', duration_ms: 75000, text: CLIP }],
+    quotes: [{ id: 'q9', leader_id: 'l9', segment_id: segmentId, quote_text: KEPT }],
+  });
+  const path = '/leaders/cal-moss';
+  const data = `<script>self.__next_f.push([1,"{\\"quote_text\\":\\"${KEPT}\\"}"])</script>`;
+  const page = side(path, `<h1>Cal Moss</h1><blockquote><p>“${KEPT}”</p><cite>Cal Moss</cite></blockquote>${data}`);
+
+  const unlinked = classifyPage({ path, base: page, candidate: page, truth: truthFor(null), expect });
+  assert.deepEqual(unlinked.unexpected, []);
+
+  const linked = classifyPage({ path, base: page, candidate: page, truth: truthFor('s9'), expect });
+  const flagged = linked.unexpected.filter(item => item.kind === 'withheld-still-present').map(item => item.id).sort();
+  assert.deepEqual(flagged, ['clip:s9', 'quote:q9']);
+});
