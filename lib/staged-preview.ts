@@ -12,7 +12,7 @@
 import { cache } from 'react';
 import { cookies, draftMode } from 'next/headers';
 import { createClient } from '@supabase/supabase-js';
-import { PUBLIC_CLIP_COLUMNS } from './clips';
+import { PUBLIC_CLIP_COLUMNS, PUBLIC_QUOTE_COLUMNS } from './clips';
 import { PUBLIC_LEADER_COLUMNS } from './public-leader-columns';
 import { MIN_SECRET_LENGTH, PREVIEW_COOKIE, verifyPreviewCookie } from './preview-token';
 import { parseStagedPreview } from './staged-preview-merge';
@@ -64,7 +64,7 @@ export const getPreviewState = cache(async (): Promise<PreviewState> => {
     console.error('Could not read the staged preview:', error.message);
     return { status: 'error' };
   }
-  const preview = parseStagedPreview(data, PUBLIC_LEADER_COLUMNS, PUBLIC_CLIP_COLUMNS);
+  const preview = parseStagedPreview(data, PUBLIC_LEADER_COLUMNS, PUBLIC_CLIP_COLUMNS, PUBLIC_QUOTE_COLUMNS);
   if (!preview) {
     console.error('The staged preview did not have the expected shape.');
     return { status: 'error' };

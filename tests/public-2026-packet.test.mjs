@@ -247,8 +247,11 @@ test('proposed clips come first, swaps after, and a returning leader sees today\
   const returning = personIn(packet, RETURNING);
   assert.equal(returning.new_to_site, false);
   assert.equal(returning.leader_slug, 'robin-returning');
-  assert.deepEqual(returning.profile.current, { name: 'Robin Returning', role: 'Fractional COO', company: 'Sample Partners', lead_quote: 'Clarity is kind.', bio: 'Robin helps owners decide who decides.', slug: 'robin-returning' });
-  assert.deepEqual(returning.profile.proposed, { name: 'Robin Returning', role: null, company: null, lead_quote: null, bio: null });
+  assert.deepEqual(returning.profile.current, {
+    name: 'Robin Returning', role: 'Fractional COO', company: 'Sample Partners', lead_quote: 'Clarity is kind.', bio: 'Robin helps owners decide who decides.',
+    linkedin_url: null, slug: 'robin-returning',
+  });
+  assert.deepEqual(returning.profile.proposed, { name: 'Robin Returning', role: null, company: null, lead_quote: null, bio: null, linkedin_url: null, quotes: [] });
   assert.deepEqual(clipIn(packet, RG).on_camera.map((p) => p.name), ['Robin Returning', 'Gus Guest']);
   const html = render(packet);
   assert.ok(html.indexOf('Built one person at a time') < html.indexOf('Other clips you can swap in (1)'));
@@ -500,11 +503,18 @@ test('a person\'s content hash covers the profile as it would be written', () =>
     company: 'Sample Books',
     lead_quote: { format_id: N1, text: 'A good team is built one person at a time' },
     bio: null,
+    linkedin_url: null,
+    quotes: [{ format_id: N1, text: 'A good team is built one person at a time' }],
   };
   const hash = personContentSha256(base);
   assert.match(hash, /^[0-9a-f]{64}$/);
   assert.equal(personContentSha256({ ...base }), hash);
-  for (const change of [{ role: 'CFO' }, { company: null }, { bio: 'x' }, { name: 'Nell N.' }, { lead_quote: null }, { new_to_site: false }]) {
+  const changes = [
+    { role: 'CFO' }, { company: null }, { bio: 'x' }, { name: 'Nell N.' }, { lead_quote: null }, { new_to_site: false },
+    { linkedin_url: 'https://www.linkedin.com/in/sample-nell' }, { quotes: [] },
+    { quotes: [{ format_id: N2, text: 'A good team is built one person at a time' }] },
+  ];
+  for (const change of changes) {
     assert.notEqual(personContentSha256({ ...base, ...change }), hash, Object.keys(change)[0]);
   }
   assert.throws(() => personContentSha256({ ...base, extra: 1 }));

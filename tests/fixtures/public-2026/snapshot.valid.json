@@ -585,6 +585,7 @@
         "transcript_sha256": "33fbe5add2fa8977272a57e40b4a725bf5a1fef0b10a512637d9b69654c80651"
       }
     ],
+    "quotes": [],
     "ledger": [
       {
         "id": "1e000000-0000-4000-8000-000000000001",
@@ -612,7 +613,8 @@
         "takedown_reason": null,
         "permission_basis": "owner_approval",
         "source_deliverable_id": null,
-        "on_camera_participant_ids": []
+        "on_camera_participant_ids": [],
+        "public_quote_id": null
       }
     ],
     "staged": [
@@ -650,7 +652,9 @@
         "source_deliverable_id": null,
         "on_camera_participant_ids": [
           "b0000000-0000-4000-8000-000000000001"
-        ]
+        ],
+        "quote_text": null,
+        "public_quote_id": null
       }
     ],
     "go_lives": [

@@ -184,6 +184,7 @@ wait_for_200() { # <label> <path> <key>
 say "asking the REST service to reload its schema"
 psql "$DB_URL" -X -q -v ON_ERROR_STOP=1 -c "NOTIFY pgrst, 'reload schema'" || fail "could not send the schema reload"
 wait_for_200 "the public clips table" "/rest/v1/cincy_voices_public_clips?select=id&limit=1" "$SERVICE_KEY"
+wait_for_200 "the public quotes table" "/rest/v1/cincy_voices_public_quotes?select=id&limit=1" "$SERVICE_KEY"
 wait_for_200 "the staged items table" "/rest/v1/cincy_voices_staged_items?select=id&limit=1" "$SERVICE_KEY"
 wait_for_200 "the headshot_path column" "/rest/v1/cincy_voices_leaders?select=id,headshot_path&limit=1" "$ANON_KEY"
 wait_for_200 "the headshot bucket" "/storage/v1/bucket/$BUCKET" "$SERVICE_KEY"
@@ -276,12 +277,13 @@ counts="$(psql "$DB_URL" -X -q -At -F ' ' -c "select
   (select count(*) from public.cincy_voices_leaders where visibility = 'public'),
   (select count(*) from public.cincy_voices_leaders),
   (select count(*) from public.cincy_voices_public_clips),
+  (select count(*) from public.cincy_voices_public_quotes),
   (select count(*) from public.cincy_voices_publication_ledger),
   (select count(*) from public.cincy_voices_staged_items where status = 'staged')")" || fail "could not count the seeded rows"
 set -- $counts
 case "$SEED_2026" in
-  1) say "full seed: $1 of $2 leaders public, $3 public clip rows, $4 ledger rows, $5 items still staged" ;;
-  staged) say "SEED_2026=staged: $1 of $2 leaders public, $3 public clip rows, $4 ledger rows, $5 items staged" ;;
-  *) say "SEED_2026=0: $1 of $2 leaders public, $3 public clip rows, $4 ledger rows, $5 items staged (no 2026 content)" ;;
+  1) say "full seed: $1 of $2 leaders public, $3 public clip rows, $4 public quote rows, $5 ledger rows, $6 items still staged" ;;
+  staged) say "SEED_2026=staged: $1 of $2 leaders public, $3 public clip rows, $4 public quote rows, $5 ledger rows, $6 items staged" ;;
+  *) say "SEED_2026=0: $1 of $2 leaders public, $3 public clip rows, $4 public quote rows, $5 ledger rows, $6 items staged (no 2026 content)" ;;
 esac
 echo "local stack ready"

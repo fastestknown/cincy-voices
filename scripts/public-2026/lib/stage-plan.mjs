@@ -16,6 +16,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { CLOCK_SKEW_ALLOWED_MS, PUBLISH_MAX_SNAPSHOT_AGE_MS, TAKEDOWN_REASON_PERSON_REQUEST } from './eligibility.mjs';
 import { isUuid } from './inputs.mjs';
+import { QUOTES_MAX, quoteWordsSha256 } from './proposals.mjs';
 import { EVENT_YEAR } from './snapshot.mjs';
 import {
   EMPTY_READ_BACK,
@@ -58,8 +59,8 @@ const STAGED_COLUMNS = [
   'id', 'item_kind', 'is_drill', 'leader_id', 'participant_id', 'on_camera_participant_ids',
   'staging_run_id', 'format_id', 'review_version', 'mux_asset_id', 'mux_playback_id',
   'public_clip_id', 'event_year', 'kind', 'title', 'transcript', 'duration_ms', 'topic_id',
-  'display_order', 'headshot_path', 'source_deliverable_id', 'leader_values', 'content_sha256',
-  'evidence', 'staged_by',
+  'display_order', 'quote_text', 'public_quote_id', 'headshot_path', 'source_deliverable_id', 'leader_values',
+  'content_sha256', 'evidence', 'staged_by',
 ];
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -134,10 +135,10 @@ export const LEADER_VALUE_SQL = `CASE k.key
 
 // The leader-row values a person's staged profile sets. Someone new whose row is still private
 // gets every public column set or cleared, together with the switch to public (Task B4): their
-// name, role, company, bio and lead quote as proposed; the expertise tags, website and LinkedIn
-// address their row holds, so the preview shows them; and nothing that points at 2025 media.
-// Anyone else gets only what changes, and nothing when nothing does. A null in the content means
-// "keep what the site has".
+// name, role, company, bio and lead quote as proposed; the LinkedIn address proposed, else the one
+// their row holds; the expertise tags and website their row holds, so the preview shows them; and
+// nothing that points at 2025 media. Anyone else gets only what changes, and nothing when nothing
+// does. A null in the content means "keep what the site has".
 export function profileValues(content, leader) {
   const quote = content.lead_quote === null ? null : content.lead_quote.text;
   if (content.new_to_site && leaderValue(leader, 'visibility') !== 'public') {
@@ -151,7 +152,7 @@ export function profileValues(content, leader) {
       hero_segment_id: null,
       micro_clip_url: null,
       website_url: leaderValue(leader, 'website_url'),
-      linkedin_url: leaderValue(leader, 'linkedin_url'),
+      linkedin_url: content.linkedin_url ?? leaderValue(leader, 'linkedin_url'),
       downloads_enabled: false,
       headshot_drive_folder_id: null,
       visibility: 'public',
@@ -166,6 +167,7 @@ export function profileValues(content, leader) {
   change('company', content.company);
   change('hero_quote', quote);
   change('bio_summary', content.bio);
+  change('linkedin_url', content.linkedin_url ?? null);
   return Object.keys(changes).length > 0 ? changes : null;
 }
 
@@ -208,6 +210,10 @@ export function buildStagePlan({
   const leaders = new Map(snapshot.site.leaders.map((leader) => [leader.id, leader]));
   const staged = snapshot.public_state.staged.filter((row) => row.status === 'staged' && !row.is_drill);
   const live = snapshot.public_state.ledger.filter((row) => row.takedown_at === null && !row.is_drill);
+  // The words of every quote, by staged item: a live quote's are on the item it was published from.
+  const wordsOf = new Map(snapshot.public_state.staged
+    .filter((row) => row.item_kind === 'quote' && typeof row.quote_text === 'string')
+    .map((row) => [row.id, quoteWordsSha256(row.quote_text)]));
 
   const people = [];
   const skippedPeople = [];
@@ -340,8 +346,55 @@ export function buildStagePlan({
       });
     }
 
+    // The quotes. Each one is its own item, and the same words are never live or staged twice for
+    // one person, however they are capitalized.
+    for (const quote of entry.quotes ?? []) {
+      const words = quoteWordsSha256(quote.text);
+      const what = `quote ${quote.order + 1}`;
+      const sameWords = (row) => row.item_kind === 'quote' && row.leader_id === leaderId && wordsOf.get(row.staged_item_id ?? row.id) === words;
+      const liveQuote = live.find(sameWords) ?? null;
+      const stagedQuote = staged.find(sameWords) ?? null;
+      if (liveQuote && liveQuote.content_sha256 === quote.content_sha256) {
+        skipped.push({ what, why: 'already live, unchanged' });
+        continue;
+      }
+      if (liveQuote) {
+        skipped.push({ what, why: 'the same words are live in another form (another version of the clip, or other capitals or spacing); take that quote down first (G9)' });
+        continue;
+      }
+      if (stagedQuote && stagedQuote.content_sha256 === quote.content_sha256) {
+        skipped.push({ what, why: 'already staged, unchanged' });
+        continue;
+      }
+      if (stagedQuote) {
+        conflicts.push(`the same words are staged as ${what} in another form; withdraw that quote first`);
+        continue;
+      }
+      items.push({
+        id: id(),
+        item_kind: 'quote',
+        format_id: quote.format_id,
+        review_version: quote.review_version,
+        public_quote_id: id(),
+        event_year: EVENT_YEAR,
+        quote_text: quote.text,
+        display_order: quote.order,
+        content_sha256: quote.content_sha256,
+        evidence: { ...base, source_title: quote.source_title },
+      });
+    }
+
     if (conflicts.length > 0) {
       skip('something of theirs is staged in another form', conflicts);
+      continue;
+    }
+    // A page shows at most QUOTES_MAX quotes, the 2026 ones first, so more would leave a live
+    // quote unseen.
+    const ownQuote = (row) => row.item_kind === 'quote' && row.leader_id === leaderId;
+    const quoteCount = live.filter(ownQuote).length + staged.filter(ownQuote).length
+      + items.filter((item) => item.item_kind === 'quote').length;
+    if (quoteCount > QUOTES_MAX) {
+      skip(`more than ${QUOTES_MAX} quotes of theirs would be live or staged`, [`${quoteCount} in all; take some down or withdraw some first`]);
       continue;
     }
     // Someone new goes public with their headshot or not at all.
@@ -394,6 +447,7 @@ function rowSql(plan, person, item, playbackId) {
   const clip = item.item_kind === 'clip';
   const shot = item.item_kind === 'headshot';
   const profile = item.item_kind === 'profile';
+  const quote = item.item_kind === 'quote';
   const text = (value) => sqlText(value);
   return [
     sqlUuid(item.id),
@@ -403,18 +457,20 @@ function rowSql(plan, person, item, playbackId) {
     sqlUuid(person.participant_id),
     sqlUuidArray(clip ? item.on_camera_participant_ids : []),
     sqlText(plan.run_id),
-    clip ? text(item.format_id) : 'NULL',
-    clip ? text(item.review_version) : 'NULL',
+    clip || quote ? text(item.format_id) : 'NULL',
+    clip || quote ? text(item.review_version) : 'NULL',
     clip ? text(item.mux_asset_id) : 'NULL',
     clip ? text(playbackId) : 'NULL',
     clip ? sqlUuid(item.public_clip_id) : 'NULL::uuid',
-    clip ? sqlInt(item.event_year) : 'NULL',
+    clip || quote ? sqlInt(item.event_year) : 'NULL',
     clip ? text(item.kind) : 'NULL',
     clip ? text(item.title) : 'NULL',
     clip ? text(item.transcript) : 'NULL',
     clip ? sqlInt(item.duration_ms) : 'NULL',
     clip ? sqlUuidOrNull(item.topic_id) : 'NULL::uuid',
-    clip ? sqlInt(item.display_order) : 'NULL',
+    clip || quote ? sqlInt(item.display_order) : 'NULL',
+    quote ? text(item.quote_text) : 'NULL',
+    quote ? sqlUuid(item.public_quote_id) : 'NULL::uuid',
     shot ? text(item.headshot_path) : 'NULL',
     shot ? sqlUuid(item.source_deliverable_id) : 'NULL::uuid',
     profile ? sqlJsonb(item.leader_values) : 'NULL::jsonb',
@@ -424,10 +480,12 @@ function rowSql(plan, person, item, playbackId) {
   ];
 }
 
-// One person's statements: a check that nothing of theirs is live where only one may be, the
-// insert, a count, and a check that the database gave each profile the planned fingerprint.
+// One person's statements: a check that nothing of theirs is live where only one may be (a
+// quote's words included), the insert, a count, and a check that the database gave each profile
+// the planned fingerprint.
 function personStatements(plan, person, playbackOf) {
   const clips = person.items.filter((item) => item.item_kind === 'clip');
+  const quotes = person.items.filter((item) => item.item_kind === 'quote');
   const live = [];
   if (clips.length > 0) live.push(`(p.item_kind = 'clip' AND p.format_id = ANY (ARRAY[${clips.map((item) => sqlText(item.format_id)).join(', ')}]::text[]))`);
   if (person.items.some((item) => item.item_kind === 'headshot')) live.push(`(p.item_kind = 'headshot' AND p.leader_id = ${sqlUuid(person.leader_id)})`);
@@ -436,6 +494,13 @@ function personStatements(plan, person, playbackOf) {
     lines.push(`  IF EXISTS (SELECT 1 FROM public.cincy_voices_publication_ledger p
               WHERE NOT p.is_drill AND p.takedown_at IS NULL AND (${live.join(' OR ')})) THEN
     RAISE EXCEPTION 'cv-stage: something of participant % is live already; take it down first', ${sqlText(person.participant_id)};
+  END IF;`);
+  }
+  if (quotes.length > 0) {
+    lines.push(`  IF EXISTS (SELECT 1 FROM public.cincy_voices_public_quotes q
+              WHERE q.leader_id = ${sqlUuid(person.leader_id)}
+                AND pg_catalog.lower(q.quote_text) = ANY (ARRAY[${quotes.map((item) => `pg_catalog.lower(${sqlText(item.quote_text)})`).join(', ')}]::text[])) THEN
+    RAISE EXCEPTION 'cv-stage: a quote of participant % is live already; take it down first', ${sqlText(person.participant_id)};
   END IF;`);
   }
   const rows = person.items.map((item) => `    (${rowSql(plan, person, item, item.item_kind === 'clip' ? playbackOf(item) : null).join(', ')})`);
@@ -548,10 +613,10 @@ export function buildWithdrawal({ snapshot, itemIds, reason, by, withdrawalId, n
     if (row.status !== 'staged') throw refuse(`${itemId} is ${row.status}, not staged`);
     items.push(row);
   }
-  // At someone's request a clip or a headshot then stays off staging until the owner says it may
-  // come back (decision 39). The rules hold no profile back on its own, so a profile comes down at
-  // someone's request only with everything of theirs, through a person's takedown. The named form
-  // means everything of theirs, and only the takedown tool writes it.
+  // At someone's request a clip, a headshot or a quote's words then stay off staging until the
+  // owner says they may come back (decision 39). The rules hold no profile back on its own, so a
+  // profile comes down at someone's request only with everything of theirs, through a person's
+  // takedown. The named form means everything of theirs, and only the takedown tool writes it.
   if (reason.startsWith(`${TAKEDOWN_REASON_PERSON_REQUEST}:`)) {
     throw refuse(`give the reason as plain "${TAKEDOWN_REASON_PERSON_REQUEST}"; to take everything of someone's down, use takedown-plan --person`);
   }
@@ -564,6 +629,9 @@ export function buildWithdrawal({ snapshot, itemIds, reason, by, withdrawalId, n
     const quoting = snapshot.public_state.staged.find((profile) => profile.item_kind === 'profile' && profile.status === 'staged'
       && !leaving.has(profile.id) && profile.evidence?.lead_quote?.format_id === row.format_id);
     if (quoting) notes.push(`"${row.title}" is where a staged profile's lead quote comes from; that profile stays staged with it`);
+    const quotes = snapshot.public_state.staged.filter((quote) => quote.item_kind === 'quote' && quote.status === 'staged'
+      && !leaving.has(quote.id) && quote.format_id === row.format_id).length;
+    if (quotes > 0) notes.push(`"${row.title}" is where ${quotes === 1 ? 'a staged quote comes' : `${quotes} staged quotes come`} from; ${quotes === 1 ? 'it stays' : 'they stay'} staged on ${quotes === 1 ? 'its' : 'their'} own`);
   }
   return {
     kind: WITHDRAWAL_KIND,

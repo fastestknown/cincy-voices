@@ -3,6 +3,7 @@
 // test file itself (npm test runs tests/*.test.mjs); shared by the publishing tests.
 import crypto from 'node:crypto';
 import { PUBLIC_HEADSHOT_BUCKET } from '../scripts/public-2026/lib/headshot-store.mjs';
+import { STAGED_TAKEDOWN_PREFIX } from '../scripts/public-2026/lib/eligibility.mjs';
 import { MUX_API_ORIGIN } from '../scripts/public-2026/lib/mux.mjs';
 import { stagingContent } from '../scripts/public-2026/lib/packet.mjs';
 import { buildStagePlan } from '../scripts/public-2026/lib/stage-plan.mjs';
@@ -116,6 +117,7 @@ export function stagedRows(plan, { stagedAt, playbacks = playbacksOf(plan) }) {
   return itemsOf(plan).map((item) => {
     const clip = item.item_kind === 'clip';
     const shot = item.item_kind === 'headshot';
+    const quote = item.item_kind === 'quote';
     return {
       id: item.id,
       item_kind: item.item_kind,
@@ -124,17 +126,19 @@ export function stagedRows(plan, { stagedAt, playbacks = playbacksOf(plan) }) {
       participant_id: item.person.participant_id,
       on_camera_participant_ids: clip ? item.on_camera_participant_ids : [],
       staging_run_id: plan.run_id,
-      format_id: clip ? item.format_id : null,
-      review_version: clip ? item.review_version : null,
+      format_id: clip || quote ? item.format_id : null,
+      review_version: clip || quote ? item.review_version : null,
       mux_asset_id: clip ? item.mux_asset_id : null,
       mux_playback_id: clip ? playbacks[item.id] : null,
       public_clip_id: clip ? item.public_clip_id : null,
-      event_year: clip ? item.event_year : null,
+      event_year: clip || quote ? item.event_year : null,
       kind: clip ? item.kind : null,
       title: clip ? item.title : null,
       duration_ms: clip ? item.duration_ms : null,
       topic_id: clip ? item.topic_id : null,
-      display_order: clip ? item.display_order : null,
+      display_order: clip || quote ? item.display_order : null,
+      quote_text: quote ? item.quote_text : null,
+      public_quote_id: quote ? item.public_quote_id : null,
       headshot_path: shot ? item.headshot_path : null,
       source_deliverable_id: shot ? item.source_deliverable_id : null,
       leader_values: item.item_kind === 'profile' ? item.leader_values : null,
@@ -148,7 +152,7 @@ export function stagedRows(plan, { stagedAt, playbacks = playbacksOf(plan) }) {
       withdrawn_by: null,
       transcript_sha256: clip ? sha256(item.transcript) : null,
       transcript_chars: clip ? item.transcript.length : null,
-      fingerprint_ok: clip ? true : null,
+      fingerprint_ok: clip || quote ? true : null,
     };
   });
 }
@@ -188,7 +192,7 @@ export function applyGoLive(snapshot, goLive, { publishedAt, newId = counter('1e
         id: ledgerId, item_kind: row.item_kind, is_drill: false, leader_id: row.leader_id, participant_id: row.participant_id,
         on_camera_participant_ids: row.on_camera_participant_ids, format_id: row.format_id, review_version: row.review_version,
         source_deliverable_id: row.source_deliverable_id, mux_asset_id: row.mux_asset_id, mux_playback_id: row.mux_playback_id,
-        public_clip_id: row.public_clip_id, headshot_path: row.headshot_path, content_sha256: row.content_sha256,
+        public_clip_id: row.public_clip_id, public_quote_id: row.public_quote_id ?? null, headshot_path: row.headshot_path, content_sha256: row.content_sha256,
         permission_basis: 'owner_approval', evidence: row.evidence, packet_id: row.staging_run_id, approved_by: goLive.approved_by,
         approved_at: goLive.approved_at, go_live_id: goLive.go_live_id, staged_item_id: row.id, published_at: publishedAt,
         published_by: goLive.published_by, takedown_at: null, takedown_reason: null, takedown_by: null,
@@ -197,11 +201,37 @@ export function applyGoLive(snapshot, goLive, { publishedAt, newId = counter('1e
         leader.headshot_path = row.headshot_path;
         continue;
       }
+      if (row.item_kind === 'quote') {
+        state.quotes.push({
+          id: row.public_quote_id, ledger_id: ledgerId, leader_id: row.leader_id, event_year: row.event_year,
+          quote_text: row.quote_text, display_order: row.display_order, published_at: publishedAt, fingerprint_ok: true,
+        });
+        continue;
+      }
       state.clips.push({
         id: row.public_clip_id, ledger_id: ledgerId, leader_id: row.leader_id, event_year: row.event_year, kind: row.kind,
         title: row.title, duration_ms: row.duration_ms, mux_playback_id: row.mux_playback_id, topic_id: row.topic_id,
         display_order: row.display_order, published_at: publishedAt, transcript_sha256: row.transcript_sha256,
         transcript_chars: row.transcript_chars, fingerprint_ok: true,
+      });
+    }
+  });
+}
+
+// What a confirmed takedown leaves in the database, applied to a snapshot: the public clip and
+// quote rows gone, the ledger stamped, the leader rows put back, and what was staged withdrawn.
+export function applyTakedown(snapshot, plan, at) {
+  return later(snapshot, snapshot.captured_at, (next) => {
+    const state = next.public_state;
+    const down = new Set([...plan.clips, ...plan.headshots, ...plan.quotes].map((row) => row.ledger_id));
+    state.clips = state.clips.filter((clip) => !down.has(clip.ledger_id));
+    state.quotes = state.quotes.filter((quote) => !down.has(quote.ledger_id));
+    for (const row of state.ledger) if (down.has(row.id)) Object.assign(row, { takedown_at: at, takedown_reason: plan.reason, takedown_by: plan.by });
+    const leaders = new Map(next.site.leaders.map((leader) => [leader.id, leader]));
+    for (const row of plan.leaders) Object.assign(leaders.get(row.leader_id), row.restore, { headshot_path: row.headshot_path_after });
+    for (const item of plan.staged) {
+      Object.assign(state.staged.find((row) => row.id === item.id), {
+        status: 'withdrawn', status_at: at, withdrawn_reason: `${STAGED_TAKEDOWN_PREFIX}${plan.reason}`, withdrawn_by: plan.by,
       });
     }
   });

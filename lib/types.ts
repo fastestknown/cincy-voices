@@ -57,6 +57,22 @@ export interface PublicClipRow {
   published_at: string;
 }
 
+// A 2026 quote as the public key reads it from cincy_voices_public_quotes.
+export interface PublicQuoteRow {
+  id: string;
+  leader_id: string;
+  event_year: number;
+  quote_text: string;
+  display_order: number;
+  published_at: string;
+}
+
+// A quote as a profile shows it, from either year.
+export interface ProfileQuote {
+  id: string;
+  quote_text: string;
+}
+
 export interface WordTimestamp {
   text: string;
   start: number;

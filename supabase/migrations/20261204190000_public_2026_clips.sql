@@ -1,5 +1,5 @@
--- 2026 class goes public: staging, go-live, public clips, publication ledger, headshot path,
--- headshot bucket, and a preview of the staged site.
+-- 2026 class goes public: staging, go-live, public clips, public quotes, publication ledger,
+-- headshot path, headshot bucket, and a preview of the staged site.
 --
 -- Additive only. Site code deployed before this migration ignores every object created here.
 -- Apply this BEFORE deploying code that reads cincy_voices_leaders.headshot_path or
@@ -22,19 +22,19 @@ SET LOCAL lock_timeout = '3s';
 
 -- ── 1. Staged items ──────────────────────────────────────────────────────────
 -- Private. What the next go-live will make public, exactly as it will look: a clip, a headshot,
--- or the values a leader row will take. Adding a row changes nothing a visitor can see. Never
--- deleted: a staged item is either published at a go-live or withdrawn, and its content never
--- changes. To change one, withdraw it and stage it again.
+-- a quote, or the values a leader row will take. Adding a row changes nothing a visitor can see.
+-- Never deleted: a staged item is either published at a go-live or withdrawn, and its content
+-- never changes. To change one, withdraw it and stage it again.
 CREATE TABLE public.cincy_voices_staged_items (
   id                        uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  item_kind                 text NOT NULL CHECK (item_kind IN ('clip', 'headshot', 'profile')),
+  item_kind                 text NOT NULL CHECK (item_kind IN ('clip', 'headshot', 'profile', 'quote')),
   is_drill                  boolean NOT NULL DEFAULT false,
   leader_id                 uuid NOT NULL REFERENCES public.cincy_voices_leaders(id),
   participant_id            uuid,           -- portal ID, no foreign key on purpose
   on_camera_participant_ids uuid[] NOT NULL DEFAULT '{}',
   staging_run_id            text NOT NULL CHECK (btrim(staging_run_id) <> ''),
   -- Clip: the private version it was cut from, the public video ID made for it at staging, and
-  -- the public clip row it becomes.
+  -- the public clip row it becomes. Quote: the clip version the words come from.
   format_id                 text,
   review_version            text,
   mux_asset_id              text,
@@ -47,13 +47,18 @@ CREATE TABLE public.cincy_voices_staged_items (
   duration_ms               integer CHECK (duration_ms > 0),
   topic_id                  uuid REFERENCES public.cincy_voices_topics(id),
   display_order             integer,
+  -- Quote: the words, exactly as they will show, and the public quote row they become.
+  quote_text                text CHECK (
+    btrim(quote_text) <> '' AND quote_text = btrim(quote_text) AND char_length(quote_text) <= 280),
+  public_quote_id           uuid,
   -- Headshot: a random file name in the public headshot bucket, uploaded at staging.
   headshot_path             text CHECK (
     headshot_path ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$'),
   source_deliverable_id     uuid,
   -- Profile: the leader-row values that change at go-live, by column name.
   leader_values             jsonb,
-  -- Clip: cincy_voices_public_clip_fingerprint() of the row it becomes. Headshot: SHA-256 of the
+  -- Clip: cincy_voices_public_clip_fingerprint() of the row it becomes. Quote:
+  -- cincy_voices_public_quote_fingerprint() of the row it becomes. Headshot: SHA-256 of the
   -- file. Profile: worked out by the guard from the values.
   content_sha256            text NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
   evidence                  jsonb NOT NULL DEFAULT '{}'::jsonb,
@@ -73,14 +78,22 @@ CREATE TABLE public.cincy_voices_staged_items (
         AND kind IS NOT NULL AND title IS NOT NULL AND transcript IS NOT NULL
         AND duration_ms IS NOT NULL AND display_order IS NOT NULL
         AND headshot_path IS NULL AND source_deliverable_id IS NULL AND leader_values IS NULL
+        AND quote_text IS NULL AND public_quote_id IS NULL
       WHEN 'headshot' THEN
         headshot_path IS NOT NULL AND leader_values IS NULL
         AND num_nulls(format_id, review_version, mux_asset_id, mux_playback_id, public_clip_id,
-                      event_year, kind, title, transcript, duration_ms, topic_id, display_order) = 12
+                      event_year, kind, title, transcript, duration_ms, topic_id, display_order,
+                      quote_text, public_quote_id) = 14
       WHEN 'profile' THEN
         leader_values IS NOT NULL AND headshot_path IS NULL AND source_deliverable_id IS NULL
         AND num_nulls(format_id, review_version, mux_asset_id, mux_playback_id, public_clip_id,
-                      event_year, kind, title, transcript, duration_ms, topic_id, display_order) = 12
+                      event_year, kind, title, transcript, duration_ms, topic_id, display_order,
+                      quote_text, public_quote_id) = 14
+      WHEN 'quote' THEN
+        format_id IS NOT NULL AND review_version IS NOT NULL AND event_year IS NOT NULL
+        AND quote_text IS NOT NULL AND public_quote_id IS NOT NULL AND display_order IS NOT NULL
+        AND num_nulls(mux_asset_id, mux_playback_id, public_clip_id, kind, title, transcript,
+                      duration_ms, topic_id, headshot_path, source_deliverable_id, leader_values) = 11
     END),
   -- A real person's item says whose it is.
   CONSTRAINT cincy_voices_staged_items_person_fields CHECK (is_drill OR participant_id IS NOT NULL),
@@ -106,14 +119,21 @@ CREATE UNIQUE INDEX cincy_voices_staged_items_one_headshot
 CREATE UNIQUE INDEX cincy_voices_staged_items_one_profile
   ON public.cincy_voices_staged_items (leader_id)
   WHERE item_kind = 'profile' AND status = 'staged';
--- A public video ID, a public clip ID and a headshot file name each belong to one staged item
--- for good. Restaging always makes new ones.
+-- A person can have several quotes staged, but never the same words twice.
+CREATE UNIQUE INDEX cincy_voices_staged_items_one_quote
+  ON public.cincy_voices_staged_items (leader_id, pg_catalog.md5(quote_text))
+  WHERE item_kind = 'quote' AND status = 'staged';
+-- A public video ID, a public clip ID, a public quote ID and a headshot file name each belong to
+-- one staged item for good. Restaging always makes new ones.
 CREATE UNIQUE INDEX cincy_voices_staged_items_playback_once
   ON public.cincy_voices_staged_items (mux_playback_id)
   WHERE mux_playback_id IS NOT NULL;
 CREATE UNIQUE INDEX cincy_voices_staged_items_clip_id_once
   ON public.cincy_voices_staged_items (public_clip_id)
   WHERE public_clip_id IS NOT NULL;
+CREATE UNIQUE INDEX cincy_voices_staged_items_quote_id_once
+  ON public.cincy_voices_staged_items (public_quote_id)
+  WHERE public_quote_id IS NOT NULL;
 CREATE UNIQUE INDEX cincy_voices_staged_items_headshot_path_once
   ON public.cincy_voices_staged_items (headshot_path)
   WHERE headshot_path IS NOT NULL;
@@ -142,24 +162,26 @@ COMMENT ON TABLE public.cincy_voices_go_lives IS
   'Private. Each go-live yes from the site''s owner, with the words and the exact staged items and fingerprints it covers. Append-only.';
 
 -- ── 3. Publication ledger ────────────────────────────────────────────────────
--- Private. One row per item ever published (a clip or a headshot). Never deleted.
+-- Private. One row per item ever published (a clip, a headshot or a quote). Never deleted.
 -- The only change allowed after insert is the one-time takedown stamp.
 CREATE TABLE public.cincy_voices_publication_ledger (
   id                        uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  item_kind                 text NOT NULL CHECK (item_kind IN ('clip', 'headshot')),
+  item_kind                 text NOT NULL CHECK (item_kind IN ('clip', 'headshot', 'quote')),
   is_drill                  boolean NOT NULL DEFAULT false,
   leader_id                 uuid NOT NULL REFERENCES public.cincy_voices_leaders(id),
   participant_id            uuid,           -- portal ID, no foreign key on purpose
   on_camera_participant_ids uuid[] NOT NULL DEFAULT '{}',
-  format_id                 text,           -- clip: the exact private version published
+  format_id                 text,           -- clip: the exact private version published; quote: its source
   review_version            text,
   source_deliverable_id     uuid,           -- headshot: the portal file used, when there is one
   mux_asset_id              text,
   mux_playback_id           text,           -- clip: the public video ID
   public_clip_id            uuid,
+  public_quote_id           uuid,
   headshot_path             text,
   -- What was approved, as one fingerprint. Clip: cincy_voices_public_clip_fingerprint() of the
-  -- public row. Headshot: SHA-256 of the published file.
+  -- public row. Quote: cincy_voices_public_quote_fingerprint() of the public row. Headshot:
+  -- SHA-256 of the published file.
   content_sha256            text NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
   -- Why it may be public: the owner's approval of the footage (decisions 33 and 34). No signed
   -- release, delivery notice or review window is needed. A drill row says it is one.
@@ -183,8 +205,14 @@ CREATE TABLE public.cincy_voices_publication_ledger (
       WHEN 'clip' THEN
         format_id IS NOT NULL AND review_version IS NOT NULL AND mux_asset_id IS NOT NULL
         AND mux_playback_id IS NOT NULL AND public_clip_id IS NOT NULL AND headshot_path IS NULL
+        AND public_quote_id IS NULL
       WHEN 'headshot' THEN
         headshot_path IS NOT NULL AND mux_playback_id IS NULL AND public_clip_id IS NULL
+        AND public_quote_id IS NULL
+      WHEN 'quote' THEN
+        format_id IS NOT NULL AND review_version IS NOT NULL AND public_quote_id IS NOT NULL
+        AND mux_asset_id IS NULL AND mux_playback_id IS NULL AND public_clip_id IS NULL
+        AND headshot_path IS NULL AND source_deliverable_id IS NULL
     END),
   CONSTRAINT cincy_voices_publication_ledger_drill_basis CHECK (
     is_drill = (permission_basis = 'drill')),
@@ -209,14 +237,17 @@ CREATE UNIQUE INDEX cincy_voices_publication_ledger_live_clip
 CREATE UNIQUE INDEX cincy_voices_publication_ledger_live_headshot
   ON public.cincy_voices_publication_ledger (leader_id)
   WHERE item_kind = 'headshot' AND takedown_at IS NULL;
--- A public video ID, a public clip ID and a headshot file name each belong to one ledger row for
--- good. A republish after a takedown always gets new ones.
+-- A public video ID, a public clip ID, a public quote ID and a headshot file name each belong to
+-- one ledger row for good. A republish after a takedown always gets new ones.
 CREATE UNIQUE INDEX cincy_voices_publication_ledger_playback_once
   ON public.cincy_voices_publication_ledger (mux_playback_id)
   WHERE mux_playback_id IS NOT NULL;
 CREATE UNIQUE INDEX cincy_voices_publication_ledger_clip_id_once
   ON public.cincy_voices_publication_ledger (public_clip_id)
   WHERE public_clip_id IS NOT NULL;
+CREATE UNIQUE INDEX cincy_voices_publication_ledger_quote_id_once
+  ON public.cincy_voices_publication_ledger (public_quote_id)
+  WHERE public_quote_id IS NOT NULL;
 CREATE UNIQUE INDEX cincy_voices_publication_ledger_headshot_path_once
   ON public.cincy_voices_publication_ledger (headshot_path)
   WHERE headshot_path IS NOT NULL;
@@ -251,6 +282,27 @@ CREATE INDEX cincy_voices_public_clips_leader_idx ON public.cincy_voices_public_
 CREATE INDEX cincy_voices_public_clips_topic_idx ON public.cincy_voices_public_clips (topic_id)
   WHERE topic_id IS NOT NULL;
 
+-- ── 4b. Public quotes ────────────────────────────────────────────────────────
+-- Quotes from the 2026 pipeline that the public site may show on a profile. A row exists only
+-- while the quote is live. Which clip the words come from stays in the private ledger.
+CREATE TABLE public.cincy_voices_public_quotes (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  ledger_id     uuid NOT NULL UNIQUE REFERENCES public.cincy_voices_publication_ledger(id),
+  leader_id     uuid NOT NULL REFERENCES public.cincy_voices_leaders(id),
+  event_year    smallint NOT NULL CHECK (event_year >= 2026),
+  quote_text    text NOT NULL CHECK (btrim(quote_text) <> ''),
+  display_order integer NOT NULL DEFAULT 0,
+  published_at  timestamptz NOT NULL DEFAULT now()
+);
+
+COMMENT ON TABLE public.cincy_voices_public_quotes IS
+  'Quotes from the 2026 pipeline that are live on the public site. Each row needs a live ledger row whose fingerprint it matches. Readable by the public only while its leader row is public.';
+
+CREATE INDEX cincy_voices_public_quotes_leader_idx ON public.cincy_voices_public_quotes (leader_id);
+-- The same words never show twice on one profile.
+CREATE UNIQUE INDEX cincy_voices_public_quotes_once
+  ON public.cincy_voices_public_quotes (leader_id, pg_catalog.md5(quote_text));
+
 -- ── 5. Guards ────────────────────────────────────────────────────────────────
 -- One fingerprint for everything the public can see of a clip, together with the private
 -- version it was cut from. The publisher works the same value out from what was approved; the
@@ -271,6 +323,30 @@ BEGIN
   FOREACH v_part IN ARRAY ARRAY[
     p_format_id, p_review_version, p_event_year::text, p_kind, p_title, p_transcript,
     p_duration_ms::text, p_topic_id::text]
+  LOOP
+    v_all := v_all
+      || CASE WHEN v_part IS NULL THEN '-'
+              ELSE pg_catalog.octet_length(v_part)::text || ':' || v_part END
+      || '|';
+  END LOOP;
+  RETURN pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(v_all, 'UTF8')), 'hex');
+END;
+$fingerprint$;
+
+-- The same for a quote: the words the public sees, the clip version they come from, and the
+-- event year, in the same form under its own version tag.
+CREATE FUNCTION public.cincy_voices_public_quote_fingerprint(
+  p_format_id text, p_review_version text, p_event_year integer, p_quote_text text)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+SET search_path = ''
+AS $fingerprint$
+DECLARE
+  v_part text;
+  v_all  text := 'cv-public-quote-v1|';
+BEGIN
+  FOREACH v_part IN ARRAY ARRAY[p_format_id, p_review_version, p_event_year::text, p_quote_text]
   LOOP
     v_all := v_all
       || CASE WHEN v_part IS NULL THEN '-'
@@ -338,6 +414,13 @@ BEGIN
       -- (Checked here, as on the public clips table, rather than as a table check.)
       IF NEW.kind = 'group' AND pg_catalog.cardinality(NEW.on_camera_participant_ids) = 0 THEN
         RAISE EXCEPTION 'staged group clip % needs the people on camera', NEW.id
+          USING ERRCODE = 'restrict_violation';
+      END IF;
+    ELSIF NEW.item_kind = 'quote' THEN
+      -- As for a clip: the fingerprint the go-live will bind to is the one the public row will have.
+      IF NEW.content_sha256 IS DISTINCT FROM public.cincy_voices_public_quote_fingerprint(
+           NEW.format_id, NEW.review_version, NEW.event_year, NEW.quote_text) THEN
+        RAISE EXCEPTION 'staged quote % does not carry its own fingerprint', NEW.id
           USING ERRCODE = 'restrict_violation';
       END IF;
     ELSIF NEW.item_kind = 'profile' THEN
@@ -563,9 +646,13 @@ BEGIN
     RAISE EXCEPTION 'the only change allowed to a publication ledger row is the takedown stamp'
       USING ERRCODE = 'restrict_violation';
   END IF;
-  -- The public side goes first: the clip row, or the path on the leader row.
+  -- The public side goes first: the clip row, the quote row, or the path on the leader row.
   IF EXISTS (SELECT 1 FROM public.cincy_voices_public_clips c WHERE c.ledger_id = OLD.id) THEN
     RAISE EXCEPTION 'remove the public clip row before stamping ledger row %', OLD.id
+      USING ERRCODE = 'restrict_violation';
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.cincy_voices_public_quotes q WHERE q.ledger_id = OLD.id) THEN
+    RAISE EXCEPTION 'remove the public quote row before stamping ledger row %', OLD.id
       USING ERRCODE = 'restrict_violation';
   END IF;
   IF OLD.item_kind = 'headshot' AND EXISTS (
@@ -621,6 +708,7 @@ BEGIN
       AND s.mux_asset_id IS NOT DISTINCT FROM NEW.mux_asset_id
       AND s.mux_playback_id IS NOT DISTINCT FROM NEW.mux_playback_id
       AND s.public_clip_id IS NOT DISTINCT FROM NEW.public_clip_id
+      AND s.public_quote_id IS NOT DISTINCT FROM NEW.public_quote_id
       AND s.headshot_path IS NOT DISTINCT FROM NEW.headshot_path
       AND s.source_deliverable_id IS NOT DISTINCT FROM NEW.source_deliverable_id
       FOR SHARE OF s;
@@ -692,12 +780,61 @@ CREATE TRIGGER cincy_voices_public_clips_guard_row
   BEFORE INSERT OR UPDATE ON public.cincy_voices_public_clips
   FOR EACH ROW EXECUTE FUNCTION public.cincy_voices_public_clips_guard();
 
+-- The same for a public quote row: it must match a live quote row in the ledger, and never
+-- changes afterwards apart from its display order.
+CREATE FUNCTION public.cincy_voices_public_quotes_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = ''
+AS $guard$
+DECLARE
+  v_ledger record;
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    -- The row lock makes a publish and a takedown of the same item wait for each other.
+    SELECT l.format_id, l.review_version, l.content_sha256
+      INTO v_ledger
+      FROM public.cincy_voices_publication_ledger l
+     WHERE l.id = NEW.ledger_id
+       AND l.item_kind = 'quote'
+       AND l.takedown_at IS NULL
+       AND l.public_quote_id = NEW.id
+       AND l.leader_id = NEW.leader_id
+       FOR SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'public quote % has no matching live ledger row', NEW.id
+        USING ERRCODE = 'restrict_violation';
+    END IF;
+    -- What goes public is exactly what was approved, also when a row is removed and put back.
+    IF v_ledger.content_sha256 IS DISTINCT FROM public.cincy_voices_public_quote_fingerprint(
+         v_ledger.format_id, v_ledger.review_version, NEW.event_year, NEW.quote_text) THEN
+      RAISE EXCEPTION 'public quote % does not match the words its ledger row was approved for', NEW.id
+        USING ERRCODE = 'restrict_violation';
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  IF (to_jsonb(NEW) - 'display_order') IS DISTINCT FROM (to_jsonb(OLD) - 'display_order') THEN
+    RAISE EXCEPTION 'a public quote row changes only in display order; republish to change the words'
+      USING ERRCODE = 'restrict_violation';
+  END IF;
+  RETURN NEW;
+END;
+$guard$;
+
+CREATE TRIGGER cincy_voices_public_quotes_guard_row
+  BEFORE INSERT OR UPDATE ON public.cincy_voices_public_quotes
+  FOR EACH ROW EXECUTE FUNCTION public.cincy_voices_public_quotes_guard();
+
 REVOKE ALL ON FUNCTION public.cincy_voices_staged_items_guard() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.cincy_voices_go_lives_guard() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.cincy_voices_publication_ledger_guard() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.cincy_voices_publication_ledger_go_live() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.cincy_voices_public_clips_guard() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.cincy_voices_public_quotes_guard() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.cincy_voices_public_clip_fingerprint(text, text, integer, text, text, text, integer, uuid)
+  FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.cincy_voices_public_quote_fingerprint(text, text, integer, text)
   FROM PUBLIC, anon, authenticated;
 
 -- ── 6. Row-level security and grants ─────────────────────────────────────────
@@ -705,6 +842,7 @@ ALTER TABLE public.cincy_voices_staged_items ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.cincy_voices_go_lives ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.cincy_voices_publication_ledger ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.cincy_voices_public_clips ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.cincy_voices_public_quotes ENABLE ROW LEVEL SECURITY;
 
 -- The staged items, the go-live records and the ledger have no policy: the public roles cannot
 -- read them at all. The preview below reads staged items for the one person who holds its
@@ -720,6 +858,16 @@ CREATE POLICY "Public read under a public leader"
     WHERE l.id = cincy_voices_public_clips.leader_id
       AND l.visibility = 'public'
       AND l.cohort IS DISTINCT FROM 'test'));
+-- The same rule for a quote.
+CREATE POLICY "Public read under a public leader"
+  ON public.cincy_voices_public_quotes
+  FOR SELECT
+  TO anon, authenticated
+  USING (EXISTS (
+    SELECT 1 FROM public.cincy_voices_leaders l
+    WHERE l.id = cincy_voices_public_quotes.leader_id
+      AND l.visibility = 'public'
+      AND l.cohort IS DISTINCT FROM 'test'));
 
 -- authenticator is the API's login role. This database's default privileges hand it a read
 -- right on every new table; none of these tables needs it.
@@ -727,14 +875,18 @@ REVOKE ALL ON public.cincy_voices_staged_items FROM PUBLIC, anon, authenticated,
 REVOKE ALL ON public.cincy_voices_go_lives FROM PUBLIC, anon, authenticated, authenticator;
 REVOKE ALL ON public.cincy_voices_publication_ledger FROM PUBLIC, anon, authenticated, authenticator;
 REVOKE ALL ON public.cincy_voices_public_clips FROM PUBLIC, anon, authenticated, authenticator;
+REVOKE ALL ON public.cincy_voices_public_quotes FROM PUBLIC, anon, authenticated, authenticator;
 -- Every column except ledger_id. A wildcard read is refused on purpose.
 GRANT SELECT (id, leader_id, event_year, kind, title, transcript, duration_ms,
               mux_playback_id, topic_id, display_order, published_at)
   ON public.cincy_voices_public_clips TO anon, authenticated;
+GRANT SELECT (id, leader_id, event_year, quote_text, display_order, published_at)
+  ON public.cincy_voices_public_quotes TO anon, authenticated;
 GRANT ALL ON public.cincy_voices_staged_items TO service_role;
 GRANT ALL ON public.cincy_voices_go_lives TO service_role;
 GRANT ALL ON public.cincy_voices_publication_ledger TO service_role;
 GRANT ALL ON public.cincy_voices_public_clips TO service_role;
+GRANT ALL ON public.cincy_voices_public_quotes TO service_role;
 
 -- ── 7. Headshot path on the leader row ───────────────────────────────────────
 -- A random file name inside the public headshot bucket. Empty means the site uses
@@ -747,8 +899,8 @@ GRANT SELECT (headshot_path) ON public.cincy_voices_leaders TO anon, authenticat
 
 -- ── 8. Going live ────────────────────────────────────────────────────────────
 -- Publishes everything one go-live record lists, in one transaction: the leader-row values, the
--- headshots and their ledger rows, the clips and their ledger rows, and each staged item's move
--- to published. If any item is no longer staged, or any check refuses, nothing is published.
+-- headshots, the clips and the quotes with their ledger rows, and each staged item's move to
+-- published. If any item is no longer staged, or any check refuses, nothing is published.
 -- Run with the server key only. A live item is replaced only after its takedown (G9): the
 -- ledger allows one live row per clip format and per leader's headshot.
 CREATE FUNCTION public.cincy_voices_go_live_publish(p_go_live_id uuid, p_published_by text)
@@ -765,6 +917,7 @@ DECLARE
   v_profiles  integer := 0;
   v_headshots integer := 0;
   v_clips     integer := 0;
+  v_quotes    integer := 0;
 BEGIN
   IF p_published_by IS NULL OR pg_catalog.btrim(p_published_by) = '' THEN
     RAISE EXCEPTION 'say who runs the go-live' USING ERRCODE = 'invalid_parameter_value';
@@ -776,12 +929,13 @@ BEGIN
     RAISE EXCEPTION 'there is no go-live record %', p_go_live_id USING ERRCODE = 'no_data_found';
   END IF;
 
-  -- Leader rows first, then headshots, then clips, each in the order the record lists them.
+  -- Leader rows first, then headshots, then clips, then quotes, each in the order the record
+  -- lists them.
   FOR v_item_id IN
     SELECT x.id
       FROM pg_catalog.jsonb_array_elements(v_go_live.items) WITH ORDINALITY AS e(value, n)
       JOIN public.cincy_voices_staged_items x ON x.id = (e.value ->> 'staged_item_id')::uuid
-     ORDER BY CASE x.item_kind WHEN 'profile' THEN 1 WHEN 'headshot' THEN 2 ELSE 3 END, e.n
+     ORDER BY CASE x.item_kind WHEN 'profile' THEN 1 WHEN 'headshot' THEN 2 WHEN 'clip' THEN 3 ELSE 4 END, e.n
   LOOP
     SELECT * INTO v_staged FROM public.cincy_voices_staged_items x WHERE x.id = v_item_id FOR UPDATE;
     IF v_staged.status <> 'staged' THEN
@@ -821,6 +975,26 @@ BEGIN
        WHERE l.id = v_staged.leader_id;
       v_headshots := v_headshots + 1;
 
+    ELSIF v_staged.item_kind = 'quote' THEN
+      INSERT INTO public.cincy_voices_publication_ledger
+        (item_kind, is_drill, leader_id, participant_id, on_camera_participant_ids, format_id,
+         review_version, public_quote_id, content_sha256, permission_basis, evidence, packet_id,
+         approved_by, approved_at, go_live_id, staged_item_id, published_by)
+      VALUES
+        ('quote', v_staged.is_drill, v_staged.leader_id, v_staged.participant_id,
+         v_staged.on_camera_participant_ids, v_staged.format_id, v_staged.review_version,
+         v_staged.public_quote_id, v_staged.content_sha256,
+         CASE WHEN v_staged.is_drill THEN 'drill' ELSE 'owner_approval' END,
+         v_staged.evidence, v_staged.staging_run_id, v_go_live.approved_by, v_go_live.approved_at,
+         v_go_live.id, v_staged.id, p_published_by)
+      RETURNING id INTO v_ledger_id;
+      INSERT INTO public.cincy_voices_public_quotes
+        (id, ledger_id, leader_id, event_year, quote_text, display_order)
+      VALUES
+        (v_staged.public_quote_id, v_ledger_id, v_staged.leader_id, v_staged.event_year,
+         v_staged.quote_text, v_staged.display_order);
+      v_quotes := v_quotes + 1;
+
     ELSE
       INSERT INTO public.cincy_voices_publication_ledger
         (item_kind, is_drill, leader_id, participant_id, on_camera_participant_ids, format_id,
@@ -847,13 +1021,14 @@ BEGIN
 
     UPDATE public.cincy_voices_staged_items x SET status = 'published' WHERE x.id = v_staged.id;
   END LOOP;
-  IF v_profiles + v_headshots + v_clips <> pg_catalog.jsonb_array_length(v_go_live.items) THEN
+  IF v_profiles + v_headshots + v_clips + v_quotes <> pg_catalog.jsonb_array_length(v_go_live.items) THEN
     RAISE EXCEPTION 'go-live % lists an item that is not in the staged items table', v_go_live.id
       USING ERRCODE = 'restrict_violation';
   END IF;
 
   RETURN pg_catalog.jsonb_build_object('go_live_id', v_go_live.id, 'profiles', v_profiles,
-                                       'headshots', v_headshots, 'clips', v_clips);
+                                       'headshots', v_headshots, 'clips', v_clips,
+                                       'quotes', v_quotes);
 END;
 $publish$;
 
@@ -878,8 +1053,8 @@ ALTER TABLE public.cincy_voices_preview_access ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.cincy_voices_preview_access FROM PUBLIC, anon, authenticated, authenticator;
 GRANT ALL ON public.cincy_voices_preview_access TO service_role;
 
--- What the site will look like after the next real go-live: every staged clip and every leader
--- row a staged item touches, as those rows will read then. Only leaders who will be public and
+-- What the site will look like after the next real go-live: every staged clip and quote and every
+-- leader row a staged item touches, as those rows will read then. Only leaders who will be public and
 -- are not in the test cohort, the same rule the public clip policy applies. Drill and withdrawn
 -- items never appear. The site calls this with its public key and the secret, only on a preview
 -- request, and never caches the answer. The leader fields are named one by one, so nothing the
@@ -895,6 +1070,7 @@ DECLARE
   v_expected text;
   v_leaders  pg_catalog.jsonb;
   v_clips    pg_catalog.jsonb;
+  v_quotes   pg_catalog.jsonb;
 BEGIN
   SELECT a.secret_sha256 INTO v_expected FROM public.cincy_voices_preview_access a;
   IF v_expected IS NULL OR p_secret IS NULL OR pg_catalog.length(p_secret) < 32
@@ -939,10 +1115,17 @@ BEGIN
                 'published_at', c.staged_at)
                 ORDER BY c.leader_id, c.display_order, c.staged_at, c.public_clip_id)
                 FROM staged c JOIN leader v ON v.id = c.leader_id
-               WHERE c.item_kind = 'clip'), '[]'::pg_catalog.jsonb)
-    INTO v_leaders, v_clips;
+               WHERE c.item_kind = 'clip'), '[]'::pg_catalog.jsonb),
+    coalesce((SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object(
+                'id', q.public_quote_id, 'leader_id', q.leader_id, 'event_year', q.event_year,
+                'quote_text', q.quote_text, 'display_order', q.display_order,
+                'published_at', q.staged_at)
+                ORDER BY q.leader_id, q.display_order, q.staged_at, q.public_quote_id)
+                FROM staged q JOIN leader v ON v.id = q.leader_id
+               WHERE q.item_kind = 'quote'), '[]'::pg_catalog.jsonb)
+    INTO v_leaders, v_clips, v_quotes;
 
-  RETURN pg_catalog.jsonb_build_object('leaders', v_leaders, 'clips', v_clips);
+  RETURN pg_catalog.jsonb_build_object('leaders', v_leaders, 'clips', v_clips, 'quotes', v_quotes);
 END;
 $preview$;
 

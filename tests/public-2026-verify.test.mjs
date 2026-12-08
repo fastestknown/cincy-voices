@@ -1,8 +1,8 @@
 // verify and audit (Task B4), end to end through the command line, with the fake video host,
 // public bucket and site from tests/public-2026-publish-world.mjs. The fake site draws its pages
 // from a snapshot the way the real one does: each public leader's page with their name, role,
-// company, lead quote, headshot and clip pictures, each topic's clip pictures, and the year page's
-// links. Made-up people, clips, keys and ids only.
+// company, lead quote, LinkedIn link, headshot and clip pictures, each topic's clip pictures, and the
+// year page's links. Made-up people, clips, keys and ids only.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,7 +15,7 @@ import { takedownSql } from '../scripts/public-2026/lib/takedown-plan.mjs';
 import { htmlText, judgeAnswer, runChecks, siteOrigin, verifyChecks } from '../scripts/public-2026/lib/verify.mjs';
 import { N3, NEWCOMER, R1, RG } from './public-2026-packet-world.mjs';
 import { BATCH, madeIds, proofText, readJson, run, saveSnapshot, stagedBatch } from './public-2026-publish-flow.mjs';
-import { CLEAN_JPEG, SITE_ORIGIN, STORAGE_ORIGIN, applyGoLive, later } from './public-2026-publish-world.mjs';
+import { CLEAN_JPEG, SITE_ORIGIN, STORAGE_ORIGIN, applyGoLive, applyTakedown, later } from './public-2026-publish-world.mjs';
 
 // ---------------------------------------------------------------------------------------------
 // The fake site
@@ -42,6 +42,7 @@ function renderSite(snapshot) {
         `<h1>${htmlText(leader.name)}</h1>`,
         leader.role || leader.company ? `<p>${htmlText(leader.role ?? '')}<!-- --> · <!-- -->${htmlText(leader.company ?? '')}</p>` : '',
         leader.hero_quote ? `<blockquote>“<!-- -->${htmlText(leader.hero_quote)}<!-- -->”</blockquote>` : '',
+        leader.linkedin_url ? `<a href="${htmlText(leader.linkedin_url)}" target="_blank">LinkedIn</a>` : '',
         ...clips.filter((clip) => clip.leader_id === leader.id).map((clip) => picture(clip.mux_playback_id)),
       ]),
     });
@@ -52,19 +53,6 @@ function renderSite(snapshot) {
   const year = leaders.filter((leader) => clips.some((clip) => clip.leader_id === leader.id && clip.event_year === 2026));
   if (year.length > 0) pages.set('/2026', { status: 200, html: html(year.map((leader) => `<a href="/leaders/${leader.slug}">${htmlText(leader.name)}</a>`)) });
   return pages;
-}
-
-// What a confirmed takedown leaves in the database, applied to a snapshot.
-function applyTakedown(snapshot, plan, at) {
-  return later(snapshot, snapshot.captured_at, (next) => {
-    const state = next.public_state;
-    const down = new Set([...plan.clips, ...plan.headshots].map((row) => row.ledger_id));
-    state.clips = state.clips.filter((clip) => !down.has(clip.ledger_id));
-    for (const row of state.ledger) if (down.has(row.id)) Object.assign(row, { takedown_at: at, takedown_reason: plan.reason, takedown_by: plan.by });
-    const leaders = new Map(next.site.leaders.map((leader) => [leader.id, leader]));
-    for (const row of plan.leaders) Object.assign(leaders.get(row.leader_id), row.restore, { headshot_path: row.headshot_path_after });
-    for (const item of plan.staged) Object.assign(state.staged.find((row) => row.id === item.id), { status: 'withdrawn', status_at: at });
-  });
 }
 
 const verifyArgs = (s, op, site = SITE_ORIGIN) => ['verify', '--batch', BATCH, '--op', op, '--site', site, '--env-file', s.envFile];
@@ -278,6 +266,37 @@ test('a value taken back is not looked for inside the value put back, and names 
   assert.equal(htmlText('Pat O\'Neil & Co <b>"x"</b>'), 'Pat O&#x27;Neil &amp; Co &lt;b&gt;&quot;x&quot;&lt;/b&gt;');
 });
 
+test('a LinkedIn address is looked for as a whole link, going live, taken back and put back', () => {
+  const snapshot = {
+    site: { leaders: [{ id: 'L', name: 'Pat Sample', slug: 'pat' }, { id: 'M', name: 'Max Sample', slug: 'max' }], topics: [] },
+    public_state: { staged: [{ id: 'S', item_kind: 'profile', leader_id: 'L', leader_values: { linkedin_url: 'https://www.linkedin.com/in/pat-sample' } }], clips: [] },
+    clips: [],
+  };
+  const goLive = verifyChecks({ kind: 'go-live', plan: { items: [{ id: 'S' }], held: [] }, snapshot, site: SITE_ORIGIN, storageOrigin: STORAGE_ORIGIN });
+  assert.deepEqual(goLive.checks.map((check) => [check.what, check.expect, check.find.any]), [
+    ['profile LinkedIn link on /leaders/pat', 'shows', ['https://www.linkedin.com/in/pat-sample"', 'https://www.linkedin.com/in/pat-sample\\"', 'https://www.linkedin.com/in/pat-sample?', 'https://www.linkedin.com/in/pat-sample#']],
+  ]);
+
+  // A shorter address put back is still looked for as gone: whole links cannot be found inside each other.
+  const plan = {
+    clips: [], headshots: [], staged: [],
+    leaders: [
+      { leader_id: 'L', restore: { linkedin_url: null }, current: { linkedin_url: 'https://www.linkedin.com/in/pat-sample' }, changed_by_hand: [], headshot_path_after: null },
+      { leader_id: 'M', restore: { linkedin_url: 'https://www.linkedin.com/in/max' }, current: { linkedin_url: 'https://www.linkedin.com/in/max-sample' }, changed_by_hand: [], headshot_path_after: null },
+    ],
+  };
+  const { checks } = verifyChecks({ kind: 'takedown', plan, snapshot, site: SITE_ORIGIN, storageOrigin: STORAGE_ORIGIN });
+  assert.deepEqual(checks.map((check) => [check.what, check.expect, check.find.any[0]]), [
+    ['profile LinkedIn link taken back on /leaders/pat', 'lacks', 'https://www.linkedin.com/in/pat-sample"'],
+    ['profile LinkedIn link taken back on /leaders/max', 'lacks', 'https://www.linkedin.com/in/max-sample"'],
+    ['profile LinkedIn link put back on /leaders/max', 'shows', 'https://www.linkedin.com/in/max"'],
+  ]);
+  const pageWith = (url) => `<a href="${url}" target="_blank">LinkedIn</a>`;
+  const holds = (html, find) => find.any.some((needle) => html.includes(needle));
+  assert.equal(holds(pageWith('https://www.linkedin.com/in/max'), checks[1].find), false, 'the longer address taken back is not found in the shorter one put back');
+  assert.equal(holds(pageWith('https://www.linkedin.com/in/max-sample'), checks[2].find), false, 'the shorter address put back is not found in the longer one');
+});
+
 // ---------------------------------------------------------------------------------------------
 // audit
 // ---------------------------------------------------------------------------------------------
@@ -318,7 +337,7 @@ test('the audit finds nothing when all is as recorded, then flags a changed vers
     assert.match(report, new RegExp(`\\[${code}\\]`), report);
   }
   assert.match(report, /live clip "[^"]+" \(Robin Returning\): The live clip is version v1\. The portal's active version is v2\. /);
-  assert.match(report, /Live: 5 clips and 1 headshot\. Staged: 0 items\./);
+  assert.match(report, /Live: 5 clips, 1 headshot and 0 quotes\. Staged: 0 items\./);
   assert.match(report, /asset asset6: public video ID stray6 has neither a staged nor a live row/);
   assert.match(report, /file f9000000-0000-4000-8000-000000000009\.jpg: it is in the public bucket with neither a staged nor a live row/);
   assert.ok(lines.at(-1).startsWith('audit: 5 findings, saved in '));

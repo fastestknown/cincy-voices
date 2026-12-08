@@ -90,6 +90,13 @@ newest snapshot, and refuses one older than 15 minutes, so take a new one right 
 Staging puts the approved content in the database where only the preview can read it. Visitors
 see nothing new.
 
+What is staged is what the approved proposals file lists for each person: their clips, lead quote
+and bio, and where it gives them, the quotes for their page (at most 8, each word for word from one
+of their proposed clips or alternates) and a role, company or LinkedIn address that stands in for
+the confirmed one. The file's form is at the top of `lib/proposals.mjs`. A page shows at most 8
+quotes, so someone whose live and staged quotes, with the new ones, would come to more is left
+out, with the reason printed, until some come down or are withdrawn.
+
     stage-plan --batch <id> --staged-by "<name>"
 
 It prints who is staged, what is left out and why, and writes the plan, the dry run, and a public
@@ -169,6 +176,12 @@ Two rules keep a profile whole:
   profile staged too, until it is staged again with another quote.
 - Someone new to the site goes live all at once: their profile, a headshot and at least one clip
   of theirs, or nothing of theirs.
+
+The quotes on a page go live each on its own. One is held by its staged item id. Holding the clip
+it comes from does not hold it; holding the person does. A quote stays staged, with the reason
+printed, when the clip it comes from is not in the snapshot, has a newer version or is listed as
+confidential, when its words were taken down at the person's request and the owner has not said
+they may come back, or when the same words are live on their page already.
 Then, as for every operation (`prepare` refuses a plan more than 15 minutes old):
 
 1. Run `dry-run.sql`.
@@ -189,7 +202,8 @@ The email to the attendees comes after, as its own approval.
     withdraw-plan --batch <id> --item <staged item id>... --reason "<why>" --by "<who asked>"
 
 Then the dry run, `prepare`, the write, and `confirm --env-file`, which deletes the item's public
-video ID or file once the read-back proves the withdrawal. Then verify.
+video ID or file once the read-back proves the withdrawal. Then verify. A staged quote is withdrawn
+the same way, by its staged item id; it has nothing at the video host or in the bucket.
 
 Before go-live, when someone asks for a clip or a headshot of theirs to come down, withdraw it with
 `--reason participant_request`. It then stays off staging the way a takedown at their request does
@@ -198,15 +212,17 @@ own: to take someone off, take the person down (section 6), which withdraws ever
 
 ## 6. Take something down (G9)
 
-    takedown-plan --batch <id> (--person <participant id> | --clip <format id> | --headshot <participant id>) \
-      --reason "<why>" --by "<who asked>"
+    takedown-plan --batch <id> (--person <participant id> | --clip <format id> | --headshot <participant id> \
+      | --quote <public quote id>) --reason "<why>" --by "<who asked>"
 
 A person's takedown covers their clips, every group clip they are on camera in (including clips
 that belong to someone else, which the plan lists for the owner to decide), their headshot, their
-profile row put back as it was, and anything of theirs still staged. A clip's takedown also takes
-back a lead quote that came from it, and never puts back an older quote whose own clip is down.
-When someone new to the site in 2026 would have no clip left, their profile goes back to private
-and their headshot comes down with it.
+quotes, their profile row put back as it was, and anything of theirs still staged. A clip's
+takedown also takes back a lead quote that came from it, and never puts back an older quote whose
+own clip is down. It leaves the quotes on the page that come from that clip, and the plan says so:
+take each down on its own if it should go too. A quote's takedown takes that quote alone. When
+someone new to the site in 2026 would have no clip left, their profile goes back to private and
+their headshot and quotes come down with it.
 
 With `--reason participant_request` it is recorded as a participant's own request. Give it plain:
 the tool adds the person's id on a person's takedown, and refuses the reason with an id typed in.
@@ -218,6 +234,8 @@ What the rules then hold back follows what the owner named (decision 39):
   is not public yet goes public only with a headshot, so the rest of theirs can be staged but
   waits at go-live. A clip or headshot that is only staged comes off with a withdrawal instead
   (section 5).
+- A quote: those words of that person stay off staging, whichever clip they come from. The rest
+  of theirs carries on.
 - A person: everything of theirs, live or only staged, and any group clip they are in, stays off
   staging. This includes anything of theirs that is new since.
 
@@ -246,8 +264,10 @@ Run it after every confirmed go-live, withdrawal and takedown, once the site is 
 asks as a visitor would, signed out, with no cookies:
 
 - after a go-live: the profile page shows each value that went live (name, role, company, lead
-  quote) and the headshot; the profile, the clip's topic page and the year page show each clip;
-  each public video address and headshot file answers; held items do not show;
+  quote, LinkedIn link), the headshot and each quote; the profile, the clip's topic page and the
+  year page show each clip; each public video address and headshot file answers; held items do not
+  show. A quote is looked for by its public quote ID, which the page carries on each quote, since
+  its words are also in its clip's transcript;
 - after a takedown: the reverse, and a profile switched back to private is gone;
 - after a withdrawal: the public video address and the file have stopped;
 - always: the private version of each clip still plays with a freshly signed link, because the
@@ -283,7 +303,7 @@ owner's to decide:
 
 | Finding | What it means | Usually |
 | --- | --- | --- |
-| `no_longer_qualifies` | the rules no longer pass a live item (a newer version in the portal, the live version's files, kind or length changed, its owner no longer qualifies, ...) | a takedown, then stage the new version |
+| `no_longer_qualifies` | the rules no longer pass a live item (a newer version in the portal, the live version's files, kind or length changed, its owner no longer qualifies, a quote's clip is now confidential or its public row is not what was approved, ...) | a takedown, then stage the new version |
 | `not_checked` | live items the snapshot did not cover | a snapshot of everyone |
 | `video_missing`, `video_not_ready` | a live or staged clip's video is gone or not ready at the video host | a takedown or withdrawal |
 | `public_id_missing` | a live or staged clip's public video ID is gone, so its player plays nothing | a takedown or withdrawal, then stage again |

@@ -242,7 +242,7 @@ export function baseSnapshot() {
         { id: TOPIC_TWO, slug: 'other-topic', name: 'Other Topic', sort_order: 2 },
       ],
     },
-    public_state: { clips: [], ledger: [], staged: [], go_lives: [] },
+    public_state: { clips: [], quotes: [], ledger: [], staged: [], go_lives: [] },
   };
 }
 

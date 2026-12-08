@@ -2,7 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
+  PROFILE_QUOTE_LIMIT,
   PUBLIC_CLIP_COLUMNS,
+  PUBLIC_QUOTE_COLUMNS,
   clipFromPublicRow,
   clipFromSegment,
   clipsFromSources,
@@ -12,10 +14,12 @@ import {
   leaderYears,
   mergeClipStats,
   mergeTopicCounts,
+  profileQuotes,
   visibleQuotes,
   yearMark,
 } from '../lib/clips.ts';
 import { HEADSHOT_BUCKET, headshotSrc } from '../lib/headshots.ts';
+import { QUOTES_MAX } from '../scripts/public-2026/lib/proposals.mjs';
 
 // Everything here is made up.
 const segment = (patch = {}) => ({
@@ -216,6 +220,60 @@ test('every read of the public clips table uses the named column list', () => {
   assert.ok(reads.length >= 1);
   assert.ok(reads.every(projection => projection === 'PUBLIC_CLIP_COLUMNS'), `found ${reads.join(' | ')}`);
   assert.equal([...queries.matchAll(/\.from\('cincy_voices_public_clips'\)/g)].length, reads.length);
+});
+
+test('the public quote column list names its columns and leaves out the ledger link', () => {
+  const columns = PUBLIC_QUOTE_COLUMNS.split(',');
+  assert.equal(columns.includes('ledger_id'), false);
+  assert.equal(PUBLIC_QUOTE_COLUMNS.includes('*'), false);
+  assert.deepEqual(columns.sort(), ['display_order', 'event_year', 'id', 'leader_id', 'published_at', 'quote_text']);
+  // The same columns the migration grants the public key, so a read of them is never refused.
+  const migration = readFileSync(new URL('../supabase/migrations/20261204190000_public_2026_clips.sql', import.meta.url), 'utf8');
+  const grant = migration.match(/GRANT SELECT \(([^)]*)\)\s*ON public\.cincy_voices_public_quotes TO anon, authenticated;/);
+  assert.ok(grant, 'the migration grants the public quote columns');
+  assert.deepEqual(grant[1].split(',').map(c => c.trim()).sort(), columns.sort());
+});
+
+test('every read of the public quotes table uses the named column list, or only counts rows', () => {
+  const reads = [...queries.matchAll(/\.from\('cincy_voices_public_quotes'\)\s*\.select\(([^)]*)\)/g)].map(m => m[1]);
+  assert.equal(reads.length, 2);
+  for (const projection of reads) {
+    assert.ok(
+      projection === 'PUBLIC_QUOTE_COLUMNS' || projection === "'id', { count: 'exact', head: true }",
+      `found ${projection}`
+    );
+  }
+  assert.equal([...queries.matchAll(/\.from\('cincy_voices_public_quotes'\)/g)].length, reads.length);
+});
+
+test('a profile shows its 2026 quotes first, then its 2025 ones, up to the limit', () => {
+  const newer = [
+    { id: 'q26-1', leader_id: 'leader-a', event_year: 2026, quote_text: 'First of 2026.', display_order: 1, published_at: '2026-12-01T00:00:00+00:00' },
+    { id: 'q26-2', leader_id: 'leader-a', event_year: 2026, quote_text: 'Second of 2026.', display_order: 2, published_at: '2026-12-01T00:00:00+00:00' },
+  ];
+  const older = Array.from({ length: 9 }, (_, i) => ({
+    id: `q25-${i + 1}`, leader_id: 'leader-a', quote_text: `From 2025, number ${i + 1}.`,
+    segment_id: null, suggested_uses: null, created_at: '2025-06-01T00:00:00+00:00',
+  }));
+  assert.equal(PROFILE_QUOTE_LIMIT, 8);
+  // The pipeline never lets more quotes be live or staged for one person than a page shows.
+  assert.equal(QUOTES_MAX, PROFILE_QUOTE_LIMIT);
+  const shown = profileQuotes(newer, older);
+  assert.deepEqual(shown.map(q => q.id), ['q26-1', 'q26-2', 'q25-1', 'q25-2', 'q25-3', 'q25-4', 'q25-5', 'q25-6']);
+  // Each keeps only what the page shows: its ID, so a check can find it, and its words.
+  assert.deepEqual(shown[0], { id: 'q26-1', quote_text: 'First of 2026.' });
+  assert.deepEqual(Object.keys(shown[2]).sort(), ['id', 'quote_text']);
+  assert.deepEqual(profileQuotes([], older.slice(0, 2)).map(q => q.id), ['q25-1', 'q25-2']);
+  assert.deepEqual(profileQuotes(newer, []).map(q => q.id), ['q26-1', 'q26-2']);
+  assert.deepEqual(profileQuotes(newer, older, 1).map(q => q.id), ['q26-1']);
+  assert.deepEqual(profileQuotes([], []), []);
+});
+
+test('the quote mosaic puts each quote ID on the page, where the go-live check looks for it', () => {
+  const mosaic = readFileSync(new URL('../components/leader/quote-mosaic.tsx', import.meta.url), 'utf8');
+  assert.match(mosaic, /<blockquote\s+data-quote-id=\{quote\.id\}/);
+  const verify = readFileSync(new URL('../scripts/public-2026/lib/verify.mjs', import.meta.url), 'utf8');
+  assert.match(verify, /idOnPage\(row\.public_quote_id\)/);
 });
 
 test('every public read of the clip table skips withheld clips', () => {

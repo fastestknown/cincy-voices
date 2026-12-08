@@ -1,5 +1,5 @@
-// Taking something down (gate G9): one live clip, one live headshot, or everything of one
-// person's, each with the owner's yes.
+// Taking something down (gate G9): one live clip, one live headshot, one live quote, or
+// everything of one person's, each with the owner's yes.
 //
 //   restoreValues(...)   what a leader row goes back to once profiles come down
 //   buildTakedown(...)   the plan: what comes down, what the row goes back to, and what of theirs
@@ -14,14 +14,14 @@
 // A person's takedown covers every live clip they own or appear in, and the group clips of
 // others too: the ledger lists who is on camera for exactly this. Taken down at their own
 // request, the reason names them ("participant_request:<their id>"), and the rules then keep
-// everything of theirs from being staged again until the owner says so. A clip or a headshot
-// taken down at someone's request keeps the bare reason, and the rules hold back that item
-// alone (decision 39, eligibility.mjs).
+// everything of theirs from being staged again until the owner says so. A clip, a headshot or a
+// quote taken down at someone's request keeps the bare reason, and the rules hold back that item
+// alone (decision 39, eligibility.mjs): for a quote, those words.
 //
-// A clip that comes down takes back the lead quote it gave. Undoing a quote never puts back an
-// older one whose own clip is no longer live. Someone new to the site in 2026 whose last live
-// clip comes down goes back to private, headshot and all (decision 26: a new profile is shown
-// with its clips).
+// A clip that comes down takes back the lead quote it gave, and no other quote: each quote on a
+// page comes down on its own. Undoing a lead quote never puts back an older one whose own clip
+// is no longer live. Someone new to the site in 2026 whose last live clip comes down goes back to
+// private, headshot and quotes and all (decision 26: a new profile is shown with its clips).
 //
 // The block refuses to run more than RUN_BY_MS after the plan was made (sql.mjs).
 //
@@ -29,6 +29,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { STAGED_TAKEDOWN_PREFIX, TAKEDOWN_REASON_PERSON_REQUEST } from './eligibility.mjs';
 import { isUuid } from './inputs.mjs';
+import { quoteWordsSha256 } from './proposals.mjs';
 import {
   doBlock,
   dryRunProof,
@@ -112,6 +113,7 @@ export function restoreValues(leader, profiles, { keys = PROFILE_KEYS, undo = ()
 // ---------------------------------------------------------------------------------------------
 
 // target   { person: <participant id> } | { clip: <format id> } | { headshot: <participant id> }
+//          | { quote: <public quote id> }
 // reason   why, as the ledger keeps it. "participant_request" on a person's takedown is stored
 //          as "participant_request:<their id>", so their group clips count as their request and
 //          everything of theirs is held back. On a clip or a headshot it stays bare, and only
@@ -127,20 +129,24 @@ export function buildTakedown({ snapshot, snapshotSha256 = null, target, reason,
   if (reason.startsWith(`${TAKEDOWN_REASON_PERSON_REQUEST}:`)) {
     throw refuse(`give the reason as plain "${TAKEDOWN_REASON_PERSON_REQUEST}". A person's takedown adds their id itself, and a clip or headshot takedown holds back that item alone`);
   }
-  if (!isObject(target) || Object.keys(target).length !== 1) throw refuse('name one person, one clip or one headshot');
+  if (!isObject(target) || Object.keys(target).length !== 1) throw refuse('name one person, one clip, one headshot or one quote');
   const [scope, id] = Object.entries(target)[0];
-  if (!['person', 'clip', 'headshot'].includes(scope)) throw refuse('name one person, one clip or one headshot');
-  if (scope !== 'clip' && !isUuid(id)) throw refuse(`${scope}: not a participant id`);
+  if (!['person', 'clip', 'headshot', 'quote'].includes(scope)) throw refuse('name one person, one clip, one headshot or one quote');
+  if (scope === 'quote' && !isUuid(id)) throw refuse('quote: not a public quote id');
+  if (scope !== 'clip' && scope !== 'quote' && !isUuid(id)) throw refuse(`${scope}: not a participant id`);
   if (scope === 'clip' && !filled(id)) throw refuse('clip: not a format id');
 
   const state = snapshot.public_state;
   const live = state.ledger.filter((row) => row.takedown_at === null && !row.is_drill);
   const shown = new Map(state.clips.map((row) => [row.ledger_id, row]));
+  const shownQuotes = new Map(state.quotes.map((row) => [row.ledger_id, row]));
+  const stagedById = new Map(state.staged.map((row) => [row.id, row]));
   const leaders = new Map(snapshot.site.leaders.map((leader) => [leader.id, leader]));
   const published = state.staged.filter((row) => row.item_kind === 'profile' && row.status === 'published' && !row.is_drill);
 
   let clips = [];
   let shots = [];
+  let quotes = [];
   let staged = [];
   const restores = new Map();
   const notes = [];
@@ -149,6 +155,7 @@ export function buildTakedown({ snapshot, snapshotSha256 = null, target, reason,
   if (scope === 'person') {
     clips = live.filter((row) => row.item_kind === 'clip' && (row.participant_id === id || row.on_camera_participant_ids.includes(id)));
     shots = live.filter((row) => row.item_kind === 'headshot' && row.participant_id === id);
+    quotes = live.filter((row) => row.item_kind === 'quote' && row.participant_id === id);
     staged = state.staged.filter((row) => row.status === 'staged' && !row.is_drill
       && (row.participant_id === id || (row.on_camera_participant_ids ?? []).includes(id)));
     const ownLeaders = new Set([
@@ -165,6 +172,14 @@ export function buildTakedown({ snapshot, snapshotSha256 = null, target, reason,
     clips = live.filter((row) => row.item_kind === 'clip' && row.format_id === id);
     const later = state.staged.filter((row) => row.status === 'staged' && row.item_kind === 'clip' && row.format_id === id);
     if (later.length > 0) notes.push('another version of this clip is staged and stays staged');
+    const quoted = live.filter((row) => row.item_kind === 'quote' && row.format_id === id).length;
+    if (clips.length > 0 && quoted > 0) notes.push(`${quoted === 1 ? 'a live quote comes' : `${quoted} live quotes come`} from this clip and ${quoted === 1 ? 'stays' : 'stay'} up; take ${quoted === 1 ? 'it' : 'them'} down on ${quoted === 1 ? 'its' : 'their'} own if they should go too`);
+  } else if (scope === 'quote') {
+    quotes = live.filter((row) => row.item_kind === 'quote' && row.public_quote_id === id);
+    const words = quotes.map((row) => stagedById.get(row.staged_item_id)?.quote_text).filter((text) => typeof text === 'string').map(quoteWordsSha256);
+    const again = state.staged.filter((row) => row.status === 'staged' && !row.is_drill && row.item_kind === 'quote'
+      && quotes.some((quote) => quote.leader_id === row.leader_id) && typeof row.quote_text === 'string' && words.includes(quoteWordsSha256(row.quote_text)));
+    if (again.length > 0) notes.push('the same words are staged again; they stay staged, and the go-live holds them back only when the takedown was at someone\'s request');
   } else {
     shots = live.filter((row) => row.item_kind === 'headshot' && row.participant_id === id);
     for (const row of shots) {
@@ -186,8 +201,10 @@ export function buildTakedown({ snapshot, snapshotSha256 = null, target, reason,
     if (live.some((row) => row.item_kind === 'clip' && row.leader_id === leaderId && !down.has(row.id))) continue;
     restores.set(leaderId, { leader_id: leaderId, ...restoreValues(leader, published.filter((row) => row.leader_id === leaderId)) });
     for (const row of live.filter((entry) => entry.item_kind === 'headshot' && entry.leader_id === leaderId)) if (!shots.includes(row)) shots.push(row);
+    const theirQuotes = live.filter((entry) => entry.item_kind === 'quote' && entry.leader_id === leaderId);
+    for (const row of theirQuotes) if (!quotes.includes(row)) quotes.push(row);
     const who = names[published.find((profile) => profile.leader_id === leaderId)?.participant_id] ?? 'someone';
-    notes.push(`${who} joined the site in 2026 and would have no clip left on it, so their profile goes back to private and their headshot comes down too (decision 26)`);
+    notes.push(`${who} joined the site in 2026 and would have no clip left on it, so their profile goes back to private and their headshot${theirQuotes.length > 0 ? ' and quotes come' : ' comes'} down too (decision 26)`);
   }
 
   // A clip that comes down takes back the lead quote it gave, on any profile that stays up. An
@@ -220,7 +237,8 @@ export function buildTakedown({ snapshot, snapshotSha256 = null, target, reason,
       notes.push(`changed by hand after going live, so left as it is: ${restore.changed_by_hand.join(', ')}`);
     }
   }
-  if (clips.length === 0 && shots.length === 0 && staged.length === 0 && [...restores.values()].every((row) => Object.keys(row.restore).length === 0)) {
+  if (clips.length === 0 && shots.length === 0 && quotes.length === 0 && staged.length === 0
+      && [...restores.values()].every((row) => Object.keys(row.restore).length === 0)) {
     const byHand = [...restores.values()].flatMap((row) => row.changed_by_hand);
     throw refuse(byHand.length > 0
       ? `nothing to take down: what went live was changed by hand since (${byHand.join(', ')})`
@@ -252,6 +270,7 @@ export function buildTakedown({ snapshot, snapshotSha256 = null, target, reason,
 
   const describe = (row) => {
     const clip = shown.get(row.id) ?? null;
+    const quote = shownQuotes.get(row.id) ?? null;
     return {
       ledger_id: row.id,
       staged_item_id: row.staged_item_id,
@@ -264,10 +283,14 @@ export function buildTakedown({ snapshot, snapshotSha256 = null, target, reason,
       mux_asset_id: row.mux_asset_id ?? null,
       mux_playback_id: row.mux_playback_id ?? null,
       headshot_path: row.headshot_path ?? null,
-      public_row: clip !== null,
+      public_quote_id: row.public_quote_id ?? null,
+      quote_text: row.item_kind === 'quote' ? quote?.quote_text ?? stagedById.get(row.staged_item_id)?.quote_text ?? null : null,
+      public_row: row.item_kind === 'quote' ? quote !== null : clip !== null,
     };
   };
-  const involved = new Set([id, ...clips.map((row) => row.participant_id), ...staged.map((row) => row.participant_id)].filter(isUuid));
+  // The people involved: the one named (a quote's id names no one), and whoever owns what comes down.
+  const named = scope === 'person' || scope === 'headshot' ? id : null;
+  const involved = new Set([named, ...clips.map((row) => row.participant_id), ...shots.map((row) => row.participant_id), ...quotes.map((row) => row.participant_id), ...staged.map((row) => row.participant_id)].filter(isUuid));
   return {
     kind: TAKEDOWN_PLAN_KIND,
     schema_version: PLAN_SCHEMA_VERSION,
@@ -281,6 +304,7 @@ export function buildTakedown({ snapshot, snapshotSha256 = null, target, reason,
     clips: clips.map(describe).sort((a, b) => compare(a.ledger_id, b.ledger_id)),
     headshots: shots.map(describe).map((row) => ({ ...row, shown: paths.find((path) => path.ledger_id === row.ledger_id).shown }))
       .sort((a, b) => compare(a.ledger_id, b.ledger_id)),
+    quotes: quotes.map(describe).sort((a, b) => compare(a.ledger_id, b.ledger_id)),
     leaders: leaderChecks,
     staged: staged.map((row) => ({ ...leftOutside(row), title: row.title ?? null })).sort((a, b) => compare(a.id, b.id)),
     notes,
@@ -290,7 +314,9 @@ export function buildTakedown({ snapshot, snapshotSha256 = null, target, reason,
 
 export function checkTakedownPlan(plan) {
   if (!isObject(plan) || plan.kind !== TAKEDOWN_PLAN_KIND || plan.schema_version !== PLAN_SCHEMA_VERSION) throw refuse('not a takedown plan');
-  if (!isUuid(plan.takedown_id) || !NONCE.test(plan.nonce ?? '') || !filled(plan.reason) || !filled(plan.by)) throw refuse('the takedown plan is incomplete');
+  if (!isUuid(plan.takedown_id) || !NONCE.test(plan.nonce ?? '') || !filled(plan.reason) || !filled(plan.by) || !Array.isArray(plan.quotes)) {
+    throw refuse('the takedown plan is incomplete');
+  }
   return plan;
 }
 
@@ -327,6 +353,12 @@ function statements(plan) {
                           WHERE p.staged_item_id = ANY (${sqlUuidArray(plan.clips.map((row) => row.staged_item_id))}));
 ${countCheck('public clip rows removed', shownClips.length)}`);
   }
+  if (plan.quotes.length > 0) {
+    parts.push(`  DELETE FROM public.cincy_voices_public_quotes q
+   WHERE q.ledger_id IN (SELECT p.id FROM public.cincy_voices_publication_ledger p
+                          WHERE p.staged_item_id = ANY (${sqlUuidArray(plan.quotes.map((row) => row.staged_item_id))}));
+${countCheck('public quote rows removed', plan.quotes.filter((row) => row.public_row).length)}`);
+  }
   for (const row of plan.headshots) {
     parts.push(`  UPDATE public.cincy_voices_leaders l SET headshot_path = NULL
    WHERE l.id = ${sqlUuid(row.leader_id)} AND l.headshot_path = ${sqlText(row.headshot_path)};
@@ -336,7 +368,7 @@ ${countCheck('headshot paths cleared', row.shown ? 1 : 0)}`);
     const restore = leaderStatements(row);
     if (restore) parts.push(restore);
   }
-  const stamped = [...plan.clips, ...plan.headshots].map((row) => row.staged_item_id);
+  const stamped = [...plan.clips, ...plan.headshots, ...plan.quotes].map((row) => row.staged_item_id);
   if (stamped.length > 0) {
     parts.push(`  UPDATE public.cincy_voices_publication_ledger p
      SET takedown_at = pg_catalog.now(), takedown_reason = ${sqlText(plan.reason)}, takedown_by = ${sqlText(plan.by)}
@@ -353,9 +385,10 @@ ${countCheck('ledger rows stamped', stamped.length)}`);
 // How many rows the block changes, as its proof counts them.
 function plannedCount(plan) {
   return plan.clips.filter((row) => row.public_row).length
+    + plan.quotes.filter((row) => row.public_row).length
     + plan.headshots.filter((row) => row.shown).length
     + plan.leaders.filter((row) => Object.keys(row.restore).length > 0).length
-    + plan.clips.length + plan.headshots.length
+    + plan.clips.length + plan.headshots.length + plan.quotes.length
     + plan.staged.length;
 }
 
@@ -365,12 +398,13 @@ export function takedownSql(plan, { dryRun = false } = {}) {
   const block = doBlock({ declare: ['v_rows integer;', 'v_total integer := 0;'], body });
   if (dryRun) return { sql: `${block}\n`, proof: dryRunProof(plan.nonce, plannedCount(plan)) };
 
-  const live = [...plan.clips, ...plan.headshots];
+  const live = [...plan.clips, ...plan.headshots, ...plan.quotes];
   const parts = [];
   if (live.length > 0) {
     parts.push(`SELECT p.staged_item_id::text || '|' || p.item_kind || '|'
               || CASE WHEN p.takedown_at IS NULL THEN 'live' ELSE 'down' END || '|'
               || CASE WHEN EXISTS (SELECT 1 FROM public.cincy_voices_public_clips c WHERE c.ledger_id = p.id)
+                        OR EXISTS (SELECT 1 FROM public.cincy_voices_public_quotes q WHERE q.ledger_id = p.id)
                       THEN 'shown' ELSE 'gone' END AS line
           FROM public.cincy_voices_publication_ledger p
          WHERE p.staged_item_id = ANY (${sqlUuidArray(live.map((row) => row.staged_item_id))})`);

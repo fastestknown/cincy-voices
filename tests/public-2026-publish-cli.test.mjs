@@ -34,7 +34,7 @@ test('staging goes one person at a time: proof, video IDs and headshot, write, r
   const s = setup();
   const { lines, plan, proof } = await planAndProve(t, s);
   assert.equal(lines[0], `staging run ${RUN} planned`);
-  assert.equal(lines[1], '  2 people: 1 profile, 1 headshot, 5 clips');
+  assert.equal(lines[1], '  2 people: 1 profile, 1 headshot, 5 clips, 0 quotes');
   // The proof the dry run must raise is never printed, so it cannot be passed back without running it.
   assert.ok(lines.some((line) => line.includes('It must fail with an error that starts "cv-dry-run-ok"')));
   assert.ok(!lines.some((line) => line.includes(`${NONCE}:7`)));
@@ -114,7 +114,7 @@ test('the go-live: brief, plan with a hold, dry run, write, and the held clip\'s
   fs.writeFileSync(words, 'Yes, take it live, but hold the group clip.\n');
   const planned = await run(t, ['go-live-plan', '--batch', BATCH, '--approved-by', 'Sample Approver', '--approved-at', '2026-12-01T12:15:00Z',
     '--words-file', words, '--run-by', 'Sample Runner', '--hold', `clip:${RG}`], opts);
-  const op = /^go-live (go-live-\S+) planned: 1 profile, 1 headshot, 4 clips$/.exec(planned[0])[1];
+  const op = /^go-live (go-live-\S+) planned: 1 profile, 1 headshot, 4 clips, 0 quotes$/.exec(planned[0])[1];
   assert.equal(planned[1], '  held, to be withdrawn: Robin Returning, clip "Three people, one price"');
   const goLive = readJson(path.join(s.publish(op), 'plan.json'));
   assert.equal(goLive.approved_words, 'Yes, take it live, but hold the group clip.');
@@ -125,7 +125,7 @@ test('the go-live: brief, plan with a hold, dry run, write, and the held clip\'s
   const rg = plan.people[0].items.find((item) => item.format_id === RG);
   assert.equal(s.hosts.assets.asset2.playback_ids.some((entry) => entry.id === madeIds(s)[rg.id]), true);
   const confirmed = await run(t, ['confirm', '--batch', BATCH, '--op', op, '--read-back', readBack, '--env-file', s.envFile], opts);
-  assert.deepEqual(confirmed, ['  1 outside object removed', 'go-live confirmed: 1 profile, 1 headshot, 4 clips published; 1 held and withdrawn']);
+  assert.deepEqual(confirmed, ['  1 outside object removed', 'go-live confirmed: 1 profile, 1 headshot, 4 clips, 0 quotes published; 1 held and withdrawn']);
   assert.equal(s.hosts.assets.asset2.playback_ids.some((entry) => entry.id === madeIds(s)[rg.id]), false);
   await assert.rejects(() => run(t, ['prepare', '--batch', BATCH, '--op', op, '--proof', 'x'], opts), /written and confirmed already/);
 });
@@ -164,7 +164,7 @@ test('a takedown stops the clips playing first, then writes, then removes the he
   for (const asset of ['asset3', 'asset4', 'asset5']) assert.equal(s.hosts.assets[asset].playback_ids.length, 1);
   assert.equal(s.hosts.files.size, 1, 'the headshot stays until the write is proved');
   const confirmed = await run(t, ['confirm', '--batch', BATCH, '--op', op, '--read-back', takedownSql(takedown).expected, '--env-file', s.envFile], opts);
-  assert.deepEqual(confirmed, ['  1 outside object removed', 'takedown confirmed: 3 clips, 1 headshot taken down']);
+  assert.deepEqual(confirmed, ['  1 outside object removed', 'takedown confirmed: 3 clips, 1 headshot, 0 quotes taken down']);
   assert.equal(s.hosts.files.size, 0);
 });
 

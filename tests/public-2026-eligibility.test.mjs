@@ -24,7 +24,7 @@ import {
   publishItems,
   validateDecisions,
 } from '../scripts/public-2026/lib/eligibility.mjs';
-import { CLIP_FINGERPRINT_TAG, clipFingerprint, clipFingerprintText } from '../scripts/public-2026/lib/fingerprint.mjs';
+import { CLIP_FINGERPRINT_TAG, QUOTE_FINGERPRINT_TAG, clipFingerprint, clipFingerprintText, quoteFingerprint, quoteFingerprintText } from '../scripts/public-2026/lib/fingerprint.mjs';
 import { validateInputs } from '../scripts/public-2026/lib/inputs.mjs';
 import { sha256Hex, validateSnapshot } from '../scripts/public-2026/lib/snapshot.mjs';
 
@@ -216,7 +216,7 @@ function baseSnapshot() {
       ],
       topics: [{ id: TOPIC, slug: 'sample-topic', name: 'Sample Topic', sort_order: 1 }],
     },
-    public_state: { clips: [], ledger: [], staged: [], go_lives: [] },
+    public_state: { clips: [], quotes: [], ledger: [], staged: [], go_lives: [] },
   };
 }
 
@@ -338,6 +338,7 @@ function ledgerRow(change = {}) {
     mux_asset_id: `asset-${SOLO}`,
     mux_playback_id: 'public-sample',
     public_clip_id: uuid(200),
+    public_quote_id: null,
     headshot_path: null,
     content_sha256: HASH,
     permission_basis: PERMISSION_BASIS,
@@ -2108,4 +2109,33 @@ test('the clip fingerprint refuses a missing or mistyped part', () => {
   const { kind, ...withoutKind } = PARTS;
   assert.equal(kind, 'solo');
   throwsCode(() => clipFingerprint(withoutKind), 'CV_FINGERPRINT_REFUSED');
+});
+
+const QUOTE_PARTS = { format_id: 'fmt-a', review_version: 'v1', event_year: 2026, quote_text: 'Words with an accent: café.' };
+
+test('the quote fingerprint is built the way the database builds it', () => {
+  // The same texts are asserted against the database function in tests/public-2026-access.sql.
+  const expected = 'cv-public-quote-v1|5:fmt-a|2:v1|4:2026|28:Words with an accent: café.|';
+  assert.equal(quoteFingerprintText(QUOTE_PARTS), expected);
+  assert.equal(quoteFingerprint(QUOTE_PARTS), sha256Hex(expected));
+  assert.equal(QUOTE_FINGERPRINT_TAG, 'cv-public-quote-v1');
+  assert.equal(quoteFingerprintText({ format_id: 'fmt-a', review_version: 'v1', event_year: null, quote_text: 'x' }), 'cv-public-quote-v1|5:fmt-a|2:v1|-|1:x|');
+  // A quote and a clip never share a fingerprint, whatever their parts.
+  assert.notEqual(quoteFingerprintText(QUOTE_PARTS).split('|')[0], clipFingerprintText(PARTS).split('|')[0]);
+});
+
+test('the quote fingerprint changes with every part and refuses a missing or mistyped one', () => {
+  const seen = new Set([quoteFingerprint(QUOTE_PARTS)]);
+  for (const [field, value] of Object.entries({ format_id: 'fmt-b', review_version: 'v2', event_year: 2027, quote_text: 'Words with an accent: cafe.' })) {
+    const changed = quoteFingerprint({ ...QUOTE_PARTS, [field]: value });
+    assert.ok(!seen.has(changed), field);
+    seen.add(changed);
+  }
+  const refused = (change) => throwsCode(() => quoteFingerprint({ ...QUOTE_PARTS, ...change }), 'CV_FINGERPRINT_REFUSED');
+  refused({ quote_text: undefined });
+  refused({ quote_text: 42 });
+  refused({ event_year: '2026' });
+  refused({ quote_text: 'a\u0000b' });
+  throwsCode(() => quoteFingerprint(null), 'CV_FINGERPRINT_REFUSED');
+  assert.throws(() => quoteFingerprint({ ...QUOTE_PARTS, quote_text: 7 }), /^TypeError: quote fingerprint: quote_text must be text or null$/);
 });

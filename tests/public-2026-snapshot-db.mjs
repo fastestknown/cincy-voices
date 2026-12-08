@@ -32,7 +32,7 @@ ALTER TABLE public.cincy_voices_leaders ADD COLUMN headshot_path text;
 CREATE TABLE public.cincy_voices_publication_ledger (
   id uuid PRIMARY KEY, item_kind text NOT NULL, is_drill boolean NOT NULL DEFAULT false, leader_id uuid NOT NULL,
   participant_id uuid, on_camera_participant_ids uuid[] NOT NULL DEFAULT '{}', format_id text, review_version text,
-  source_deliverable_id uuid, mux_asset_id text, mux_playback_id text, public_clip_id uuid, headshot_path text,
+  source_deliverable_id uuid, mux_asset_id text, mux_playback_id text, public_clip_id uuid, public_quote_id uuid, headshot_path text,
   content_sha256 text NOT NULL, permission_basis text NOT NULL,
   evidence jsonb NOT NULL DEFAULT '{}', packet_id text NOT NULL, approved_by text NOT NULL,
   approved_at timestamptz NOT NULL, go_live_id uuid NOT NULL, staged_item_id uuid NOT NULL,
@@ -45,10 +45,17 @@ CREATE TABLE public.cincy_voices_public_clips (
   mux_playback_id text NOT NULL, topic_id uuid, display_order integer NOT NULL DEFAULT 0,
   published_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE TABLE public.cincy_voices_public_quotes (
+  id uuid PRIMARY KEY, ledger_id uuid NOT NULL, leader_id uuid NOT NULL, event_year smallint NOT NULL,
+  quote_text text NOT NULL, display_order integer NOT NULL DEFAULT 0, published_at timestamptz NOT NULL DEFAULT now()
+);
 CREATE FUNCTION public.cincy_voices_public_clip_fingerprint(
   p_format_id text, p_review_version text, p_event_year integer, p_kind text, p_title text,
   p_transcript text, p_duration_ms integer, p_topic_id uuid) RETURNS text LANGUAGE sql IMMUTABLE
   AS $$ SELECT encode(sha256(convert_to(p_format_id || '|' || p_title || '|' || p_transcript, 'UTF8')), 'hex') $$;
+CREATE FUNCTION public.cincy_voices_public_quote_fingerprint(
+  p_format_id text, p_review_version text, p_event_year integer, p_quote_text text) RETURNS text LANGUAGE sql IMMUTABLE
+  AS $$ SELECT encode(sha256(convert_to(p_format_id || '|' || p_review_version || '|' || p_quote_text, 'UTF8')), 'hex') $$;
 INSERT INTO public.cincy_voices_publication_ledger
   (id, item_kind, leader_id, participant_id, format_id, review_version, mux_asset_id, mux_playback_id,
    public_clip_id, content_sha256, permission_basis, packet_id, approved_by, approved_at, go_live_id,
@@ -62,12 +69,22 @@ INSERT INTO public.cincy_voices_public_clips
   (id, ledger_id, leader_id, event_year, kind, title, transcript, duration_ms, mux_playback_id)
 VALUES ('c1000000-0000-4000-8000-000000000001', '1e000000-0000-4000-8000-000000000001', '${RETURNING_LEADER}',
    2026, 'solo', 'A live sample clip', 'Words already public.', 20000, 'public-live');
+INSERT INTO public.cincy_voices_publication_ledger
+  (id, item_kind, leader_id, participant_id, format_id, review_version, public_quote_id, content_sha256,
+   permission_basis, packet_id, approved_by, approved_at, go_live_id, staged_item_id, published_by)
+VALUES ('1e000000-0000-4000-8000-000000000002', 'quote', '${RETURNING_LEADER}', '${ONE}', 'sample-live-16x9', 'v1',
+   'c2000000-0000-4000-8000-000000000001',
+   public.cincy_voices_public_quote_fingerprint('sample-live-16x9', 'v1', 2026, 'A live sample quote'),
+   'owner_approval', 'sample-packet', 'Sample Approver', '2026-11-09T15:00:00Z', '60000000-0000-4000-8000-000000000002',
+   '5e000000-0000-4000-8000-000000000007', 'Sample Publisher');
+INSERT INTO public.cincy_voices_public_quotes (id, ledger_id, leader_id, event_year, quote_text)
+VALUES ('c2000000-0000-4000-8000-000000000001', '1e000000-0000-4000-8000-000000000002', '${RETURNING_LEADER}', 2026, 'A live sample quote');
 CREATE TABLE public.cincy_voices_staged_items (
   id uuid PRIMARY KEY, item_kind text NOT NULL, is_drill boolean NOT NULL DEFAULT false, leader_id uuid NOT NULL,
   participant_id uuid, on_camera_participant_ids uuid[] NOT NULL DEFAULT '{}', staging_run_id text NOT NULL,
   format_id text, review_version text, mux_asset_id text, mux_playback_id text, public_clip_id uuid,
   event_year smallint, kind text, title text, transcript text, duration_ms integer, topic_id uuid,
-  display_order integer, headshot_path text, source_deliverable_id uuid, leader_values jsonb,
+  display_order integer, quote_text text, public_quote_id uuid, headshot_path text, source_deliverable_id uuid, leader_values jsonb,
   content_sha256 text NOT NULL, evidence jsonb NOT NULL DEFAULT '{}', staged_by text NOT NULL,
   staged_at timestamptz NOT NULL DEFAULT now(), status text NOT NULL DEFAULT 'staged',
   status_at timestamptz NOT NULL DEFAULT now(), withdrawn_reason text, withdrawn_by text
@@ -86,6 +103,12 @@ VALUES ('5e000000-0000-4000-8000-000000000001', 'clip', '${RETURNING_LEADER}', '
    'c1000000-0000-4000-8000-000000000002', 2026, 'solo', 'A staged sample clip', 'Words not public yet.', 30000, 0,
    public.cincy_voices_public_clip_fingerprint('sample-staged-16x9', 'v2', 2026, 'solo', 'A staged sample clip', 'Words not public yet.', 30000, NULL),
    'Sample Stager');
+INSERT INTO public.cincy_voices_staged_items
+  (id, item_kind, leader_id, participant_id, staging_run_id, format_id, review_version, event_year, display_order,
+   quote_text, public_quote_id, content_sha256, staged_by)
+VALUES ('5e000000-0000-4000-8000-000000000002', 'quote', '${RETURNING_LEADER}', '${ONE}', 'cv-stage-2026-12-01-sample-001',
+   'sample-staged-16x9', 'v2', 2026, 0, 'A staged sample quote', 'c2000000-0000-4000-8000-000000000002',
+   public.cincy_voices_public_quote_fingerprint('sample-staged-16x9', 'v2', 2026, 'A staged sample quote'), 'Sample Stager');
 INSERT INTO public.cincy_voices_go_lives (id, approved_by, approved_words, approved_at, items, recorded_by)
 VALUES ('60000000-0000-4000-8000-000000000001', 'Sample Approver', 'Sample words of approval.', '2026-11-09T14:00:00Z',
    '[{"staged_item_id": "5e000000-0000-4000-8000-000000000009", "content_sha256": "${'ab'.repeat(32)}"}]', 'Sample Recorder');
@@ -207,6 +230,8 @@ try {
     assert.match(result.stderr, /snapshot preflight: missing /);
     assert.match(result.stderr, /column public\.cincy_voices_leaders\.headshot_path/);
     assert.match(result.stderr, /table public\.cincy_voices_public_clips/);
+    assert.match(result.stderr, /table public\.cincy_voices_public_quotes/);
+    assert.match(result.stderr, /function public\.cincy_voices_public_quote_fingerprint/);
     assert.match(result.stderr, /table public\.cincy_voices_publication_ledger/);
     assert.match(result.stderr, /table public\.cincy_voices_staged_items/);
     assert.match(result.stderr, /table public\.cincy_voices_go_lives/);
@@ -375,20 +400,31 @@ try {
     assert.equal(doc.public_state.clips[0].fingerprint_ok, true);
     assert.ok(!('transcript' in doc.public_state.clips[0]));
     assert.equal(doc.public_state.clips[0].transcript_chars, 'Words already public.'.length);
-    assert.equal(doc.public_state.ledger.length, 1);
-    assert.equal(doc.public_state.ledger[0].takedown_at, null);
-    assert.equal(doc.public_state.ledger[0].staged_item_id, '5e000000-0000-4000-8000-000000000008');
-    assert.equal(doc.public_state.ledger[0].go_live_id, '60000000-0000-4000-8000-000000000002');
+    assert.equal(doc.public_state.ledger.length, 2);
+    const liveClip = doc.public_state.ledger.find((row) => row.item_kind === 'clip');
+    assert.equal(liveClip.takedown_at, null);
+    assert.equal(liveClip.staged_item_id, '5e000000-0000-4000-8000-000000000008');
+    assert.equal(liveClip.go_live_id, '60000000-0000-4000-8000-000000000002');
+    assert.equal(liveClip.public_quote_id, null);
+    const liveQuote = doc.public_state.ledger.find((row) => row.item_kind === 'quote');
+    assert.equal(liveQuote.public_quote_id, 'c2000000-0000-4000-8000-000000000001');
+    assert.deepEqual(doc.public_state.quotes.map((q) => [q.id, q.ledger_id, q.quote_text, q.event_year, q.display_order, q.fingerprint_ok]),
+      [['c2000000-0000-4000-8000-000000000001', liveQuote.id, 'A live sample quote', 2026, 0, true]]);
     assert.ok('headshot_path' in doc.site.leaders[0]);
     assert.ok(!text.includes('vault_token'));
-    assert.equal(doc.public_state.staged.length, 1);
-    assert.equal(doc.public_state.staged[0].fingerprint_ok, true);
-    assert.equal(doc.public_state.staged[0].transcript_chars, 'Words not public yet.'.length);
-    assert.match(doc.public_state.staged[0].transcript_sha256, /^[0-9a-f]{64}$/);
+    assert.equal(doc.public_state.staged.length, 2);
+    const stagedClip = doc.public_state.staged.find((row) => row.item_kind === 'clip');
+    assert.equal(stagedClip.fingerprint_ok, true);
+    assert.equal(stagedClip.transcript_chars, 'Words not public yet.'.length);
+    assert.match(stagedClip.transcript_sha256, /^[0-9a-f]{64}$/);
+    assert.deepEqual([stagedClip.quote_text, stagedClip.public_quote_id], [null, null]);
+    const stagedQuote = doc.public_state.staged.find((row) => row.item_kind === 'quote');
+    assert.deepEqual([stagedQuote.quote_text, stagedQuote.public_quote_id, stagedQuote.fingerprint_ok],
+      ['A staged sample quote', 'c2000000-0000-4000-8000-000000000002', true]);
     assert.ok(!text.includes('Words not public yet.'));
     assert.equal(doc.public_state.go_lives.length, 1);
     assert.ok(!text.includes('Sample words of approval.'));
-    ok('a full snapshot carries live clips, ledger rows, staged items and go-lives, without transcripts or the approval words');
+    ok('a full snapshot carries live clips and quotes, ledger rows, staged items and go-lives, without transcripts or the approval words');
 
     // One changed character in the saved answer is caught by the database's own hash.
     const tampered = fs.readFileSync(from, 'utf8').replace('Sample Person One', 'Sample Person 0ne');

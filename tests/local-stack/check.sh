@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Five checks of what the public key can and cannot do against the local stack, using only the
+# Six checks of what the public key can and cannot do against the local stack, using only the
 # values in tests/local-stack/.env.localstack.local and curl against the local REST and Storage
 # APIs. One line per check. Exits non-zero if any check fails.
 #
 #   bash tests/local-stack/up.sh && bash tests/local-stack/check.sh
 #
 # Which seed is loaded (full, SEED_2026=staged, or SEED_2026=0 with no 2026 content) is detected
-# from the data: with no clip rows, no staged items and no headshot paths, the 2026 checks pass
-# on empty sets or are skipped.
+# from the data: with no clip or quote rows, no staged items and no headshot paths, the 2026
+# checks pass on empty sets or are skipped.
 set -uo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -88,11 +88,14 @@ refused() {
   return 1
 }
 
-# ── 1. The public key reads live clips only ─────────────────────────────────
-check_live_clips_only() {
-  local name="public key reads live clips only"
-  local pub leaders clips shown total pub_ids expected diff
-  if ! get "$ANON" "/rest/v1/cincy_voices_public_clips?select=id&order=id"; then
+# ── 1 and 2. The public key reads live clips and quotes only ────────────────
+# check_live_rows_only <table> <noun>: the public key reads exactly the rows of the table whose
+# leader is public.
+check_live_rows_only() {
+  local table="$1" noun="$2"
+  local name="public key reads live ${noun}s only"
+  local pub leaders all shown total pub_ids expected diff
+  if ! get "$ANON" "/rest/v1/$table?select=id&order=id"; then
     fail "$name" "the public read failed: $(snippet "$BODY")"; return
   fi
   [ "$HTTP_CODE" = 200 ] || { fail "$name" "the public read answered HTTP $HTTP_CODE: $(snippet "$BODY")"; return; }
@@ -102,42 +105,42 @@ check_live_clips_only() {
   fi
   [ "$HTTP_CODE" = 200 ] || { fail "$name" "the service role read of public leaders answered HTTP $HTTP_CODE: $(snippet "$BODY")"; return; }
   leaders="$BODY"
-  if ! get "$SVC" "/rest/v1/cincy_voices_public_clips?select=id,leader_id&order=id"; then
-    fail "$name" "the service role read of clips failed: $(snippet "$BODY")"; return
+  if ! get "$SVC" "/rest/v1/$table?select=id,leader_id&order=id"; then
+    fail "$name" "the service role read of ${noun}s failed: $(snippet "$BODY")"; return
   fi
-  [ "$HTTP_CODE" = 200 ] || { fail "$name" "the service role read of clips answered HTTP $HTTP_CODE: $(snippet "$BODY")"; return; }
-  clips="$BODY"
-  is_array "$pub" && is_array "$leaders" && is_array "$clips" \
+  [ "$HTTP_CODE" = 200 ] || { fail "$name" "the service role read of ${noun}s answered HTTP $HTTP_CODE: $(snippet "$BODY")"; return; }
+  all="$BODY"
+  is_array "$pub" && is_array "$leaders" && is_array "$all" \
     || { fail "$name" "a read did not return a JSON list"; return; }
 
   shown="$(printf '%s' "$pub" | jq 'length')"
-  total="$(printf '%s' "$clips" | jq 'length')"
+  total="$(printf '%s' "$all" | jq 'length')"
   pub_ids="$(printf '%s' "$pub" | jq -r '.[].id' | sort)"
-  # What the public key should see: every clip the service role sees whose leader is public.
-  expected="$(printf '%s' "$clips" | jq -r --argjson leaders "$leaders" \
+  # What the public key should see: every row the service role sees whose leader is public.
+  expected="$(printf '%s' "$all" | jq -r --argjson leaders "$leaders" \
     '($leaders | map(.id)) as $public | .[] | select(.leader_id | IN($public[])) | .id' | sort)"
 
   if [ "$total" -eq 0 ]; then
     if [ "$shown" -eq 0 ]; then
       pass "$name (no 2026 rows seeded)"
     else
-      fail "$name" "the service role sees no clip rows but the public key read $shown"
+      fail "$name" "the service role sees no $noun rows but the public key read $shown"
     fi
     return
   fi
   if [ "$pub_ids" != "$expected" ]; then
     diff="$(comm -3 <(printf '%s\n' "$pub_ids") <(printf '%s\n' "$expected") | tr -d '\t' | head -3 | tr '\n' ' ')"
-    fail "$name" "the public key read $shown clip rows, not the clips under public leaders (differences: $diff)"
+    fail "$name" "the public key read $shown $noun rows, not the ${noun}s under public leaders (differences: $diff)"
     return
   fi
   if [ "$total" -le "$shown" ]; then
-    fail "$name" "the service role sees $total clip rows and the public key $shown; with no clip under a private leader this check proves nothing"
+    fail "$name" "the service role sees $total $noun rows and the public key $shown; with no $noun under a private leader this check proves nothing"
     return
   fi
   pass "$name"
 }
 
-# ── 2. The private tables are closed to the public key ──────────────────────
+# ── 3. The private tables are closed to the public key ──────────────────────
 # The ledger, the staged items, the go-live records and the preview secret's record.
 check_private_tables_closed() {
   local name="private tables are closed to the public key" why table select
@@ -158,12 +161,14 @@ check_private_tables_closed() {
   pass "$name"
 }
 
-# ── 3. Hidden columns are refused ───────────────────────────────────────────
+# ── 4. Hidden columns are refused ───────────────────────────────────────────
 check_hidden_columns() {
   local name="hidden column is refused" why path
   for path in \
     "/rest/v1/cincy_voices_leaders?select=vault_token&limit=1" \
     "/rest/v1/cincy_voices_public_clips?select=ledger_id&limit=1" \
+    "/rest/v1/cincy_voices_public_quotes?select=ledger_id&limit=1" \
+    "/rest/v1/cincy_voices_public_quotes?select=*&limit=1" \
     "/rest/v1/cincy_voices_leaders?select=*&limit=1"; do
     if ! why="$(refused "$path")"; then
       fail "$name" "$why"; return
@@ -178,7 +183,7 @@ check_hidden_columns() {
   pass "$name"
 }
 
-# ── 4. A seeded headshot is served from its public address ──────────────────
+# ── 5. A seeded headshot is served from its public address ──────────────────
 check_headshot_served() {
   local name="headshot file is served" live staged paths path n result served=0
   if ! get "$SVC" "/rest/v1/cincy_voices_leaders?select=headshot_path&headshot_path=not.is.null&order=headshot_path"; then
@@ -213,11 +218,11 @@ check_headshot_served() {
   pass "$name"
 }
 
-# ── 5. The preview answers only to its secret, and shows only what is staged ─
+# ── 6. The preview answers only to its secret, and shows only what is staged ─
 # The public key may call the preview function, so the secret is the only thing standing
 # between a visitor and the staged items. Wrong, empty and missing secrets must all be refused.
 check_preview() {
-  local name="preview needs its secret" body code staged leaders got_leaders got_clips want_leaders want_clips
+  local name="preview needs its secret" body code staged leaders got_leaders got_clips got_quotes want_leaders want_clips want_quotes
   for body in '{"p_secret": "not-the-secret-not-the-secret-not-the-secret-0000"}' '{"p_secret": ""}' '{"p_secret": null}'; do
     if ! post_rpc "$ANON" cincy_voices_staged_preview <<<"$body"; then
       fail "$name" "the request failed: $(snippet "$BODY")"; return
@@ -233,18 +238,20 @@ check_preview() {
   if ! post_rpc "$ANON" cincy_voices_staged_preview <<<"$body"; then
     fail "$name" "the request with the secret failed: $(snippet "$BODY")"; return
   fi
-  if [ "$HTTP_CODE" != 200 ] || ! printf '%s' "$BODY" | jq -e '(.leaders | type == "array") and (.clips | type == "array")' >/dev/null 2>&1; then
-    fail "$name" "the preview with the secret answered HTTP $HTTP_CODE, not two lists"; return
+  if [ "$HTTP_CODE" != 200 ] || ! printf '%s' "$BODY" | jq -e '(.leaders | type == "array") and (.clips | type == "array") and (.quotes | type == "array")' >/dev/null 2>&1; then
+    fail "$name" "the preview with the secret answered HTTP $HTTP_CODE, not three lists"; return
   fi
   case "$BODY" in
-    *PRIVATEMARKER*) fail "$name" "the preview holds the private leader's clip"; return ;;
+    *PRIVATEMARKER*) fail "$name" "the preview holds the private leader's clip or quote"; return ;;
   esac
   got_leaders="$(printf '%s' "$BODY" | jq -r '.leaders[].id' | sort)"
   got_clips="$(printf '%s' "$BODY" | jq -r '.clips[].id' | sort)"
+  got_quotes="$(printf '%s' "$BODY" | jq -r '.quotes[].id' | sort)"
 
-  # What it should hold, worked out with the service role: every staged clip whose leader will be
-  # public after the go-live, and those leaders. A staged profile's visibility wins over the row's.
-  if ! get "$SVC" "/rest/v1/cincy_voices_staged_items?select=item_kind,leader_id,public_clip_id,leader_values&status=eq.staged&is_drill=is.false"; then
+  # What it should hold, worked out with the service role: every staged clip and quote whose leader
+  # will be public after the go-live, and those leaders. A staged profile's visibility wins over
+  # the row's.
+  if ! get "$SVC" "/rest/v1/cincy_voices_staged_items?select=item_kind,leader_id,public_clip_id,public_quote_id,leader_values&status=eq.staged&is_drill=is.false"; then
     fail "$name" "the service role read of staged items failed: $(snippet "$BODY")"; return
   fi
   staged="$BODY"
@@ -264,20 +271,27 @@ check_preview() {
   want_clips="$(printf '%s' "$staged" | jq -r --arg want "$want_leaders" '
     ($want | split("\n")) as $public
     | .[] | select(.item_kind == "clip" and (.leader_id | IN($public[]))) | .public_clip_id' | sort)"
+  want_quotes="$(printf '%s' "$staged" | jq -r --arg want "$want_leaders" '
+    ($want | split("\n")) as $public
+    | .[] | select(.item_kind == "quote" and (.leader_id | IN($public[]))) | .public_quote_id' | sort)"
   if [ "$got_leaders" != "$want_leaders" ]; then
     fail "$name" "the preview's leaders are not the leaders of the staged items who will be public"; return
   fi
   if [ "$got_clips" != "$want_clips" ]; then
     fail "$name" "the preview's clips are not the staged clips of those leaders"; return
   fi
-  if [ -z "$want_clips" ]; then
+  if [ "$got_quotes" != "$want_quotes" ]; then
+    fail "$name" "the preview's quotes are not the staged quotes of those leaders"; return
+  fi
+  if [ -z "$want_clips" ] && [ -z "$want_quotes" ]; then
     pass "$name (nothing staged; the preview is empty)"
   else
-    pass "$name ($(printf '%s\n' "$got_leaders" | grep -c .) leaders, $(printf '%s\n' "$got_clips" | grep -c .) clips staged)"
+    pass "$name ($(printf '%s\n' "$got_leaders" | grep -c .) leaders, $(printf '%s\n' "$got_clips" | grep -c .) clips, $(printf '%s\n' "$got_quotes" | grep -c .) quotes staged)"
   fi
 }
 
-check_live_clips_only
+check_live_rows_only cincy_voices_public_clips clip
+check_live_rows_only cincy_voices_public_quotes quote
 check_private_tables_closed
 check_hidden_columns
 check_headshot_served

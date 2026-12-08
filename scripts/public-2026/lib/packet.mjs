@@ -42,9 +42,9 @@ import {
   packetItems,
   validateDecisions,
 } from './eligibility.mjs';
-import { clipFingerprint } from './fingerprint.mjs';
+import { clipFingerprint, quoteFingerprint } from './fingerprint.mjs';
 import { isTimestamp, isUuid } from './inputs.mjs';
-import { validateProposals } from './proposals.mjs';
+import { quoteWordsSha256, validateProposals } from './proposals.mjs';
 import { EVENT_YEAR, sha256Hex } from './snapshot.mjs';
 
 export const PACKET_KIND = 'cv-public-2026-packet';
@@ -139,7 +139,9 @@ function stableJson(value) {
 // made on one build of a packet cannot be applied to another.
 export const packetSha256 = (packet) => sha256(stableJson(packet));
 
-const PERSON_FIELDS = ['participant_id', 'publish_under', 'new_to_site', 'name', 'role', 'company', 'lead_quote', 'bio'];
+const PERSON_FIELDS = [
+  'participant_id', 'publish_under', 'new_to_site', 'name', 'role', 'company', 'lead_quote', 'bio', 'linkedin_url', 'quotes',
+];
 const HEADSHOT_FIELDS = ['participant_id', 'deliverable_id', 'use_retouched', 'file', 'image_sha256'];
 
 function requireExactly(fields, value, what) {
@@ -148,8 +150,9 @@ function requireExactly(fields, value, what) {
   if (keys !== [...fields].sort().join(',')) throw refuse(`${what}: must have exactly ${fields.join(', ')}`);
 }
 
-// A person's profile as it would be written. For someone returning, a null role, company, lead
-// quote or bio means "keep what the site has", so only what was shown as a change is changed.
+// A person's profile as it would be written, with the quotes shown on their page. For someone
+// returning, a null role, company, lead quote, bio or LinkedIn address means "keep what the site
+// has", so only what was shown as a change is changed.
 export function personContentSha256(content) {
   requireExactly(PERSON_FIELDS, content, 'person content');
   return sha256(`${PERSON_CONTENT_TAG}|${stableJson(content)}`);
@@ -174,7 +177,8 @@ export function clipContent({ format_id, review_version, kind, duration_ms, titl
 // Reading what the items are made of
 // ---------------------------------------------------------------------------------------------
 
-// The proposals as plain lists, without judging them (validateProposals does that).
+// The proposals as plain lists, without judging them (validateProposals does that). A role or
+// company the file gives is kept as { value }, so that a null given on purpose differs from none.
 function readPlan(proposals) {
   const people = isObject(proposals) && isObject(proposals.people) ? proposals.people : {};
   return Object.entries(people).map(([participantId, entry]) => {
@@ -182,11 +186,16 @@ function readPlan(proposals) {
       .filter(isObject)
       .map((clip) => ({ format_id: clip.format_id, title: clip.title, topic_id: clip.topic_id, proposed }));
     const quote = isObject(entry) ? entry.lead_quote : undefined;
+    const given = (key) => (isObject(entry) && Object.hasOwn(entry, key) ? { value: entry[key] } : null);
     return {
       participant_id: participantId,
       clips: [...list(entry?.clips, true), ...list(entry?.alternates, false)],
       lead_quote: isObject(quote) ? { format_id: quote.format_id, text: quote.text } : null,
+      quotes: (Array.isArray(entry?.quotes) ? entry.quotes : []).map((item) => (isObject(item) ? { format_id: item.format_id, text: item.text } : null)),
       bio: typeof entry?.bio === 'string' ? entry.bio : null,
+      role: given('role'),
+      company: given('company'),
+      linkedin_url: given('linkedin_url'),
     };
   });
 }
@@ -273,15 +282,26 @@ function describePerson(ix, plan) {
   const leader = ix.leaders.get(item.publish_under) ?? null;
   const quote = plan.lead_quote;
   if (quote !== null && (typeof quote.format_id !== 'string' || typeof quote.text !== 'string')) return { problem: 'their proposed lead quote is not usable' };
+  const usableQuote = (entry) => isObject(entry) && typeof entry.format_id === 'string' && typeof entry.text === 'string';
+  if (!plan.quotes.every(usableQuote)) return { problem: 'a proposed quote of theirs is not usable' };
+  const textOrNull = (given) => given === null || given.value === null || typeof given.value === 'string';
+  if (!textOrNull(plan.role) || !textOrNull(plan.company)) return { problem: 'their proposed role or company is not usable' };
+  if (plan.linkedin_url !== null && typeof plan.linkedin_url.value !== 'string') return { problem: 'their proposed LinkedIn address is not usable' };
+  // The confirmed role and company come from the inputs file. A role or company in the proposals
+  // stands in for them.
+  const confirmedRole = item.profile?.role ?? null;
+  const confirmedCompany = item.profile?.company ?? null;
   const content = {
     participant_id: id,
     publish_under: item.publish_under,
     new_to_site: item.new_to_site,
     name: item.new_to_site ? snap.name : (leader?.name ?? snap.name),
-    role: item.profile?.role ?? null,
-    company: item.profile?.company ?? null,
+    role: plan.role === null ? confirmedRole : plan.role.value,
+    company: plan.company === null ? confirmedCompany : plan.company.value,
     lead_quote: quote === null ? null : { format_id: quote.format_id, text: quote.text },
     bio: plan.bio,
+    linkedin_url: plan.linkedin_url === null ? null : plan.linkedin_url.value,
+    quotes: plan.quotes.map((entry) => ({ format_id: entry.format_id, text: entry.text })),
   };
   const contentSha = personContentSha256(content);
   return {
@@ -291,7 +311,9 @@ function describePerson(ix, plan) {
     content,
     content_sha256: contentSha,
     facts: { ...content },
-    seen: { publish_under: content.publish_under, new_to_site: content.new_to_site, role: content.role, company: content.company, content_sha256: contentSha },
+    // The role and company here are the confirmed ones, which the rules compare with the inputs
+    // file. What is shown, a stand-in from the proposals included, is in content_sha256.
+    seen: { publish_under: content.publish_under, new_to_site: content.new_to_site, role: confirmedRole, company: confirmedCompany, content_sha256: contentSha },
   };
 }
 
@@ -453,6 +475,14 @@ function gather({ evaluation, snapshot, inputs, proposals, transcripts, headshot
       if (checkPreviews && !preview) problems.push(`${name}: "${clipEntry.title}" has no preview link on the video host`);
       clips.push({ entry: clipEntry, clip, preview });
     }
+    // Words taken down at someone's request stay off until the owner says they may come back
+    // (decision 39). Only those words: the rest of the person's quotes are not held back.
+    const heldWords = new Set(Array.isArray(person.item.quotes_held_back) ? person.item.quotes_held_back : []);
+    person.content.quotes.forEach((quote, index) => {
+      if (heldWords.has(quoteWordsSha256(quote.text))) {
+        problems.push(`${name}: quotes[${index}] was taken down at someone's request and stays off until the owner says it may come back (people.<id>.restage in the inputs file); leave it out of the proposals`);
+      }
+    });
     people.push({ entry, person, shot, shotNote, clips });
   }
   return { ix, people, proposedPeople, problems };
@@ -467,6 +497,9 @@ function gather({ evaluation, snapshot, inputs, proposals, transcripts, headshot
 //   shotNote  why no headshot is staged with them, or null
 //   clips     the proposed clips in the proposals' order (the ones to swap in are left out), each
 //             { order, title, topic_id, clip } with clip as described for a packet
+//   quotes    the quotes in the proposals' order, each { order, format_id, review_version, text,
+//             source_title, content_sha256 }: the version of the clip the words come from (a
+//             proposed clip or one to swap in) and the quote fingerprint the database checks
 export function stagingContent({ evaluation, snapshot, inputs, proposals, transcripts, headshots, batchId } = {}) {
   if (typeof batchId !== 'string' || !BATCH_ID.test(batchId)) throw refuse('stagingContent: not a batch id');
   const gathered = gather({ evaluation, snapshot, inputs, proposals, transcripts, headshots, previews: null, batchId, checkPreviews: false });
@@ -482,6 +515,21 @@ export function stagingContent({ evaluation, snapshot, inputs, proposals, transc
       clips: clips
         .filter(({ entry: proposal }) => proposal.proposed)
         .map(({ entry: proposal, clip }, order) => ({ order, title: proposal.title, topic_id: proposal.topic_id, clip })),
+      quotes: person.content.quotes.map((quote, order) => {
+        // The proposals check has placed every quote in one of their clips, and every clip of
+        // theirs was described above, or there would be problems.
+        const source = clips.find(({ clip }) => clip.item.format_id === quote.format_id);
+        if (!source) throw refuse('stagingContent: a proposed quote has no clip it comes from');
+        const reviewVersion = source.clip.item.review_version;
+        return {
+          order,
+          format_id: quote.format_id,
+          review_version: reviewVersion,
+          text: quote.text,
+          source_title: source.entry.title,
+          content_sha256: quoteFingerprint({ format_id: quote.format_id, review_version: reviewVersion, event_year: EVENT_YEAR, quote_text: quote.text }),
+        };
+      }),
     })),
   };
 }
@@ -569,10 +617,18 @@ export function buildPacket({
 function personModel(ix, entry, person, shot, shotNote, clips) {
   const { item, snap, leader, content } = person;
   const topicOf = (id) => (id === null ? null : { id, name: ix.topics.get(id)?.name ?? 'unknown topic' });
-  const quoteClip = content.lead_quote === null ? null : clips.find(({ clip }) => clip.item.format_id === content.lead_quote.format_id) ?? null;
+  const titleOf = (formatId) => clips.find(({ clip }) => clip.item.format_id === formatId)?.entry.title ?? null;
   const current = item.new_to_site || !leader
     ? null
-    : { name: leader.name, role: leader.role, company: leader.company, lead_quote: leader.hero_quote, bio: leader.bio_summary, slug: leader.slug };
+    : {
+      name: leader.name,
+      role: leader.role,
+      company: leader.company,
+      lead_quote: leader.hero_quote,
+      bio: leader.bio_summary,
+      linkedin_url: leader.linkedin_url ?? null,
+      slug: leader.slug,
+    };
   return {
     item_id: itemIdOf.person(item.participant_id),
     item_kind: 'person',
@@ -588,8 +644,10 @@ function personModel(ix, entry, person, shot, shotNote, clips) {
         name: content.name,
         role: content.role,
         company: content.company,
-        lead_quote: content.lead_quote === null ? null : { ...content.lead_quote, clip_title: quoteClip?.entry.title ?? null },
+        lead_quote: content.lead_quote === null ? null : { ...content.lead_quote, clip_title: titleOf(content.lead_quote.format_id) },
         bio: content.bio,
+        linkedin_url: content.linkedin_url,
+        quotes: content.quotes.map((quote) => ({ ...quote, clip_title: titleOf(quote.format_id) })),
       },
     },
     warnings: warningsOf(item),
@@ -698,6 +756,8 @@ table.profile { border-collapse: collapse; width: 100%; margin: 8px 0; font-size
 table.profile th, table.profile td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--line); }
 table.profile th { width: 120px; color: var(--muted); font-weight: normal; }
 table.profile td.changed { background: #eef4ff; }
+ol.quotes { margin: 4px 0 12px; padding-left: 22px; font-size: 14px; }
+ol.quotes li { margin: 4px 0; }
 .headshot { display: flex; gap: 16px; align-items: flex-start; margin: 8px 0; }
 .headshot img { width: 160px; height: auto; border-radius: 6px; border: 1px solid var(--line); }
 .clip { display: grid; grid-template-columns: 380px 1fr; gap: 18px; padding: 16px 0; border-bottom: 1px solid var(--line); }
@@ -881,11 +941,15 @@ function profileTable(person) {
     ['Name', current?.name, proposed.name],
     ['Role', current?.role, proposed.role],
     ['Company', current?.company, proposed.company],
+    ['LinkedIn', current?.linkedin_url, proposed.linkedin_url],
     ['Lead quote', current?.lead_quote ? `"${current.lead_quote}"` : current?.lead_quote, quoteText(proposed.lead_quote)],
     ['Bio', current?.bio, proposed.bio],
   ];
+  const quotes = proposed.quotes.length === 0
+    ? '<p class="small">No quotes proposed for their page.</p>'
+    : `<p><strong>Quotes for their page (${proposed.quotes.length})</strong>${current ? ' <span class="small">(shown before the ones on their page now)</span>' : ''}</p><ol class="quotes">${proposed.quotes.map((quote) => `<li>${escapeHtml(quoteText(quote))}</li>`).join('')}</ol>`;
   if (!current) {
-    return `<table class="profile"><tbody>${rows.map(([field, , next]) => `<tr><th>${field}</th><td>${next === null || next === undefined ? '<span class="small">None</span>' : escapeHtml(next)}</td></tr>`).join('')}</tbody></table>`;
+    return `<table class="profile"><tbody>${rows.map(([field, , next]) => `<tr><th>${field}</th><td>${next === null || next === undefined ? '<span class="small">None</span>' : escapeHtml(next)}</td></tr>`).join('')}</tbody></table>${quotes}`;
   }
   const cell = (now, next) => {
     if (next === null || next === undefined) return `<td><span class="small">No change</span></td>`;
@@ -894,7 +958,7 @@ function profileTable(person) {
   };
   return `<table class="profile"><thead><tr><th></th><th>On the site now</th><th>Proposed</th></tr></thead><tbody>${rows
     .map(([field, now, next]) => `<tr><th>${field}</th><td>${now === null || now === undefined ? '<span class="small">None</span>' : escapeHtml(now)}</td>${cell(now, next)}</tr>`)
-    .join('')}</tbody></table>`;
+    .join('')}</tbody></table>${quotes}`;
 }
 
 function clipCard(clip, counter) {
@@ -1087,7 +1151,11 @@ export function parseChoices(value, packet) {
 function changesBetween(kind, was, now) {
   const fields = {
     clip: [['title', 'the title'], ['topic_id', 'the topic'], ['review_version', 'the version'], ['transcript_sha256', 'the transcript'], ['kind', 'solo or group'], ['duration_ms', 'the length']],
-    person: [['name', 'the name'], ['role', 'the role'], ['company', 'the company'], ['lead_quote', 'the lead quote'], ['bio', 'the bio'], ['publish_under', 'the profile they publish under'], ['new_to_site', 'whether they are new to the site']],
+    person: [
+      ['name', 'the name'], ['role', 'the role'], ['company', 'the company'], ['lead_quote', 'the lead quote'], ['bio', 'the bio'],
+      ['linkedin_url', 'the LinkedIn address'], ['quotes', 'the quotes'], ['publish_under', 'the profile they publish under'],
+      ['new_to_site', 'whether they are new to the site'],
+    ],
     headshot: [['deliverable_id', 'the chosen file'], ['use_retouched', 'original or retouched'], ['file', 'the stored file'], ['image_sha256', 'the image itself']],
   }[kind];
   const changed = fields.filter(([key]) => stableJson(was?.[key] ?? null) !== stableJson(now?.[key] ?? null)).map(([, words]) => words);
@@ -1111,6 +1179,8 @@ function factsOf(packet, itemId) {
           company: p.company,
           lead_quote: p.lead_quote === null ? null : { format_id: p.lead_quote.format_id, text: p.lead_quote.text },
           bio: p.bio,
+          linkedin_url: p.linkedin_url,
+          quotes: p.quotes.map((quote) => ({ format_id: quote.format_id, text: quote.text })),
         },
       };
     }
@@ -1208,6 +1278,8 @@ export function decisionsFromChoices({ packet, choices, current, approvedBy, now
       if (approvedClips.length > PROPOSED_MAX) report.warnings.push(`${person.leader_name}: ${approvedClips.length} clips are approved, more than the ${PROPOSED_MAX} proposed at most.`);
       const quote = person.profile.proposed.lead_quote;
       if (quote && decisionOf(itemIdOf.clip(quote.format_id)) !== 'approve') report.warnings.push(`${person.leader_name}: the lead quote comes from a clip that is not approved.`);
+      const secret = person.profile.proposed.quotes.filter((entry) => decisionOf(itemIdOf.clip(entry.format_id)) === 'confidential').length;
+      if (secret > 0) report.warnings.push(`${person.leader_name}: ${secret === 1 ? 'a quote comes' : `${secret} quotes come`} from a clip marked confidential.`);
       if (person.new_to_site && person.headshot && decisionOf(person.headshot.item_id) !== 'approve') report.warnings.push(`${person.leader_name}: someone new to the site needs an approved headshot, and theirs is not approved.`);
     } else if (approvedClips.length > 0) {
       report.warnings.push(`${person.leader_name}: ${approvedClips.length === 1 ? 'a clip is' : `${approvedClips.length} clips are`} approved, and the profile is not. Nothing of theirs publishes until it is.`);

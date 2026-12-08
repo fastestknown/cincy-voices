@@ -266,7 +266,7 @@ test('holds are read in five forms, and anything else is refused', () => {
 test('a go-live yes covers everything staged, rebuilt from what each item recorded, and publishes in one block', () => {
   const world = staged();
   const plan = buildGoLive(goLiveArgs(world));
-  assert.deepEqual(plan.expected, { profiles: 1, headshots: 1, clips: 5 });
+  assert.deepEqual(plan.expected, { profiles: 1, headshots: 1, clips: 5, quotes: 0 });
   assert.deepEqual(plan.items.map((item) => item.item_kind), ['profile', 'headshot', 'clip', 'clip', 'clip', 'clip', 'clip']);
   assert.deepEqual(plan.held, []);
   assert.deepEqual(plan.stays, []);
@@ -289,7 +289,7 @@ test('a held item is withdrawn in the same block, and holding someone new\'s hea
   const rg = itemFor(world.plan, RG, RETURNING);
   const plan = buildGoLive(goLiveArgs(world, { holds: [`clip:${RG}`] }));
   assert.deepEqual(plan.held.map((item) => [item.id, item.mux_playback_id, item.title]), [[rg.id, playbacksOf(world.plan)[rg.id], 'Three people, one price']]);
-  assert.deepEqual(plan.expected, { profiles: 1, headshots: 1, clips: 4 });
+  assert.deepEqual(plan.expected, { profiles: 1, headshots: 1, clips: 4, quotes: 0 });
   const dry = goLiveSql(plan, { dryRun: true });
   assert.equal(dry.proof, `${NONCE}:7`);
   assert.match(dry.sql, new RegExp(`withdrawn_reason = E'${HOLD_REASON}'`));
@@ -450,7 +450,7 @@ test('a headshot takedown leaves someone new public with no headshot, and there 
   assert.equal(takedownSql(plan, { dryRun: true }).proof, `${NONCE}:2`);
 
   assert.throws(() => takedown(world, { clip: 'not-live-16x9' }), /nothing of that is live or staged/);
-  assert.throws(() => takedown(world, { person: GUEST, clip: RG }), /one person, one clip or one headshot/);
+  assert.throws(() => takedown(world, { person: GUEST, clip: RG }), /one person, one clip, one headshot or one quote/);
   assert.throws(() => takedown(world, { person: 'Gus' }), /not a participant id/);
   assert.throws(() => takedown(world, { person: GUEST }, { now: '2026-12-01T12:50:00Z' }), /20 minutes old/);
 });

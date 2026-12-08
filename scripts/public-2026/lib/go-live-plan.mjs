@@ -16,6 +16,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { CLOCK_SKEW_ALLOWED_MS, DECISIONS_SCHEMA_VERSION, WARNINGS, evaluate, validateDecisions } from './eligibility.mjs';
 import { isUuid } from './inputs.mjs';
+import { quoteWordsSha256 } from './proposals.mjs';
 import {
   doBlock,
   dryRunProof,
@@ -33,7 +34,7 @@ import { LEADER_VALUE_SQL, PLAN_SCHEMA_VERSION, leaderValue, leftOutside, requir
 
 export const GO_LIVE_PLAN_KIND = 'cv-public-2026-go-live-plan';
 export const HOLD_REASON = 'held at the go-live';
-const KIND_ORDER = { profile: 1, headshot: 2, clip: 3 };
+const KIND_ORDER = { profile: 1, headshot: 2, clip: 3, quote: 4 };
 const NONCE = /^[0-9a-f]{32}$/;
 // Stands in for a go-live that does not exist yet, in the brief.
 const BRIEF_GO_LIVE_ID = '00000000-0000-4000-8000-000000000000';
@@ -69,7 +70,7 @@ export const stagedNow = (snapshot) => snapshot.public_state.staged.filter((row)
 //   profile:<participant id>   their profile only
 //   headshot:<participant id>  their headshot only
 //   clip:<format id>           one clip
-//   <staged item id>           one staged item
+//   <staged item id>           one staged item, such as one quote
 export function parseHold(text) {
   if (typeof text !== 'string' || text.trim() === '') throw refuse('a hold names something');
   const value = text.trim();
@@ -149,6 +150,26 @@ function headshotProblems(row, item) {
   return why;
 }
 
+// A quote goes live on its own (decision 39), whether or not the clip it comes from does: it may
+// come from a clip that was never staged. It stays staged when that clip has a newer version now,
+// is listed as confidential, or its words were taken down at someone's request since.
+function quoteProblems(row, source, person, liveWords) {
+  const why = [];
+  if (!source) why.push('the clip it comes from is not in this snapshot');
+  else {
+    if (source.review_version !== row.review_version) why.push('the clip it comes from has a newer version now; stage the quote again');
+    if (source.reasons.includes('client_confidential')) why.push('the clip it comes from is listed as confidential');
+  }
+  if (typeof row.quote_text !== 'string') why.push('its words are not in this snapshot');
+  else {
+    const words = quoteWordsSha256(row.quote_text);
+    if ((person?.quotes_held_back ?? []).includes(words)) why.push('these words were taken down at someone\'s request, and the owner has not said they may come back');
+    if (liveWords.has(`${row.leader_id}|${words}`)) why.push('the same words are live on their page; take that quote down first (G9)');
+  }
+  if (row.fingerprint_ok !== true) why.push('its staged record does not match its own fingerprint');
+  return why;
+}
+
 function profileProblems(row, personDecision, leader) {
   const why = [];
   if (!personDecision || !isDeepStrictEqual(row.evidence?.seen, personDecision.seen)) {
@@ -187,6 +208,12 @@ export function sortStaged({ snapshot, inputs, now, approvedAt, approvedBy, goLi
   const shots = new Map(evaluation.headshots.filter((item) => item.chosen).map((item) => [item.participant_id, item]));
   const leaders = new Map(snapshot.site.leaders.map((leader) => [leader.id, leader]));
   const approvedMs = Date.parse(approvedAt);
+  const stagedWords = new Map(snapshot.public_state.staged
+    .filter((row) => row.item_kind === 'quote' && typeof row.quote_text === 'string')
+    .map((row) => [row.id, quoteWordsSha256(row.quote_text)]));
+  const liveWords = new Set(snapshot.public_state.ledger
+    .filter((row) => row.item_kind === 'quote' && row.takedown_at === null && !row.is_drill && stagedWords.has(row.staged_item_id))
+    .map((row) => `${row.leader_id}|${stagedWords.get(row.staged_item_id)}`));
 
   const verdicts = candidates.map((row) => {
     const why = [];
@@ -199,7 +226,9 @@ export function sortStaged({ snapshot, inputs, now, approvedAt, approvedBy, goLi
     }
     if (row.item_kind === 'clip') why.push(...clipProblems(row, clips.get(row.format_id)));
     else if (row.item_kind === 'headshot') why.push(...headshotProblems(row, shots.get(row.participant_id)));
-    else why.push(...profileProblems(row, decisions.people[row.participant_id], leaders.get(row.leader_id)));
+    else if (row.item_kind === 'quote') why.push(...quoteProblems(row, clips.get(row.format_id), person, liveWords));
+    else if (row.item_kind === 'profile') why.push(...profileProblems(row, decisions.people[row.participant_id], leaders.get(row.leader_id)));
+    else why.push(`a ${row.item_kind} is not something these tools publish`);
     return { row, why };
   });
 
@@ -273,8 +302,19 @@ function itemLine(row, leader) {
     return `Profile: ${changed.length > 0 ? changed.map((key) => PROFILE_WORDS[key] ?? key).join(', ') : 'no change from the site'}`;
   }
   if (row.item_kind === 'headshot') return 'Headshot';
+  if (row.item_kind === 'quote') {
+    const source = typeof row.evidence?.source_title === 'string' ? ` (from "${row.evidence.source_title}")` : '';
+    return `Quote ${row.display_order + 1}: "${row.quote_text}"${source}`;
+  }
   return `Clip "${row.title}" (${row.kind}, ${duration(row.duration_ms)})`;
 }
+
+// How the brief names an item for a hold.
+const holdTag = (row) => {
+  if (row.item_kind === 'clip') return `clip:${row.format_id}`;
+  if (row.item_kind === 'quote') return row.id;
+  return `${row.item_kind}:${row.participant_id}`;
+};
 
 // The text the go-live question is asked with: everything staged, grouped by person, with what
 // is worth knowing, and what would stay staged and why. It names people, so it is written to the
@@ -305,7 +345,7 @@ export function goLiveBrief({ snapshot, inputs, now } = {}) {
     lines.push(`### ${nameOf(participantId)} (${newcomer ? 'new to the site' : 'already on the site'}) [person:${participantId}]`);
     const notes = [...worthKnowing(person)];
     for (const row of rows) {
-      lines.push(`- ${itemLine(row, leader)} [${row.item_kind === 'clip' ? `clip:${row.format_id}` : `${row.item_kind}:${participantId}`}]`);
+      lines.push(`- ${itemLine(row, leader)} [${holdTag(row)}]`);
       if (row.item_kind === 'clip') notes.push(...worthKnowing(clips.get(row.format_id)).map((note) => `"${row.title}": ${note}`));
       if (row.item_kind === 'headshot') notes.push(...worthKnowing(shots.get(participantId)).map((note) => `Headshot: ${note}`));
     }
@@ -320,7 +360,8 @@ export function goLiveBrief({ snapshot, inputs, now } = {}) {
   if (stays.length === 0) lines.push('Nothing.');
   lines.push('', '## Holding something back', '');
   lines.push('A hold is passed as person:<participant id>, profile:<participant id>, headshot:<participant id>,');
-  lines.push('clip:<format id>, or a staged item id. A held item is withdrawn in the same step as the go-live.');
+  lines.push('clip:<format id>, or a staged item id (each quote is held by its own). A held item is withdrawn');
+  lines.push('in the same step as the go-live. Holding a clip does not hold the quotes taken from it.');
   return { text: `${lines.join('\n')}\n`, goes: goes.length, stays: stays.length };
 }
 
@@ -373,10 +414,12 @@ export function buildGoLive({
     published_by: publishedBy,
     snapshot: { sha256: snapshotSha256, captured_at: snapshot.captured_at },
     items,
-    held: [...held].sort(order).map((row) => ({ ...leftOutside(row), title: row.title ?? null })),
-    stays: stays.map(({ row, why }) => ({ id: row.id, item_kind: row.item_kind, participant_id: row.participant_id, title: row.title ?? null, why })),
+    held: [...held].sort(order).map((row) => ({ ...leftOutside(row), title: row.title ?? null, quote_text: row.quote_text ?? null })),
+    stays: stays.map(({ row, why }) => ({
+      id: row.id, item_kind: row.item_kind, participant_id: row.participant_id, title: row.title ?? null, quote_text: row.quote_text ?? null, why,
+    })),
     names: Object.fromEntries([...involved].sort().map((id) => [id, names[id] ?? null])),
-    expected: { profiles: count('profile'), headshots: count('headshot'), clips: count('clip') },
+    expected: { profiles: count('profile'), headshots: count('headshot'), clips: count('clip'), quotes: count('quote') },
   };
 }
 
@@ -430,7 +473,7 @@ export function goLiveSql(plan, { dryRun = false } = {}) {
     RAISE EXCEPTION 'cv-go-live: the database published %, the plan lists %', v_result, ${sqlJsonb(expected)};
   END IF;
   v_total := v_total + (v_result ->> 'profiles')::integer + (v_result ->> 'headshots')::integer
-                     + (v_result ->> 'clips')::integer;`);
+                     + (v_result ->> 'clips')::integer + (v_result ->> 'quotes')::integer;`);
   if (dryRun) body.push(dryRunRaise(plan.nonce, 'v_total'));
   const block = doBlock({ declare: ['v_rows integer;', 'v_total integer := 0;', 'v_result jsonb;', 'v_moved text;'], body: body.join('\n') });
   if (dryRun) return { sql: `${block}\n`, proof: dryRunProof(plan.nonce, plan.items.length + heldIds.length) };
@@ -445,6 +488,11 @@ export function goLiveSql(plan, { dryRun = false } = {}) {
                          WHERE (pg_catalog.to_jsonb(l) -> v.key) IS DISTINCT FROM v.value)
                       THEN 'applied' ELSE 'differs' END
                  WHEN s.item_kind = 'headshot' THEN CASE WHEN l.headshot_path IS NOT DISTINCT FROM s.headshot_path
+                        AND EXISTS (SELECT 1 FROM public.cincy_voices_publication_ledger p
+                                     WHERE p.staged_item_id = s.id AND p.takedown_at IS NULL)
+                      THEN 'live' ELSE 'missing' END
+                 WHEN s.item_kind = 'quote' THEN CASE WHEN EXISTS (
+                        SELECT 1 FROM public.cincy_voices_public_quotes q WHERE q.id = s.public_quote_id)
                         AND EXISTS (SELECT 1 FROM public.cincy_voices_publication_ledger p
                                      WHERE p.staged_item_id = s.id AND p.takedown_at IS NULL)
                       THEN 'live' ELSE 'missing' END

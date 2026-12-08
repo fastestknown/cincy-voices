@@ -10,7 +10,11 @@
 //         "clips": [ { "format_id": "<text>", "title": "<text>", "topic_id": "<uuid, or null>" } ],
 //         "alternates": [ { "format_id": "<text>", "title": "<text>", "topic_id": "<uuid, or null>" } ],
 //         "lead_quote": { "format_id": "<text>", "text": "<text>" } or null,
-//         "bio": "<text>" or null
+//         "quotes": [ { "format_id": "<text>", "text": "<text>" } ],
+//         "bio": "<text>" or null,
+//         "role": "<text>" or null,
+//         "company": "<text>" or null,
+//         "linkedin_url": "<text>"
 //       }
 //     }
 //   }
@@ -26,9 +30,19 @@
 //   - lead_quote: null (nothing new is proposed: a returning leader keeps the one they have; the
 //     packet refuses null for someone new to the site), or from one of that person's proposed
 //     clips, 4 or more words, at most 280 characters,
-//     and word for word in that clip's transcript. Only curly quotes, runs of spaces and the ends
-//     are ignored when comparing. Case and punctuation must match, and the quote must start and end
-//     on a whole word. An apostrophe inside a word (don't) does not end the word.
+//     and word for word in that clip's transcript. Only curly quotes, runs of spaces, the ends and
+//     capital letters are ignored when comparing (captions capitalize unevenly, and a quote that
+//     starts mid-sentence starts with a capital). Punctuation must match, and the quote must start
+//     and end on a whole word. An apostrophe inside a word (don't) does not end the word.
+//   - quotes: optional. The quotes shown on the person's page, in order, at most 8. Each comes
+//     from one of that person's proposed clips or alternates and passes the lead quote's checks,
+//     with nothing around it, no line break and no em or en dash. The same words appear once
+//     (the lead quote may be among them). Each one goes live and comes down on its own.
+//   - role, company: optional. When given they stand in for the confirmed ones in the inputs file:
+//     text of 1 to 120 characters with nothing around it, no line break and no em or en dash, or
+//     null for none. For someone returning, null keeps what their profile has.
+//   - linkedin_url: optional. https://www.linkedin.com/in/<handle>, as the site's other profiles
+//     have it.
 //   - bio: null, or 1 to 400 characters with no em or en dash. It may draw only on that person's
 //     proposed transcripts and their role and company: every number, and every capitalized word
 //     that is not the first word of a sentence, must appear there (the word "I" always may).
@@ -52,7 +66,13 @@ const CLIPS_MAX = 6;
 const TITLE_MAX = 90;
 const QUOTE_MIN_WORDS = 4;
 const QUOTE_MAX = 280;
+// The most quotes one person's page shows (the site's PROFILE_QUOTE_LIMIT, lib/clips.ts).
+export const QUOTES_MAX = 8;
 const BIO_MAX = 400;
+const PROFILE_TEXT_MAX = 120;
+const LINKEDIN_URL = /^https:\/\/www\.linkedin\.com\/in\/[A-Za-z0-9_-]{3,100}$/;
+// The keys a person may have beyond clips, lead_quote and bio.
+const OPTIONAL_PERSON_KEYS = ['alternates', 'quotes', 'role', 'company', 'linkedin_url'];
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const DASH = /[\u{2013}\u{2014}]/u;
@@ -179,23 +199,36 @@ function checkClips(clips, path, personId, state, errors) {
 }
 
 // Checks a person's alternates: the same checks as a proposed clip, and any number of them.
+// Returns the format ids that were given.
 function checkAlternates(alternates, path, personId, state, errors) {
   if (!Array.isArray(alternates)) {
     errors.push(`${path}: not a list`);
-    return;
+    return [];
   }
-  alternates.forEach((clip, index) => checkClip(clip, `${path}[${index}]`, personId, state, errors));
+  const given = [];
+  alternates.forEach((clip, index) => {
+    const formatId = checkClip(clip, `${path}[${index}]`, personId, state, errors);
+    if (formatId !== null) given.push(formatId);
+  });
+  return given;
 }
 
 // ---- the lead quote -------------------------------------------------------------------------
 
-// Curly quotes become straight ones, runs of whitespace become one space, and the ends are
-// trimmed. This is the only change made to either side before a quote is looked for.
-const comparable = text => text
+// Curly quotes become straight ones, runs of whitespace become one space, the ends are trimmed
+// and capitals become small letters. These are the only changes made to either side before a
+// quote is looked for.
+export const comparableQuote = text => text
   .replace(/[\u{2018}\u{2019}]/gu, "'")
   .replace(/[\u{201C}\u{201D}]/gu, '"')
   .replace(/\s+/g, ' ')
-  .trim();
+  .trim()
+  .toLowerCase();
+const comparable = comparableQuote;
+
+// The words of a quote as one hash, the same however they are capitalized or spaced. The tools
+// use it to tell the same words apart from new ones: proposed, staged, live or taken down.
+export const quoteWordsSha256 = text => createHash('sha256').update(comparable(text), 'utf8').digest('hex');
 
 const escapeForPattern = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -228,22 +261,69 @@ function checkQuoteText(text, transcript, path, errors) {
   }
 }
 
-function checkLeadQuote(quote, path, proposed, state, errors) {
+// `sources` are the format ids the quote may come from; `sourceWords` says what they are.
+function checkQuote(quote, path, sources, sourceWords, state, errors) {
   if (!checkKeys(quote, ['format_id', 'text'], path, errors)) return;
   let transcript = null;
   if (has(quote, 'format_id')) {
     if (typeof quote.format_id !== 'string') errors.push(`${child(path, 'format_id')}: not text`);
-    else if (!proposed.includes(quote.format_id)) errors.push(`${child(path, 'format_id')}: not one of this person's proposed clips`);
+    else if (!sources.includes(quote.format_id)) errors.push(`${child(path, 'format_id')}: not one of this person's ${sourceWords}`);
     else transcript = own(state.context.transcripts, quote.format_id);
   }
   if (has(quote, 'text')) checkQuoteText(quote.text, transcript, child(path, 'text'), errors);
 }
 
+const checkLeadQuote = (quote, path, proposed, state, errors) => checkQuote(quote, path, proposed, 'proposed clips', state, errors);
+
+// The quotes on the person's page. Each is shown as written, so it also has to be stored as
+// written: nothing around it, on one line, and without the dashes the site never uses.
+function checkQuotes(quotes, path, sources, state, errors) {
+  if (!Array.isArray(quotes)) {
+    errors.push(`${path}: not a list`);
+    return;
+  }
+  if (quotes.length > QUOTES_MAX) errors.push(`${path}: at most ${QUOTES_MAX} quotes`);
+  const seen = new Map();
+  quotes.forEach((quote, index) => {
+    const at = `${path}[${index}]`;
+    checkQuote(quote, at, sources, 'proposed clips or alternates', state, errors);
+    if (!isObject(quote) || typeof quote.text !== 'string' || quote.text.trim() === '') return;
+    const where = child(at, 'text');
+    if (quote.text !== quote.text.trim()) errors.push(`${where}: has leading or trailing whitespace`);
+    if (LINE_BREAK.test(quote.text)) errors.push(`${where}: has a line break`);
+    if (DASH.test(quote.text)) errors.push(`${where}: has an em or en dash`);
+    const words = comparable(quote.text);
+    if (seen.has(words)) errors.push(`${where}: the same words as ${seen.get(words)}`);
+    else seen.set(words, where);
+  });
+}
+
+// ---- what stands in for the confirmed profile ----------------------------------------------
+
+function checkProfileText(value, path, errors) {
+  if (value === null) return;
+  if (typeof value !== 'string') {
+    errors.push(`${path}: not text or null`);
+    return;
+  }
+  if (value.trim() === '') errors.push(`${path}: empty`);
+  else if (value !== value.trim()) errors.push(`${path}: has leading or trailing whitespace`);
+  else if (countChars(value) > PROFILE_TEXT_MAX) errors.push(`${path}: too long`);
+  else if (LINE_BREAK.test(value)) errors.push(`${path}: has a line break`);
+  else if (DASH.test(value)) errors.push(`${path}: has an em or en dash`);
+}
+
+function checkLinkedinUrl(value, path, errors) {
+  if (typeof value !== 'string') errors.push(`${path}: not text`);
+  else if (!LINKEDIN_URL.test(value)) errors.push(`${path}: not a LinkedIn profile address of the form https://www.linkedin.com/in/<name>`);
+}
+
 // ---- the bio --------------------------------------------------------------------------------
 
 // Everything a person's bio may draw on: the transcripts of the clips proposed for them, and
-// their role and company.
-function bioSource(personId, proposed, context) {
+// their role and company: the proposed ones where the file gives them, else the confirmed ones
+// in the inputs file.
+function bioSource(personId, proposed, context, person) {
   const parts = [];
   for (const formatId of new Set(proposed)) {
     const transcript = own(context.transcripts, formatId);
@@ -251,7 +331,8 @@ function bioSource(personId, proposed, context) {
   }
   const profile = own(context.profiles, personId);
   for (const field of ['role', 'company']) {
-    if (isObject(profile) && hasText(profile[field])) parts.push(profile[field]);
+    const value = has(person, field) ? person[field] : (isObject(profile) ? profile[field] : null);
+    if (hasText(value)) parts.push(value);
   }
   return parts.join('\n');
 }
@@ -312,13 +393,18 @@ function checkBio(bio, path, source, errors) {
 
 function checkPerson(person, id, path, state, errors) {
   if (!isUuid(id)) errors.push(`${path}: participant id is not a uuid`);
-  if (!checkKeys(person, ['clips', 'lead_quote', 'bio'], path, errors, ['alternates'])) return;
+  if (!checkKeys(person, ['clips', 'lead_quote', 'bio'], path, errors, OPTIONAL_PERSON_KEYS)) return;
   const proposed = has(person, 'clips') ? checkClips(person.clips, child(path, 'clips'), id, state, errors) : [];
-  if (has(person, 'alternates')) checkAlternates(person.alternates, child(path, 'alternates'), id, state, errors);
+  const alternates = has(person, 'alternates') ? checkAlternates(person.alternates, child(path, 'alternates'), id, state, errors) : [];
   if (has(person, 'lead_quote') && person.lead_quote !== null) {
     checkLeadQuote(person.lead_quote, child(path, 'lead_quote'), proposed, state, errors);
   }
-  if (has(person, 'bio')) checkBio(person.bio, child(path, 'bio'), bioSource(id, proposed, state.context), errors);
+  if (has(person, 'quotes')) checkQuotes(person.quotes, child(path, 'quotes'), [...proposed, ...alternates], state, errors);
+  for (const field of ['role', 'company']) {
+    if (has(person, field)) checkProfileText(person[field], child(path, field), errors);
+  }
+  if (has(person, 'linkedin_url')) checkLinkedinUrl(person.linkedin_url, child(path, 'linkedin_url'), errors);
+  if (has(person, 'bio')) checkBio(person.bio, child(path, 'bio'), bioSource(id, proposed, state.context, person), errors);
 }
 
 function checkFile(value, context, errors) {

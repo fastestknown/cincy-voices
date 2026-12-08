@@ -16,6 +16,7 @@
 //   checking <host>
 //   leaders: <n> rows with new columns
 //   public clips: readable, <n> rows
+//   public quotes: readable, <n> rows
 //   private tables: denied
 //   hidden column: denied
 //   portal tables: denied
@@ -24,7 +25,7 @@
 //
 // What this cannot see: writes, the signed-in role, and whether an empty answer hides an open
 // table. The privilege query run with the migration (see the plan's G2 steps) covers those.
-import { PUBLIC_CLIP_COLUMNS } from '../../lib/clips.ts';
+import { PUBLIC_CLIP_COLUMNS, PUBLIC_QUOTE_COLUMNS } from '../../lib/clips.ts';
 
 const HEADSHOT_BUCKET = 'cincy-voices-public-headshots';
 
@@ -111,6 +112,12 @@ else if (expectClips !== null && clips.rows.length !== expectClips) {
   fail(`public clips: expected ${expectClips} rows, the public key reads ${clips.rows.length}`);
 } else console.log(`public clips: readable, ${clips.rows.length} rows`);
 
+// 2b. Public quotes: readable through their named column list. No count is expected: a quote
+// shows only under a public leader, the same rule as a clip.
+const quotes = await read('cincy_voices_public_quotes', PUBLIC_QUOTE_COLUMNS);
+if (!quotes.rows) fail(`public quotes: not readable (${describe(quotes)})`);
+else console.log(`public quotes: readable, ${quotes.rows.length} rows`);
+
 // 3. The ledger, the staged items, the go-live records and the preview secret's record are
 // closed. An empty 200 would mean the key may ask, which is too much.
 const PRIVATE_TABLES = [
@@ -135,6 +142,8 @@ const hidden = [
   ['cincy_voices_leaders', '*'],
   ['cincy_voices_public_clips', 'ledger_id'],
   ['cincy_voices_public_clips', '*'],
+  ['cincy_voices_public_quotes', 'ledger_id'],
+  ['cincy_voices_public_quotes', '*'],
 ];
 let hiddenOk = true;
 for (const [table, select] of hidden) {

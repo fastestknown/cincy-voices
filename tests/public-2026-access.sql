@@ -268,7 +268,7 @@ CREATE FUNCTION t.ledger_insert_sql(p jsonb) RETURNS text LANGUAGE sql IMMUTABLE
 $$;
 
 -- A staged item through the real path, as the calling role. A clip by default; p overrides
--- single fields. A clip's fingerprint is worked out from its content unless p gives one.
+-- single fields. A clip's or quote's fingerprint is worked out from its content unless p gives one.
 CREATE FUNCTION t.stage_sql(p jsonb) RETURNS text LANGUAGE plpgsql VOLATILE AS $$
 DECLARE
   r jsonb := jsonb_build_object(
@@ -284,6 +284,10 @@ BEGIN
       'public_clip_id', gen_random_uuid(), 'display_order', 0)
     WHEN 'headshot' THEN jsonb_build_object(
       'headshot_path', gen_random_uuid() || '.jpg', 'content_sha256', repeat('ef', 32))
+    WHEN 'quote' THEN jsonb_build_object(
+      'format_id', 'fmt-' || gen_random_uuid(), 'review_version', 'v1', 'event_year', 2026,
+      'quote_text', 'A synthetic quote, word for word.', 'public_quote_id', gen_random_uuid(),
+      'display_order', 0)
     ELSE jsonb_build_object(
       'leader_values', '{"role": "Synthetic role"}'::jsonb, 'content_sha256', repeat('0', 64))
   END || p;
@@ -292,26 +296,30 @@ BEGIN
       r ->> 'format_id', r ->> 'review_version', (r ->> 'event_year')::integer, r ->> 'kind',
       r ->> 'title', r ->> 'transcript', (r ->> 'duration_ms')::integer, (r ->> 'topic_id')::uuid));
   END IF;
+  IF r ->> 'item_kind' = 'quote' AND NOT p ? 'content_sha256' THEN
+    r := r || jsonb_build_object('content_sha256', public.cincy_voices_public_quote_fingerprint(
+      r ->> 'format_id', r ->> 'review_version', (r ->> 'event_year')::integer, r ->> 'quote_text'));
+  END IF;
   RETURN format($f$
     INSERT INTO public.cincy_voices_staged_items
       (id, item_kind, is_drill, leader_id, participant_id, on_camera_participant_ids, staging_run_id,
        format_id, review_version, mux_asset_id, mux_playback_id, public_clip_id, event_year, kind,
        title, transcript, duration_ms, topic_id, display_order, headshot_path, source_deliverable_id,
-       leader_values, content_sha256, staged_by, staged_at, status, status_at, withdrawn_reason,
-       withdrawn_by)
+       leader_values, quote_text, public_quote_id, content_sha256, staged_by, staged_at, status,
+       status_at, withdrawn_reason, withdrawn_by)
     SELECT id, item_kind, is_drill, leader_id, participant_id, on_camera_participant_ids, staging_run_id,
            format_id, review_version, mux_asset_id, mux_playback_id, public_clip_id, event_year, kind,
            title, transcript, duration_ms, topic_id, display_order, headshot_path, source_deliverable_id,
-           leader_values, content_sha256, staged_by, coalesce(staged_at, now()), coalesce(status, 'staged'),
-           coalesce(status_at, now()), withdrawn_reason, withdrawn_by
+           leader_values, quote_text, public_quote_id, content_sha256, staged_by, coalesce(staged_at, now()),
+           coalesce(status, 'staged'), coalesce(status_at, now()), withdrawn_reason, withdrawn_by
       FROM jsonb_to_record(%L::jsonb) AS x(
         id uuid, item_kind text, is_drill boolean, leader_id uuid, participant_id uuid,
         on_camera_participant_ids uuid[], staging_run_id text, format_id text, review_version text,
         mux_asset_id text, mux_playback_id text, public_clip_id uuid, event_year smallint, kind text,
         title text, transcript text, duration_ms integer, topic_id uuid, display_order integer,
-        headshot_path text, source_deliverable_id uuid, leader_values jsonb, content_sha256 text,
-        staged_by text, staged_at timestamptz, status text, status_at timestamptz,
-        withdrawn_reason text, withdrawn_by text)$f$, r::text);
+        headshot_path text, source_deliverable_id uuid, leader_values jsonb, quote_text text,
+        public_quote_id uuid, content_sha256 text, staged_by text, staged_at timestamptz, status text,
+        status_at timestamptz, withdrawn_reason text, withdrawn_by text)$f$, r::text);
 END $$;
 
 -- A go-live record for the given staged items, each with the fingerprint it carries. p
@@ -341,20 +349,22 @@ RETURNS text LANGUAGE sql VOLATILE AS $$
   SELECT format($f$
     INSERT INTO public.cincy_voices_publication_ledger
       (item_kind, is_drill, leader_id, participant_id, on_camera_participant_ids, format_id,
-       review_version, mux_asset_id, mux_playback_id, public_clip_id, headshot_path,
+       review_version, mux_asset_id, mux_playback_id, public_clip_id, public_quote_id, headshot_path,
        source_deliverable_id, content_sha256, permission_basis, packet_id, approved_by, approved_at,
        go_live_id, staged_item_id, published_by)
     SELECT * FROM jsonb_to_record(%L::jsonb) AS x(
       item_kind text, is_drill boolean, leader_id uuid, participant_id uuid,
       on_camera_participant_ids uuid[], format_id text, review_version text, mux_asset_id text,
-      mux_playback_id text, public_clip_id uuid, headshot_path text, source_deliverable_id uuid,
-      content_sha256 text, permission_basis text, packet_id text, approved_by text,
-      approved_at timestamptz, go_live_id uuid, staged_item_id uuid, published_by text)$f$,
+      mux_playback_id text, public_clip_id uuid, public_quote_id uuid, headshot_path text,
+      source_deliverable_id uuid, content_sha256 text, permission_basis text, packet_id text,
+      approved_by text, approved_at timestamptz, go_live_id uuid, staged_item_id uuid,
+      published_by text)$f$,
     (jsonb_build_object(
        'item_kind', s.item_kind, 'is_drill', s.is_drill, 'leader_id', s.leader_id,
        'participant_id', s.participant_id, 'on_camera_participant_ids', to_jsonb(s.on_camera_participant_ids),
        'format_id', s.format_id, 'review_version', s.review_version, 'mux_asset_id', s.mux_asset_id,
        'mux_playback_id', s.mux_playback_id, 'public_clip_id', s.public_clip_id,
+       'public_quote_id', s.public_quote_id,
        'headshot_path', s.headshot_path, 'source_deliverable_id', s.source_deliverable_id,
        'content_sha256', s.content_sha256,
        'permission_basis', CASE WHEN s.is_drill THEN 'drill' ELSE 'owner_approval' END,
@@ -715,6 +725,7 @@ DECLARE
   fn   text;
   ledger regclass := 'public.cincy_voices_publication_ledger';
   clips  regclass := 'public.cincy_voices_public_clips';
+  quotes regclass := 'public.cincy_voices_public_quotes';
   staged regclass := 'public.cincy_voices_staged_items';
   golive regclass := 'public.cincy_voices_go_lives';
   access regclass := 'public.cincy_voices_preview_access';
@@ -727,7 +738,7 @@ BEGIN
 
   -- No public-facing role holds any right beyond the named clip columns and the preview call.
   FOREACH r IN ARRAY ARRAY['anon', 'authenticated', 'authenticator'] LOOP
-    FOREACH tbl IN ARRAY ARRAY[ledger::text, clips::text, staged::text, golive::text, access::text] LOOP
+    FOREACH tbl IN ARRAY ARRAY[ledger::text, clips::text, quotes::text, staged::text, golive::text, access::text] LOOP
       FOREACH priv IN ARRAY ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'MAINTAIN'] LOOP
         IF has_table_privilege(r, tbl, priv) THEN
           RAISE EXCEPTION 'FAIL % holds % on %', r, priv, tbl;
@@ -746,7 +757,7 @@ BEGIN
         RAISE EXCEPTION 'FAIL % can read a column of %', r, tbl;
       END IF;
     END LOOP;
-    IF has_column_privilege(r, clips, 'ledger_id', 'SELECT') THEN
+    IF has_column_privilege(r, clips, 'ledger_id', 'SELECT') OR has_column_privilege(r, quotes, 'ledger_id', 'SELECT') THEN
       RAISE EXCEPTION 'FAIL % can read ledger_id', r;
     END IF;
     IF has_column_privilege(r, 'public.cincy_voices_leaders', 'headshot_path', 'UPDATE')
@@ -755,10 +766,12 @@ BEGIN
     END IF;
     FOREACH fn IN ARRAY ARRAY[
       'public.cincy_voices_publication_ledger_guard()', 'public.cincy_voices_public_clips_guard()',
+      'public.cincy_voices_public_quotes_guard()',
       'public.cincy_voices_staged_items_guard()', 'public.cincy_voices_go_lives_guard()',
       'public.cincy_voices_publication_ledger_go_live()',
       'public.cincy_voices_go_live_publish(uuid, text)',
-      'public.cincy_voices_public_clip_fingerprint(text, text, integer, text, text, text, integer, uuid)'] LOOP
+      'public.cincy_voices_public_clip_fingerprint(text, text, integer, text, text, text, integer, uuid)',
+      'public.cincy_voices_public_quote_fingerprint(text, text, integer, text)'] LOOP
       IF has_function_privilege(r, fn, 'EXECUTE') THEN
         RAISE EXCEPTION 'FAIL % may call %', r, fn;
       END IF;
@@ -767,8 +780,8 @@ BEGIN
       RAISE EXCEPTION 'FAIL the preview call should be open to anon alone, and % differs', r;
     END IF;
   END LOOP;
-  IF has_any_column_privilege('authenticator', clips, 'SELECT') THEN
-    RAISE EXCEPTION 'FAIL the API login role can read a clip column';
+  IF has_any_column_privilege('authenticator', clips, 'SELECT') OR has_any_column_privilege('authenticator', quotes, 'SELECT') THEN
+    RAISE EXCEPTION 'FAIL the API login role can read a clip or quote column';
   END IF;
   IF NOT has_function_privilege('service_role', 'public.cincy_voices_go_live_publish(uuid, text)', 'EXECUTE') THEN
     RAISE EXCEPTION 'FAIL the server role cannot run a go-live';
@@ -778,20 +791,28 @@ BEGIN
        AND has_column_privilege('anon', 'public.cincy_voices_public_clips', c.column_name, 'SELECT')
        AND has_column_privilege('authenticated', 'public.cincy_voices_public_clips', c.column_name, 'SELECT')$q$, 11,
     'the public roles read exactly the eleven named clip columns');
+  PERFORM t.expect_count($q$SELECT count(*) FROM information_schema.columns c
+     WHERE c.table_schema = 'public' AND c.table_name = 'cincy_voices_public_quotes'
+       AND has_column_privilege('anon', 'public.cincy_voices_public_quotes', c.column_name, 'SELECT')
+       AND has_column_privilege('authenticated', 'public.cincy_voices_public_quotes', c.column_name, 'SELECT')$q$, 6,
+    'the public roles read exactly the six named quote columns');
   PERFORM t.expect_count($q$SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a
      WHERE c.oid IN ('public.cincy_voices_publication_ledger'::regclass, 'public.cincy_voices_public_clips'::regclass,
+                     'public.cincy_voices_public_quotes'::regclass,
                      'public.cincy_voices_staged_items'::regclass, 'public.cincy_voices_go_lives'::regclass,
                      'public.cincy_voices_preview_access'::regclass) AND a.grantee = 0$q$, 0,
-    'nothing on any of the five tables is granted to everyone');
+    'nothing on any of the six tables is granted to everyone');
   PERFORM t.expect_count($q$SELECT count(*) FROM pg_proc WHERE oid IN (
        'public.cincy_voices_publication_ledger_guard()'::regprocedure, 'public.cincy_voices_public_clips_guard()'::regprocedure,
+       'public.cincy_voices_public_quotes_guard()'::regprocedure,
        'public.cincy_voices_staged_items_guard()'::regprocedure, 'public.cincy_voices_go_lives_guard()'::regprocedure,
        'public.cincy_voices_publication_ledger_go_live()'::regprocedure,
        'public.cincy_voices_go_live_publish(uuid, text)'::regprocedure,
        'public.cincy_voices_staged_preview(text)'::regprocedure,
-       'public.cincy_voices_public_clip_fingerprint(text, text, integer, text, text, text, integer, uuid)'::regprocedure)
-       AND 'search_path=""' = ANY (proconfig)$q$, 8,
-    'all eight functions pin an empty search path');
+       'public.cincy_voices_public_clip_fingerprint(text, text, integer, text, text, text, integer, uuid)'::regprocedure,
+       'public.cincy_voices_public_quote_fingerprint(text, text, integer, text)'::regprocedure)
+       AND 'search_path=""' = ANY (proconfig)$q$, 10,
+    'all ten functions pin an empty search path');
   PERFORM t.expect_count($q$SELECT count(*) FROM pg_proc p, aclexplode(p.proacl) a
      WHERE p.proname LIKE 'cincy\_voices\_%' AND a.grantee = 0$q$, 0,
     'no function here may be called by everyone');
@@ -810,13 +831,18 @@ BEGIN
     'the clips table has its one read policy, for the two public roles');
   PERFORM t.expect_count($q$SELECT count(*) FROM pg_policies WHERE schemaname = 'public' AND tablename = 'cincy_voices_public_clips'$q$, 1,
     'the clips table has no other policy');
+  PERFORM t.expect_count($q$SELECT count(*) FROM pg_policies WHERE schemaname = 'public' AND tablename = 'cincy_voices_public_quotes' AND cmd = 'SELECT' AND roles @> ARRAY['anon', 'authenticated']::name[] AND cardinality(roles) = 2$q$, 1,
+    'the quotes table has its one read policy, for the two public roles');
+  PERFORM t.expect_count($q$SELECT count(*) FROM pg_policies WHERE schemaname = 'public' AND tablename = 'cincy_voices_public_quotes'$q$, 1,
+    'the quotes table has no other policy');
   PERFORM t.expect_count($q$SELECT count(*) FROM pg_policies WHERE schemaname = 'public'
      AND tablename IN ('cincy_voices_staged_items', 'cincy_voices_go_lives', 'cincy_voices_preview_access')$q$, 0,
     'staged items, go-live records and the preview secret record have no policy');
   PERFORM t.expect_count($q$SELECT count(*) FROM pg_class WHERE oid IN ('public.cincy_voices_publication_ledger'::regclass, 'public.cincy_voices_public_clips'::regclass,
+       'public.cincy_voices_public_quotes'::regclass,
        'public.cincy_voices_staged_items'::regclass, 'public.cincy_voices_go_lives'::regclass,
-       'public.cincy_voices_preview_access'::regclass) AND relrowsecurity$q$, 5,
-    'row-level security is on for all five tables');
+       'public.cincy_voices_preview_access'::regclass) AND relrowsecurity$q$, 6,
+    'row-level security is on for all six tables');
 
   -- The fingerprint is a fixed, documented form. This value is what the publisher's own
   -- implementation must produce for the same input (see scripts/public-2026).
@@ -824,6 +850,12 @@ BEGIN
        'fmt-a', 'v1', 2026, 'solo', 'Title', 'Words with an accent: café.', 60000, NULL)
      = encode(sha256(convert_to('cv-public-clip-v1|5:fmt-a|2:v1|4:2026|4:solo|5:Title|28:Words with an accent: café.|5:60000|-|', 'UTF8')), 'hex')$q$, 1,
     'the fingerprint follows its documented form, counting bytes and marking an empty part');
+  PERFORM t.expect_count($q$SELECT count(*) WHERE public.cincy_voices_public_quote_fingerprint(
+       'fmt-a', 'v1', 2026, 'Words with an accent: café.')
+     = encode(sha256(convert_to('cv-public-quote-v1|5:fmt-a|2:v1|4:2026|28:Words with an accent: café.|', 'UTF8')), 'hex')
+       AND public.cincy_voices_public_quote_fingerprint('fmt-a', 'v1', NULL, 'x')
+     = encode(sha256(convert_to('cv-public-quote-v1|5:fmt-a|2:v1|-|1:x|', 'UTF8')), 'hex')$q$, 1,
+    'the quote fingerprint follows the same form under its own tag');
 END $$;
 
 -- The public clip table's own content checks. Staging refuses the same content first, so the
@@ -963,6 +995,24 @@ BEGIN
   PERFORM t.expect_fail(t.stage_sql('{"item_kind":"profile","leader_values":{"name":null}}'), '23502', 'a staged profile cannot empty a column that must have a value');
   PERFORM t.expect_fail(t.stage_sql('{"item_kind":"profile","leader_values":{"downloads_enabled":"often"}}'), '22P02', 'a staged profile value must fit its column');
   PERFORM t.expect_fail(t.stage_sql('{"item_kind":"profile","leader_values":{"role":"x"},"title":"x"}'), '23514', 'a staged profile carries no clip field');
+  -- Quotes.
+  PERFORM t.expect_fail(t.stage_sql(jsonb_build_object('item_kind', 'quote', 'content_sha256', repeat('ab', 32))), '23001', 'a staged quote carries its own fingerprint');
+  PERFORM t.expect_fail(t.stage_sql('{"item_kind":"quote","quote_text":"  "}'), '23514', 'a staged quote has words');
+  PERFORM t.expect_fail(t.stage_sql('{"item_kind":"quote","quote_text":" Padded words here. "}'), '23514', 'a staged quote is stored without padding');
+  PERFORM t.expect_fail(t.stage_sql(jsonb_build_object('item_kind', 'quote', 'quote_text', repeat('w', 281))), '23514', 'a staged quote is at most 280 characters');
+  PERFORM t.expect_fail(t.stage_sql('{"item_kind":"quote","public_quote_id":null}'), '23514', 'a staged quote needs its public quote ID');
+  PERFORM t.expect_fail(t.stage_sql('{"item_kind":"quote","format_id":null}'), '23514', 'a staged quote names the clip its words come from');
+  PERFORM t.expect_fail(t.stage_sql('{"item_kind":"quote","review_version":null}'), '23514', 'a staged quote names that clip''s version');
+  PERFORM t.expect_fail(t.stage_sql('{"item_kind":"quote","event_year":2025}'), '23514', 'a 2025 quote cannot be staged');
+  PERFORM t.expect_fail(t.stage_sql('{"item_kind":"quote","display_order":null}'), '23514', 'a staged quote needs its place in the list');
+  PERFORM t.expect_fail(t.stage_sql('{"item_kind":"quote","title":"x"}'), '23514', 'a staged quote carries no clip field');
+  PERFORM t.expect_fail(t.stage_sql('{"item_kind":"quote","mux_playback_id":"pb-quote"}'), '23514', 'a staged quote carries no video');
+  PERFORM t.expect_fail(t.stage_sql('{"item_kind":"quote","leader_values":{"role":"x"}}'), '23514', 'a staged quote carries no profile values');
+  PERFORM t.expect_fail(t.stage_sql('{"item_kind":"quote","is_drill":true,"participant_id":null}'), '23001', 'a drill quote under a real leader is refused');
+  PERFORM t.expect_fail(t.stage_sql('{"quote_text":"Words on a clip item."}'), '23514', 'a staged clip carries no quote');
+  PERFORM t.expect_fail(t.stage_sql(jsonb_build_object('public_quote_id', gen_random_uuid())), '23514', 'a staged clip carries no public quote ID');
+  PERFORM t.expect_fail(t.stage_sql('{"item_kind":"headshot","quote_text":"Words on a headshot."}'), '23514', 'a staged headshot carries no quote');
+  PERFORM t.expect_fail(t.stage_sql(jsonb_build_object('item_kind', 'profile', 'leader_values', '{"role":"x"}'::jsonb, 'public_quote_id', gen_random_uuid())), '23514', 'a staged profile carries no quote');
 END $$;
 RESET ROLE;
 
@@ -1194,7 +1244,7 @@ DECLARE
   v jsonb;
 BEGIN
   v := public.cincy_voices_go_live_publish('601e0000-0000-4000-8000-000000000001', 'synthetic test');
-  IF v IS DISTINCT FROM '{"go_live_id": "601e0000-0000-4000-8000-000000000001", "profiles": 1, "headshots": 1, "clips": 3}'::jsonb THEN
+  IF v IS DISTINCT FROM '{"go_live_id": "601e0000-0000-4000-8000-000000000001", "profiles": 1, "headshots": 1, "clips": 3, "quotes": 0}'::jsonb THEN
     RAISE EXCEPTION 'FAIL the go-live reports what it published: %', v;
   END IF;
   PERFORM t.expect_count($q$SELECT count(*) FROM public.cincy_voices_leaders WHERE id = 'aaaaaaaa-0000-4000-8000-000000000005'
@@ -1246,7 +1296,7 @@ BEGIN
     'neither the clip still staged nor the drill clip is readable');
   -- What went live leaves the preview. What is left there will not be public, so it is empty.
   v := public.cincy_voices_staged_preview('synthetic-preview-secret-0123456789abcdef');
-  IF v IS DISTINCT FROM '{"leaders": [], "clips": []}'::jsonb THEN
+  IF v IS DISTINCT FROM '{"leaders": [], "clips": [], "quotes": []}'::jsonb THEN
     RAISE EXCEPTION 'FAIL after the go-live the preview has nothing left to show: %', v;
   END IF;
 END $$;
@@ -1272,7 +1322,7 @@ UPDATE public.cincy_voices_preview_access
 RESET ROLE;
 SET ROLE anon;
 SELECT t.expect_fail($q$SELECT public.cincy_voices_staged_preview('synthetic-preview-secret-0123456789abcdef')$q$, '42501', 'a new secret ends the old one');
-SELECT t.expect_count($q$SELECT count(*) FROM jsonb_each(public.cincy_voices_staged_preview('synthetic-preview-secret-rotated-0123456789'))$q$, 2, 'the new secret opens the preview');
+SELECT t.expect_count($q$SELECT count(*) FROM jsonb_each(public.cincy_voices_staged_preview('synthetic-preview-secret-rotated-0123456789'))$q$, 3, 'the new secret opens the preview');
 RESET ROLE;
 SET ROLE service_role;
 DELETE FROM public.cincy_voices_preview_access;
@@ -1280,5 +1330,233 @@ RESET ROLE;
 SET ROLE anon;
 SELECT t.expect_fail($q$SELECT public.cincy_voices_staged_preview('synthetic-preview-secret-rotated-0123456789')$q$, '42501', 'with the record gone there is no preview at all');
 RESET ROLE;
+
+-- ── Quotes: each one is staged, goes live and comes down on its own (decision 39) ──
+-- The quotes used below, staged through the real path:
+--   5a..21  the newcomer's quote from their solo clip   5a..22  the newcomer's quote from their group clip
+--   5a..23  a quote under the private leader            5a..24  a drill quote
+SET ROLE service_role;
+DO $$
+BEGIN
+  EXECUTE t.stage_sql('{"id":"5a000000-0000-4000-8000-000000000021","item_kind":"quote","leader_id":"aaaaaaaa-0000-4000-8000-000000000005","format_id":"fmt-n1","quote_text":"The first synthetic quote, word for word.","public_quote_id":"90000000-0000-4000-8000-000000000001","display_order":0}');
+  EXECUTE t.stage_sql('{"id":"5a000000-0000-4000-8000-000000000022","item_kind":"quote","leader_id":"aaaaaaaa-0000-4000-8000-000000000005","format_id":"fmt-n2","quote_text":"A second synthetic quote.","public_quote_id":"90000000-0000-4000-8000-000000000002","display_order":1}');
+  EXECUTE t.stage_sql('{"id":"5a000000-0000-4000-8000-000000000023","item_kind":"quote","leader_id":"aaaaaaaa-0000-4000-8000-000000000003","format_id":"fmt-p1","quote_text":"A quote under a private leader.","public_quote_id":"90000000-0000-4000-8000-000000000003"}');
+  EXECUTE t.stage_sql('{"id":"5a000000-0000-4000-8000-000000000024","item_kind":"quote","leader_id":"aaaaaaaa-0000-4000-8000-000000000004","is_drill":true,"participant_id":null,"format_id":"fmt-d1","quote_text":"A drill quote for the test cohort.","public_quote_id":"90000000-0000-4000-8000-000000000004"}');
+  PERFORM t.expect_count($q$SELECT count(*) FROM public.cincy_voices_staged_items WHERE item_kind = 'quote' AND status = 'staged'
+       AND content_sha256 = public.cincy_voices_public_quote_fingerprint(format_id, review_version, event_year, quote_text)$q$, 4,
+    'each staged quote carries the fingerprint of the words it will show');
+  -- A person can have several quotes staged, but not the same words twice, and each public quote
+  -- ID belongs to one staged item.
+  PERFORM t.expect_fail(t.stage_sql('{"item_kind":"quote","leader_id":"aaaaaaaa-0000-4000-8000-000000000005","quote_text":"A second synthetic quote."}'),
+    '23505', 'the same words are staged once per person at a time');
+  PERFORM t.expect_fail(t.stage_sql('{"item_kind":"quote","public_quote_id":"90000000-0000-4000-8000-000000000001"}'),
+    '23505', 'a public quote ID belongs to one staged item');
+  PERFORM t.expect_fail($q$UPDATE public.cincy_voices_staged_items SET quote_text = 'Other words here.' WHERE id = '5a000000-0000-4000-8000-000000000021'$q$,
+    '23001', 'staged quote words never change');
+END $$;
+RESET ROLE;
+
+-- The preview shows the staged quotes of people who will be public, and nothing else.
+SET ROLE service_role;
+INSERT INTO public.cincy_voices_preview_access (secret_sha256, set_by)
+VALUES (encode(sha256(convert_to('synthetic-preview-secret-quotes-0123456789', 'UTF8')), 'hex'), 'synthetic test');
+RESET ROLE;
+SET ROLE anon;
+DO $$
+DECLARE
+  v jsonb;
+BEGIN
+  PERFORM t.expect_count('SELECT count(id) FROM public.cincy_voices_public_quotes', 0, 'staging adds no quote the public key can read');
+  v := public.cincy_voices_staged_preview('synthetic-preview-secret-quotes-0123456789');
+  IF (SELECT array_agg(e ->> 'quote_text' ORDER BY (e ->> 'display_order')::integer) FROM jsonb_array_elements(v -> 'quotes') e)
+     IS DISTINCT FROM ARRAY['The first synthetic quote, word for word.', 'A second synthetic quote.'] THEN
+    RAISE EXCEPTION 'FAIL the preview shows exactly the staged quotes that will be public, in order: %', v -> 'quotes';
+  END IF;
+  IF NOT (v -> 'quotes') @> '[{"id": "90000000-0000-4000-8000-000000000001", "leader_id": "aaaaaaaa-0000-4000-8000-000000000005", "event_year": 2026}]'::jsonb THEN
+    RAISE EXCEPTION 'FAIL a preview quote carries the ID it will go live under: %', v -> 'quotes';
+  END IF;
+  IF (SELECT count(*) FROM jsonb_array_elements(v -> 'quotes') e
+       WHERE (SELECT array_agg(k ORDER BY k COLLATE "C") FROM jsonb_object_keys(e) k)
+           = (SELECT array_agg(k ORDER BY k COLLATE "C") FROM unnest(ARRAY[
+               'id', 'leader_id', 'event_year', 'quote_text', 'display_order', 'published_at']) k)) <> 2 THEN
+    RAISE EXCEPTION 'FAIL a preview quote carries exactly the columns the public key reads: %', v -> 'quotes';
+  END IF;
+  IF NOT (v -> 'leaders') @> '[{"slug": "synthetic-newcomer"}]'::jsonb THEN
+    RAISE EXCEPTION 'FAIL the preview shows the leader of a staged quote: %', v -> 'leaders';
+  END IF;
+END $$;
+RESET ROLE;
+
+-- Going live: one ledger row and one public row per quote.
+SET ROLE service_role;
+DO $$
+DECLARE
+  v jsonb;
+BEGIN
+  PERFORM t.expect_fail(t.go_live_sql(ARRAY['5a000000-0000-4000-8000-000000000024']::uuid[]), '23001', 'a real go-live cannot list a drill quote');
+  EXECUTE t.go_live_sql(ARRAY['5a000000-0000-4000-8000-000000000021', '5a000000-0000-4000-8000-000000000022',
+                              '5a000000-0000-4000-8000-000000000023']::uuid[],
+                        '{"id":"601e0000-0000-4000-8000-000000000005"}');
+  PERFORM t.expect_fail(t.ledger_from_staged_sql('5a000000-0000-4000-8000-000000000021', '601e0000-0000-4000-8000-000000000005', '{"public_quote_id":"90000000-0000-4000-8000-0000000000ff"}'),
+    '23001', 'a quote''s ledger row with another public quote ID than staged is refused');
+  PERFORM t.expect_fail(t.ledger_from_staged_sql('5a000000-0000-4000-8000-000000000021', '601e0000-0000-4000-8000-000000000005', '{"format_id":"fmt-n2"}'),
+    '23001', 'a quote''s ledger row naming another source clip than staged is refused');
+  PERFORM t.expect_fail(t.ledger_from_staged_sql('5a000000-0000-4000-8000-000000000021', '601e0000-0000-4000-8000-000000000005', '{"mux_playback_id":"pb-quote"}'),
+    '23514', 'a quote''s ledger row carries no video');
+  PERFORM t.expect_fail(t.ledger_from_staged_sql('5a000000-0000-4000-8000-000000000021', '601e0000-0000-4000-8000-000000000005', '{"public_quote_id":null}'),
+    '23514', 'a quote''s ledger row needs its public quote ID');
+
+  v := public.cincy_voices_go_live_publish('601e0000-0000-4000-8000-000000000005', 'synthetic test');
+  IF v IS DISTINCT FROM '{"go_live_id": "601e0000-0000-4000-8000-000000000005", "profiles": 0, "headshots": 0, "clips": 0, "quotes": 3}'::jsonb THEN
+    RAISE EXCEPTION 'FAIL the go-live reports the quotes it published: %', v;
+  END IF;
+  PERFORM t.expect_count($q$SELECT count(*) FROM public.cincy_voices_publication_ledger
+     WHERE go_live_id = '601e0000-0000-4000-8000-000000000005' AND item_kind = 'quote' AND permission_basis = 'owner_approval'
+       AND format_id IN ('fmt-n1', 'fmt-n2', 'fmt-p1') AND review_version = 'v1' AND public_quote_id IS NOT NULL
+       AND mux_playback_id IS NULL AND public_clip_id IS NULL AND headshot_path IS NULL$q$, 3,
+    'each quote has its own ledger row, naming its source clip and no video');
+  PERFORM t.expect_count($q$SELECT count(*) FROM public.cincy_voices_public_quotes q JOIN public.cincy_voices_publication_ledger l ON l.id = q.ledger_id
+     WHERE l.go_live_id = '601e0000-0000-4000-8000-000000000005' AND q.id = l.public_quote_id AND q.event_year = 2026
+       AND ((q.id = '90000000-0000-4000-8000-000000000001' AND q.quote_text = 'The first synthetic quote, word for word.' AND q.display_order = 0)
+         OR (q.id = '90000000-0000-4000-8000-000000000002' AND q.quote_text = 'A second synthetic quote.' AND q.display_order = 1)
+         OR (q.id = '90000000-0000-4000-8000-000000000003' AND q.leader_id = 'aaaaaaaa-0000-4000-8000-000000000003'))$q$, 3,
+    'the quotes are live under the IDs, words and order they were staged with');
+  PERFORM t.expect_count($q$SELECT count(*) FROM public.cincy_voices_staged_items
+     WHERE id IN ('5a000000-0000-4000-8000-000000000021', '5a000000-0000-4000-8000-000000000022', '5a000000-0000-4000-8000-000000000023')
+       AND status = 'published'$q$, 3,
+    'every quote of the go-live is marked published');
+
+  -- The drill quote goes live under a drill go-live.
+  EXECUTE t.go_live_sql(ARRAY['5a000000-0000-4000-8000-000000000024']::uuid[], '{"id":"601e0000-0000-4000-8000-000000000006","is_drill":true}');
+  v := public.cincy_voices_go_live_publish('601e0000-0000-4000-8000-000000000006', 'synthetic test');
+  PERFORM t.expect_count($q$SELECT count(*) FROM public.cincy_voices_public_quotes q JOIN public.cincy_voices_publication_ledger l ON l.id = q.ledger_id
+     WHERE q.id = '90000000-0000-4000-8000-000000000004' AND l.is_drill AND l.permission_basis = 'drill'$q$, 1,
+    'a drill go-live writes a drill quote row');
+END $$;
+RESET ROLE;
+
+-- The public key reads live quotes under public leaders, and only the named columns.
+SET ROLE anon;
+DO $$
+DECLARE
+  v jsonb;
+BEGIN
+  PERFORM t.expect_count('SELECT count(id) FROM public.cincy_voices_public_quotes', 2, 'anon reads the live quotes of public leaders only');
+  PERFORM t.expect_count($q$SELECT count(*) FROM public.cincy_voices_public_quotes
+     WHERE leader_id IN ('aaaaaaaa-0000-4000-8000-000000000003', 'aaaaaaaa-0000-4000-8000-000000000004')$q$, 0,
+    'anon reads no quote under a private leader or the drill leader');
+  PERFORM t.expect_count('SELECT count(quote_text) FROM public.cincy_voices_public_quotes WHERE event_year = 2026 AND display_order >= 0 AND published_at IS NOT NULL', 2,
+    'anon reads the public quote columns');
+  PERFORM t.expect_fail('SELECT ledger_id FROM public.cincy_voices_public_quotes', '42501', 'anon is refused a quote''s ledger_id');
+  PERFORM t.expect_fail('SELECT * FROM public.cincy_voices_public_quotes', '42501', 'anon is refused a wildcard read of quotes');
+  PERFORM t.expect_fail($q$INSERT INTO public.cincy_voices_public_quotes (quote_text) VALUES ('Some words here.')$q$, '42501', 'anon cannot insert a quote');
+  PERFORM t.expect_fail($q$UPDATE public.cincy_voices_public_quotes SET quote_text = 'Some words here.'$q$, '42501', 'anon cannot change a quote');
+  PERFORM t.expect_fail($q$UPDATE public.cincy_voices_public_quotes SET display_order = 9$q$, '42501', 'anon cannot reorder quotes');
+  PERFORM t.expect_fail('DELETE FROM public.cincy_voices_public_quotes', '42501', 'anon cannot delete a quote');
+  PERFORM t.expect_fail('TRUNCATE public.cincy_voices_public_quotes', '42501', 'anon cannot truncate quotes');
+  PERFORM t.expect_fail($q$SELECT public.cincy_voices_public_quote_fingerprint('f', 'v', 2026, 'Some words here.')$q$, '42501', 'anon cannot call the quote fingerprint function');
+  -- What went live leaves the preview.
+  v := public.cincy_voices_staged_preview('synthetic-preview-secret-quotes-0123456789');
+  IF v -> 'quotes' IS DISTINCT FROM '[]'::jsonb THEN
+    RAISE EXCEPTION 'FAIL a quote that went live leaves the preview: %', v -> 'quotes';
+  END IF;
+END $$;
+RESET ROLE;
+SET ROLE authenticated;
+SELECT t.expect_count('SELECT count(id) FROM public.cincy_voices_public_quotes', 2, 'signed-in users read the same live quotes');
+RESET ROLE;
+
+-- A live quote row is frozen apart from its display order, needs its live ledger row, and comes
+-- down before its ledger row is stamped. Taking one quote down leaves everything else live.
+SET ROLE service_role;
+DO $$
+DECLARE
+  v_ledger      uuid;
+  v_clip_ledger uuid;
+  v_row         jsonb;
+  v_insert      text := $f$INSERT INTO public.cincy_voices_public_quotes (id, ledger_id, leader_id, event_year, quote_text, display_order)
+    SELECT * FROM jsonb_to_record(%L::jsonb) AS x(id uuid, ledger_id uuid, leader_id uuid, event_year smallint, quote_text text, display_order integer)$f$;
+  v_stamp       text := $f$UPDATE public.cincy_voices_publication_ledger SET takedown_at = now(), takedown_reason = 'test', takedown_by = 'test' WHERE id = %L$f$;
+BEGIN
+  SELECT id INTO v_ledger FROM public.cincy_voices_publication_ledger WHERE public_quote_id = '90000000-0000-4000-8000-000000000001';
+  SELECT id INTO v_clip_ledger FROM public.cincy_voices_publication_ledger WHERE public_clip_id = 'c0000000-0000-4000-8000-000000000003';
+  v_row := jsonb_build_object('id', '90000000-0000-4000-8000-000000000001', 'ledger_id', v_ledger,
+             'leader_id', 'aaaaaaaa-0000-4000-8000-000000000005', 'event_year', 2026,
+             'quote_text', 'The first synthetic quote, word for word.', 'display_order', 0);
+
+  PERFORM t.expect_fail($q$UPDATE public.cincy_voices_public_quotes SET quote_text = 'Other words here.' WHERE id = '90000000-0000-4000-8000-000000000001'$q$,
+    '23001', 'a live quote''s words never change');
+  PERFORM t.expect_fail($q$UPDATE public.cincy_voices_public_quotes SET event_year = 2027 WHERE id = '90000000-0000-4000-8000-000000000001'$q$,
+    '23001', 'a live quote''s year never changes');
+  PERFORM t.expect_fail($q$UPDATE public.cincy_voices_public_quotes SET leader_id = 'aaaaaaaa-0000-4000-8000-000000000001' WHERE id = '90000000-0000-4000-8000-000000000001'$q$,
+    '23001', 'a live quote never moves to another person');
+  PERFORM t.expect_fail($q$UPDATE public.cincy_voices_public_quotes SET published_at = now() - interval '1 year' WHERE id = '90000000-0000-4000-8000-000000000001'$q$,
+    '23001', 'a live quote''s publication time never changes');
+  PERFORM t.expect_fail($q$UPDATE public.cincy_voices_public_quotes SET ledger_id = gen_random_uuid() WHERE id = '90000000-0000-4000-8000-000000000001'$q$,
+    '23001', 'a live quote never moves onto another ledger row');
+  UPDATE public.cincy_voices_public_quotes SET display_order = 3 WHERE id = '90000000-0000-4000-8000-000000000001';
+
+  -- Removed and put back: the same words return under their approval, nothing else does.
+  DELETE FROM public.cincy_voices_public_quotes WHERE id = '90000000-0000-4000-8000-000000000001';
+  PERFORM t.expect_fail(format(v_insert, v_row || '{"quote_text":"Words nobody approved."}'), '23001', 'other words cannot go live under the same approval');
+  PERFORM t.expect_fail(format(v_insert, v_row || '{"event_year":2027}'), '23001', 'a quote under another year than approved is refused');
+  PERFORM t.expect_fail(format(v_insert, v_row || '{"leader_id":"aaaaaaaa-0000-4000-8000-000000000001"}'), '23001', 'a quote under another person than its ledger row is refused');
+  PERFORM t.expect_fail(format(v_insert, v_row || jsonb_build_object('id', gen_random_uuid())), '23001', 'a quote under another ID than its ledger row names is refused');
+  PERFORM t.expect_fail(format(v_insert, v_row || jsonb_build_object('ledger_id', v_clip_ledger)), '23001', 'a quote cannot hang off a clip''s ledger row');
+  PERFORM t.expect_fail(format(v_insert, v_row || jsonb_build_object('ledger_id', gen_random_uuid())), '23001', 'a quote with no ledger row is refused');
+  EXECUTE format(v_insert, v_row);
+
+  -- Takedown order: the quote row goes first, then the one-time stamp.
+  PERFORM t.expect_fail(format(v_stamp, v_ledger), '23001', 'a quote''s ledger row cannot be stamped while the quote is still public');
+  DELETE FROM public.cincy_voices_public_quotes WHERE id = '90000000-0000-4000-8000-000000000001';
+  EXECUTE format(v_stamp, v_ledger);
+  PERFORM t.expect_fail(format(v_insert, v_row), '23001', 'a quote cannot return under a stamped ledger row');
+  PERFORM t.expect_count($q$SELECT count(*) FROM public.cincy_voices_public_quotes WHERE id = '90000000-0000-4000-8000-000000000002'$q$, 1,
+    'taking one quote down leaves the person''s other quote live');
+  PERFORM t.expect_count($q$SELECT count(*) FROM public.cincy_voices_public_clips WHERE id = 'c0000000-0000-4000-8000-000000000003'$q$, 1,
+    'and leaves live the clip its words came from');
+END $$;
+RESET ROLE;
+
+-- Words taken down can go live again as a new publication. Words that are live already for that
+-- person cannot go live a second time: that go-live publishes nothing.
+SET ROLE service_role;
+DO $$
+DECLARE
+  v jsonb;
+BEGIN
+  EXECUTE t.stage_sql('{"id":"5a000000-0000-4000-8000-000000000025","item_kind":"quote","leader_id":"aaaaaaaa-0000-4000-8000-000000000005","format_id":"fmt-n1","quote_text":"The first synthetic quote, word for word.","public_quote_id":"90000000-0000-4000-8000-000000000005"}');
+  EXECUTE t.stage_sql('{"id":"5a000000-0000-4000-8000-000000000026","item_kind":"quote","leader_id":"aaaaaaaa-0000-4000-8000-000000000005","format_id":"fmt-n2","quote_text":"A second synthetic quote.","public_quote_id":"90000000-0000-4000-8000-000000000006"}');
+  EXECUTE t.go_live_sql(ARRAY['5a000000-0000-4000-8000-000000000025', '5a000000-0000-4000-8000-000000000026']::uuid[], '{"id":"601e0000-0000-4000-8000-000000000007"}');
+  PERFORM t.expect_fail($q$SELECT public.cincy_voices_go_live_publish('601e0000-0000-4000-8000-000000000007', 'synthetic test')$q$,
+    '23505', 'a go-live that would show the same words twice on one profile publishes nothing');
+  PERFORM t.expect_count($q$SELECT count(*) FROM public.cincy_voices_public_quotes WHERE id IN ('90000000-0000-4000-8000-000000000005', '90000000-0000-4000-8000-000000000006')$q$, 0,
+    'neither quote of that go-live went live');
+  UPDATE public.cincy_voices_staged_items SET status = 'withdrawn', withdrawn_reason = 'already live', withdrawn_by = 'synthetic test'
+   WHERE id = '5a000000-0000-4000-8000-000000000026';
+  EXECUTE t.go_live_sql(ARRAY['5a000000-0000-4000-8000-000000000025']::uuid[], '{"id":"601e0000-0000-4000-8000-000000000008"}');
+  v := public.cincy_voices_go_live_publish('601e0000-0000-4000-8000-000000000008', 'synthetic test');
+  PERFORM t.expect_count($q$SELECT count(*) FROM public.cincy_voices_public_quotes
+     WHERE id = '90000000-0000-4000-8000-000000000005' AND quote_text = 'The first synthetic quote, word for word.'$q$, 1,
+    'words taken down go live again as a new publication with a new public ID');
+END $$;
+RESET ROLE;
+
+-- A drill quote stays unreadable even under a public test-cohort leader row, and a quote under a
+-- private leader stays closed to signed-in users who could read that leader row.
+UPDATE public.cincy_voices_leaders SET visibility = 'public' WHERE id = 'aaaaaaaa-0000-4000-8000-000000000004';
+CREATE POLICY "fixture: signed-in users also read private leader rows" ON public.cincy_voices_leaders
+  FOR SELECT TO authenticated USING (true);
+SET ROLE anon;
+SELECT t.expect_count($q$SELECT count(id) FROM public.cincy_voices_public_quotes WHERE leader_id = 'aaaaaaaa-0000-4000-8000-000000000004'$q$, 0,
+  'anon reads no drill quote even under a public test-cohort leader');
+RESET ROLE;
+SET ROLE authenticated;
+SELECT t.expect_count('SELECT count(id) FROM public.cincy_voices_leaders', 5, 'signed-in users read every leader row for this check');
+SELECT t.expect_count('SELECT count(id) FROM public.cincy_voices_public_quotes', 2,
+  'quotes under private and drill leader rows stay closed to signed-in users who can read those rows');
+RESET ROLE;
+DROP POLICY "fixture: signed-in users also read private leader rows" ON public.cincy_voices_leaders;
+UPDATE public.cincy_voices_leaders SET visibility = 'private' WHERE id = 'aaaaaaaa-0000-4000-8000-000000000004';
 
 \echo ASSERTIONS PASSED

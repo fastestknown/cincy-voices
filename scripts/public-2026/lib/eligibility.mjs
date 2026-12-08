@@ -15,6 +15,8 @@
 //   ready_for_packet  nothing stands in the way except a decision the owner makes in a packet
 //   reasons           why not, as codes in a fixed order, with one plain sentence per code in `details`
 //   warnings          shown to the owner, never blocking, with a sentence per code in `warning_details`
+// and for each person `quotes_held_back`: the words of their quotes taken down at someone's
+// request that stay off until the owner says otherwise, as hashes (proposals.quoteWordsSha256).
 //
 // The packet builder and the publisher take their items from packetItems() and publishItems(),
 // and the audit takes its findings from liveFindings(). All three accept only an object this
@@ -41,6 +43,7 @@
 //
 // Pure: no files, network, environment or clock. Nothing passed in is changed.
 import { isTimestamp, isUuid, validateInputs } from './inputs.mjs';
+import { quoteWordsSha256 } from './proposals.mjs';
 import { clipFamily, sha256Hex, validateSnapshot } from './snapshot.mjs';
 
 export const EVALUATION_KIND = 'cv-public-2026-evaluation';
@@ -371,9 +374,12 @@ function readLedger(snapshot) {
     askedForEverything: new Map(), // participant id -> latest time (ms) they asked for everything of theirs to come down
     requestsByFormat: new Map(), // format id -> { who, at } for each request that took that clip down
     requestsByHeadshot: new Map(), // participant id -> { who, at } for each request that took their headshot down
+    requestsByQuote: new Map(), // participant id -> { words, who, at } for each request that took a quote of theirs down
     publicClip: new Map(), // ledger id -> public clip row
   };
   if (!out.known) return out;
+  // A quote's words are kept on the staged item it was published from, which is never deleted.
+  const stagedById = new Map(snapshot.public_state.staged.map((row) => [row.id, row]));
   const asked = (reason, row, at) => {
     const request = readRequest(reason, row.participant_id);
     if (!request) return;
@@ -383,6 +389,10 @@ function readLedger(snapshot) {
     if (request.who !== null && request.everything) latest(out.askedForEverything, request.who);
     if (row.item_kind === 'clip' && row.format_id) pushTo(out.requestsByFormat, row.format_id, { who: request.who, at: when });
     if (row.item_kind === 'headshot' && row.participant_id) pushTo(out.requestsByHeadshot, row.participant_id, { who: request.who, at: when });
+    if (row.item_kind === 'quote' && row.participant_id) {
+      const text = typeof row.quote_text === 'string' ? row.quote_text : stagedById.get(row.staged_item_id)?.quote_text;
+      if (typeof text === 'string') pushTo(out.requestsByQuote, row.participant_id, { words: quoteWordsSha256(text), who: request.who, at: when });
+    }
   };
   for (const row of snapshot.public_state.clips) out.publicClip.set(row.ledger_id, row);
   for (const row of snapshot.public_state.ledger) {
@@ -429,6 +439,13 @@ function readRequest(reason, owner) {
 function lifted(ctx, who, at) {
   const restage = who === null ? null : own(ctx.inputs.people, who)?.restage ?? null;
   return restage !== null && ms(restage.recorded_at) > at && ms(restage.recorded_at) <= ctx.nowMs + CLOCK_SKEW_ALLOWED_MS;
+}
+
+// The words of each quote of theirs taken down at someone's request that still holds it back, as
+// quoteWordsSha256 hashes (decision 39: those words alone; the packet and the stage plan refuse them).
+function quotesHeldBack(ctx, id) {
+  const requests = (ctx.ledger.requestsByQuote.get(id) ?? []).filter((request) => !lifted(ctx, request.who, request.at));
+  return [...new Set(requests.map((request) => request.words))].sort();
 }
 
 // When they asked for everything of theirs to be taken down, while that still holds them back,
@@ -1104,6 +1121,7 @@ export function evaluate({ snapshot, inputs, decisions = null, now, hostAssets =
       profile: entry.profile ? { role: entry.profile.role, company: entry.profile.company } : null,
       approval: state.approval,
       live,
+      quotes_held_back: quotesHeldBack(ctx, id),
     });
 
     const shot = state.headshot;

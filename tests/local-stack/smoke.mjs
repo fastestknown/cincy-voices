@@ -17,6 +17,7 @@
 //   data-transcript                 the Transcript disclosure under a 2026 clip
 //   data-copy-link                  the copy-link button on a profile
 //   data-stat="clips"               a profile stat, with data-stat-value="<number>"
+//   data-quote-id="<id>"            a quote on a profile: its public quote ID for 2026
 //   data-class-row="2026"           the "2026 class" row on a profile
 //   data-year-strip                 the homepage strip that links to /2026
 //   data-thread-conversation        the 2025 conversation on a topic page
@@ -96,6 +97,10 @@ const attrValues = (html, name) => [...html.matchAll(new RegExp(`\\b${escape(nam
 const hasAttr = (html, name) => new RegExp(`\\b${escape(name)}(=|\\s|>)`).test(html);
 const attrIndex = (html, name, value) => html.indexOf(`${name}="${value}"`);
 const linksTo = (html, path) => new RegExp(`href="${escape(path)}"`).test(html);
+const statValue = (html, name) => {
+  const m = html.match(new RegExp(`data-stat="${escape(name)}"[^>]*data-stat-value="(\\d+)"|data-stat-value="(\\d+)"[^>]*data-stat="${escape(name)}"`));
+  return m ? m[1] ?? m[2] : null;
+};
 // Text as it may appear in a page: as written, or with the characters React escapes.
 const htmlEscape = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#x27;');
 const mentions = (html, text) => html.includes(text) || html.includes(htmlEscape(text));
@@ -109,6 +114,21 @@ const checks = [];
 const check = (group, name, fn) => checks.push({ group, name, fn });
 
 const MARKERS = ['WITHHELDMARKER', 'PRIVATEMARKER', 'localtestWITHHELD0000000000000001'];
+// The seed's 2026 quotes, by the public quote ID each gets, in the order a profile shows them.
+const QUOTES_2026 = {
+  'sample-new-one': ['9007e026-0000-4000-8000-000000000001', '9007e026-0000-4000-8000-000000000002'],
+  'sample-returning': ['9007e026-0000-4000-8000-000000000003'],
+};
+const RETURNING_2025_QUOTE = '9007e000-0000-4000-8000-000000000004';
+
+// A profile's quotes in page order: the 2026 ones first, by their public quote ID, then 2025.
+function expectQuotes(html, slug, label) {
+  const ids = attrValues(html, 'data-quote-id');
+  const want = QUOTES_2026[slug];
+  expect(want.every(id => ids.filter(x => x === id).length === 1), `${label}: each 2026 quote of ${slug} should show once (found ${ids.join(' ') || 'none'})`);
+  expect(ids.slice(0, want.length).join(' ') === want.join(' '), `${label}: the 2026 quotes of ${slug} should come first, in order`);
+  expect(html.includes('QUOTEMARKER2026'), `${label}: the words of a 2026 quote are missing`);
+}
 const TOPIC = 'trust-relationships';
 
 const clips2026 = await rows('cincy_voices_public_clips?select=id,leader_id,topic_id,leader:cincy_voices_leaders!inner(visibility)');
@@ -116,7 +136,7 @@ const clips2026 = await rows('cincy_voices_public_clips?select=id,leader_id,topi
 const public2026 = clips2026.filter(c => c.leader?.visibility === 'public');
 const full = clips2026.length > 0;
 // Staged items still waiting for a go-live. Drill and withdrawn items never show anywhere.
-const staged = await rows('cincy_voices_staged_items?status=eq.staged&is_drill=eq.false&select=item_kind,leader_id,title,mux_playback_id,topic_id,headshot_path,leader_values');
+const staged = await rows('cincy_voices_staged_items?status=eq.staged&is_drill=eq.false&select=item_kind,leader_id,title,mux_playback_id,topic_id,headshot_path,leader_values,quote_text,public_quote_id');
 const mode = full ? 'full' : staged.length ? 'staged' : 'none';
 const modeLabel = { full: 'full (2025 and 2026)', staged: 'staged (2026 waits for its go-live)', none: 'no 2026 rows' }[mode];
 console.log(`seed: ${modeLabel}   site: ${base}   checks: ${section}`);
@@ -135,6 +155,8 @@ check('profile', 'seed holds the content that must stay hidden', async () => {
   if (full) {
     const hidden = await rows('cincy_voices_public_clips?select=transcript,leader:cincy_voices_leaders!inner(visibility)&leader.visibility=eq.private');
     expect(hidden.some(c => c.transcript.includes('PRIVATEMARKER')), 'no 2026 clip under a private leader');
+    const hiddenQuotes = await rows('cincy_voices_public_quotes?select=quote_text,leader:cincy_voices_leaders!inner(visibility)&leader.visibility=eq.private');
+    expect(hiddenQuotes.some(q => q.quote_text.includes('PRIVATEMARKER')), 'no 2026 quote under a private leader');
   }
 });
 
@@ -196,6 +218,18 @@ if (full) {
     // The image component may carry the address URL-encoded inside its own optimizer address.
     const bucketPath = '/storage/v1/object/public/cincy-voices-public-headshots/';
     expect(html.includes(bucketPath) || html.includes(encodeURIComponent(bucketPath)), 'the headshot does not come from the bucket');
+  });
+
+  check('profile', 'a profile shows its 2026 quotes first, each with its public quote ID', async () => {
+    const html = await ok('/leaders/sample-new-one');
+    expectQuotes(html, 'sample-new-one', '/leaders/sample-new-one');
+    expect(statValue(html, 'quotes') === '2', `the quotes stat reads ${statValue(html, 'quotes')}, expected 2`);
+    const returning = await ok('/leaders/sample-returning');
+    expectQuotes(returning, 'sample-returning', '/leaders/sample-returning');
+    expect(attrValues(returning, 'data-quote-id').indexOf(RETURNING_2025_QUOTE) === 1, 'the 2025 quote should follow the 2026 one');
+    expect(statValue(returning, 'quotes') === '2', `the returning quotes stat reads ${statValue(returning, 'quotes')}, expected 2`);
+    // A profile without 2026 quotes shows none.
+    expect(!(await ok('/leaders/sample-2025-only')).includes('QUOTEMARKER2026'), 'a 2026 quote shows on a 2025-only profile');
   });
 
   check('profile', 'a 2025 leader shows the 2025 mark once 2026 is live', async () => {
@@ -362,6 +396,7 @@ const stagedOnly = [
   ...staged.filter(s => s.item_kind === 'headshot').map(s => s.headshot_path),
   ...staged.filter(s => s.item_kind === 'profile' && !leadersNow.some(l => l.id === s.leader_id && l.visibility === 'public'))
     .flatMap(s => [s.leader_values?.hero_quote, s.leader_values?.role]),
+  ...staged.filter(s => s.item_kind === 'quote').flatMap(s => [s.quote_text, s.public_quote_id]),
 ].filter(Boolean);
 
 const PREVIEW_PATHS = ['/', '/leaders', '/topics', `/topics/${TOPIC}`, '/about', '/2025'];
@@ -478,9 +513,14 @@ if (mode === 'staged') {
     const bucketPath = '/storage/v1/object/public/cincy-voices-public-headshots/';
     expect(html.includes(bucketPath) || html.includes(encodeURIComponent(bucketPath)), 'the staged headshot is not shown');
 
+    expectQuotes(html, 'sample-new-one', 'the preview of /leaders/sample-new-one');
+    expect(statValue(html, 'quotes') === '2', `the preview's quotes stat reads ${statValue(html, 'quotes')}, expected 2`);
+
     const returning = await ok('/leaders/sample-returning', { cookie: on });
     const i2026 = attrIndex(returning, 'data-year-heading', '2026');
     expect(i2026 >= 0 && attrIndex(returning, 'data-year-heading', '2025') > i2026, 'a returning leader should show 2026 above 2025');
+    expectQuotes(returning, 'sample-returning', 'the preview of /leaders/sample-returning');
+    expect(attrValues(returning, 'data-quote-id').indexOf(RETURNING_2025_QUOTE) === 1, 'the 2025 quote should follow the staged 2026 one');
 
     const year = await ok('/2026', { cookie: on });
     for (const slug of ['sample-new-one', 'sample-new-two', 'sample-returning']) {
@@ -516,6 +556,7 @@ if (mode === 'staged') {
     if (mode === 'full') {
       const html = await ok('/leaders/sample-new-one', { cookie: on });
       expect(attrValues(html, 'data-clip-origin').filter(v => v === 'public_clip').length === 3, 'three 2026 clips are expected');
+      expectQuotes(html, 'sample-new-one', 'the preview of /leaders/sample-new-one');
       expect(linksTo(await ok('/2026', { cookie: on }), '/leaders/sample-new-two'), '/2026 is missing a leader');
     } else {
       await notFound('/2026', { cookie: on });

@@ -22,6 +22,7 @@
 --   5ea70000-...  source participants (a seat on the panel)
 --   9a470000-...-00000000000N  portal-side person of leader N (made up; no portal tables here)
 --   57a90000-...  staged items    601e0000-...  the go-live record    c11b0000-...  public clips
+--   9007e026-...  public quotes
 --   (ledger row IDs are made by the database when the go-live is published)
 --   4ead0000-...-00000000000N.jpg  headshot file of leader N   de110000-...  headshot deliverables
 --
@@ -32,7 +33,8 @@
 -- fake ID starting with localtest2026.
 --
 -- Marker words for page checks: WITHHELDMARKER is in the withheld segment and in the quote taken
--- from it. PRIVATEMARKER is in the private leader's clip transcript.
+-- from it. PRIVATEMARKER is in the private leader's clip transcript and in the quote staged for
+-- them. QUOTEMARKER2026 opens every 2026 quote a public profile shows.
 \set ON_ERROR_STOP on
 
 \if :{?seed_2026}
@@ -243,8 +245,8 @@ INSERT INTO public.cincy_voices_thread_items (id, topic_id, segment_id, quote_id
 -- The path the real tools take (plan Task B4). First every item is staged, which changes nothing
 -- the public key can read. Then, in the full seed only, one go-live record lists every staged
 -- item with its fingerprint, and the publish function makes the whole set public in one go: the
--- ledger rows, the public clip rows and the leader-row changes, each checked by the guards on the
--- way in. Every time (staging, approval, publication) is the database clock at load.
+-- ledger rows, the public clip and quote rows and the leader-row changes, each checked by the
+-- guards on the way in. Every time (staging, approval, publication) is the database clock at load.
 \if :seed_stage
 
 CREATE TEMP TABLE seed_clips (
@@ -374,8 +376,33 @@ VALUES
      "downloads_enabled": false, "headshot_drive_folder_id": null}'::jsonb,
    '{"synthetic": true, "seed": "tests/local-stack/seed.sql"}'::jsonb, 'local stack seed');
 
+-- 4. The quotes: two for the first new leader, one for the returning leader (shown above their
+--    2025 quotes), and one for the private leader, which must never be readable or shown. Each
+--    carries the fingerprint its public row will have, and the ID that row will get.
+INSERT INTO public.cincy_voices_staged_items
+  (id, item_kind, is_drill, leader_id, participant_id, staging_run_id, format_id, review_version,
+   public_quote_id, event_year, quote_text, display_order, content_sha256, evidence, staged_by)
+SELECT q.staged_id, 'quote', false, q.leader_id, q.participant, 'localtest-stage-2026-01',
+       q.format_id, 'v1', q.quote_id, 2026, q.quote_text, q.display_order,
+       public.cincy_voices_public_quote_fingerprint(q.format_id, 'v1', 2026, q.quote_text),
+       '{"synthetic": true, "seed": "tests/local-stack/seed.sql"}'::jsonb, 'local stack seed'
+  FROM (VALUES
+    ('57a90000-0000-4000-8000-000000000031'::uuid, '9007e026-0000-4000-8000-000000000001'::uuid,
+     '1ead0000-0000-4000-8000-000000000003'::uuid, '9a470000-0000-4000-8000-000000000003'::uuid,
+     'localtest-format-3', 'QUOTEMARKER2026 one: a made-up first week at a made-up company.', 1),
+    ('57a90000-0000-4000-8000-000000000032'::uuid, '9007e026-0000-4000-8000-000000000002'::uuid,
+     '1ead0000-0000-4000-8000-000000000003'::uuid, '9a470000-0000-4000-8000-000000000003'::uuid,
+     'localtest-format-4', 'QUOTEMARKER2026 two: a made-up choice to hire three people at once.', 2),
+    ('57a90000-0000-4000-8000-000000000033'::uuid, '9007e026-0000-4000-8000-000000000003'::uuid,
+     '1ead0000-0000-4000-8000-000000000002'::uuid, '9a470000-0000-4000-8000-000000000002'::uuid,
+     'localtest-format-1', 'QUOTEMARKER2026 returning: a made-up word on what changed since the first class.', 1),
+    ('57a90000-0000-4000-8000-000000000034'::uuid, '9007e026-0000-4000-8000-000000000004'::uuid,
+     '1ead0000-0000-4000-8000-000000000005'::uuid, '9a470000-0000-4000-8000-000000000005'::uuid,
+     'localtest-format-7', 'PRIVATEMARKER quote of a private sample leader.', 1)
+  ) AS q(staged_id, quote_id, leader_id, participant, format_id, quote_text, display_order);
+
 \if :seed_publish
--- 4. The go-live record: a made-up yes that lists every staged item with its fingerprint.
+-- 5. The go-live record: a made-up yes that lists every staged item with its fingerprint.
 INSERT INTO public.cincy_voices_go_lives (id, is_drill, approved_by, approved_words, approved_at, items, recorded_by)
 SELECT '601e0000-0000-4000-8000-000000000001', false, 'Sample Approver',
        'Made-up go-live yes for local testing.', now(),
@@ -383,13 +410,13 @@ SELECT '601e0000-0000-4000-8000-000000000001', false, 'Sample Approver',
        'local stack seed'
   FROM public.cincy_voices_staged_items s;
 
--- 5. Publish it: everything in one go, through the same function a real go-live uses.
+-- 6. Publish it: everything in one go, through the same function a real go-live uses.
 DO $publish$
 DECLARE v jsonb;
 BEGIN
   v := public.cincy_voices_go_live_publish('601e0000-0000-4000-8000-000000000001', 'local stack seed');
   IF v IS DISTINCT FROM
-     '{"go_live_id": "601e0000-0000-4000-8000-000000000001", "profiles": 2, "headshots": 2, "clips": 7}'::jsonb THEN
+     '{"go_live_id": "601e0000-0000-4000-8000-000000000001", "profiles": 2, "headshots": 2, "clips": 7, "quotes": 4}'::jsonb THEN
     RAISE EXCEPTION 'seed.sql: the go-live published %, not the full seed', v;
   END IF;
 END
@@ -422,6 +449,7 @@ BEGIN
     'public_leaders', (SELECT count(*) FROM public.cincy_voices_leaders WHERE visibility = 'public'),
     'ledger_rows',    (SELECT count(*) FROM public.cincy_voices_publication_ledger),
     'public_clips',   (SELECT count(*) FROM public.cincy_voices_public_clips),
+    'public_quotes',  (SELECT count(*) FROM public.cincy_voices_public_quotes),
     'headshot_paths', (SELECT count(*) FROM public.cincy_voices_leaders WHERE headshot_path IS NOT NULL),
     'staged',         (SELECT count(*) FROM public.cincy_voices_staged_items WHERE status = 'staged'),
     'published',      (SELECT count(*) FROM public.cincy_voices_staged_items WHERE status = 'published'),
@@ -429,11 +457,11 @@ BEGIN
     INTO v_got;
   v_want := CASE v_mode
     WHEN '1' THEN
-      '{"public_leaders": 4, "ledger_rows": 9, "public_clips": 7, "headshot_paths": 2, "staged": 0, "published": 11, "go_lives": 1}'
+      '{"public_leaders": 4, "ledger_rows": 13, "public_clips": 7, "public_quotes": 4, "headshot_paths": 2, "staged": 0, "published": 15, "go_lives": 1}'
     WHEN 'staged' THEN
-      '{"public_leaders": 2, "ledger_rows": 0, "public_clips": 0, "headshot_paths": 0, "staged": 11, "published": 0, "go_lives": 0}'
+      '{"public_leaders": 2, "ledger_rows": 0, "public_clips": 0, "public_quotes": 0, "headshot_paths": 0, "staged": 15, "published": 0, "go_lives": 0}'
     ELSE
-      '{"public_leaders": 2, "ledger_rows": 0, "public_clips": 0, "headshot_paths": 0, "staged": 0, "published": 0, "go_lives": 0}'
+      '{"public_leaders": 2, "ledger_rows": 0, "public_clips": 0, "public_quotes": 0, "headshot_paths": 0, "staged": 0, "published": 0, "go_lives": 0}'
   END::jsonb;
   IF v_got IS DISTINCT FROM v_want THEN
     RAISE EXCEPTION 'seed.sql with seed_2026=% expected %, got %', v_mode, v_want, v_got;

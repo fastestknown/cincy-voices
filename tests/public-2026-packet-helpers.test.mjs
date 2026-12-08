@@ -1618,11 +1618,13 @@ test('line breaks and runs of spaces in the transcript, or in the quote, still m
   assertAccepted(quoteFromA3('one two three four five', 'one\ttwo\u{A0}three\n\nfour'));
 });
 
-test('case and punctuation must match exactly', () => {
+test('punctuation must match exactly; capital letters may differ', () => {
   const transcript = 'Customers kept asking for gluten free bread, so we learned how to bake it.';
   assertAccepted(quoteFromA3(transcript, 'Customers kept asking for gluten free bread, so we learned'));
-  assertRefusedWith(quoteFromA3(transcript, 'customers kept asking for gluten free bread'), NOT_IN_TRANSCRIPT);
-  assertRefusedWith(quoteFromA3(transcript, 'CUSTOMERS KEPT ASKING FOR GLUTEN FREE BREAD'), NOT_IN_TRANSCRIPT);
+  // Captions capitalize unevenly, and a quote that starts mid-sentence starts with a capital.
+  assertAccepted(quoteFromA3(transcript, 'customers kept asking for gluten free bread'));
+  assertAccepted(quoteFromA3(transcript, 'CUSTOMERS KEPT ASKING FOR GLUTEN FREE BREAD'));
+  assertAccepted(quoteFromA3(transcript, 'So we learned how to bake it.'));
   assertRefusedWith(quoteFromA3(transcript, 'Customers kept asking for gluten-free bread'), NOT_IN_TRANSCRIPT);
   assertRefusedWith(quoteFromA3(transcript, 'Customers kept asking for gluten free bread so we learned'), NOT_IN_TRANSCRIPT);
   assertRefusedWith(quoteFromA3(transcript, 'Customers kept asking for gluten free bread, so we learned how to bake it!'), NOT_IN_TRANSCRIPT);
@@ -1716,6 +1718,91 @@ test('a lead quote must come from one of that person\'s proposed clips', () => {
   assertRefusedWith(quoteOn(5, 'We started a small bakery'), `${A_PATH}.lead_quote.format_id: not text`);
   // The quote is looked for in the transcript of the clip it names, and nowhere else.
   assertRefusedWith(quoteOn('fmt-a3', 'A good team is built one person at a time'), NOT_IN_TRANSCRIPT);
+});
+
+// --- the quotes on the page -----------------------------------------------
+
+const quotesOf = (...quotes) => file => { personA(file).quotes = quotes; };
+const Q_PATH = `${A_PATH}.quotes`;
+
+test('quotes may come from the person\'s proposed clips and alternates, in any number up to 8', () => {
+  assertAccepted(quotesOf());
+  assertAccepted(quotesOf(
+    { format_id: 'fmt-a1', text: 'Customers kept asking for gluten free bread' },
+    { format_id: 'fmt-a2', text: 'A good team is built one person at a time' },
+  ));
+  // An alternate is a source for a quote, though not for the lead quote.
+  assertAccepted(file => {
+    personA(file).alternates = [{ format_id: 'fmt-a4', title: 'A second shop', topic_id: null }];
+    quotesOf({ format_id: 'fmt-a4', text: 'open a second shop on Willow Street' })(file);
+  });
+  assertRefusedWith(quotesOf({ format_id: 'fmt-a4', text: 'open a second shop on Willow Street' }),
+    `${Q_PATH}[0].format_id: not one of this person's proposed clips or alternates`);
+  assertRefusedWith(quotesOf({ format_id: 'fmt-b1', text: 'patience is a skill you can practice' }),
+    `${Q_PATH}[0].format_id: not one of this person's proposed clips or alternates`);
+  const nine = Array.from({ length: 9 }, (_, i) => ({ format_id: 'fmt-a1', text: ['We started a small bakery', 'started a small bakery in', 'a small bakery in Quarry', 'small bakery in Quarry Hill', 'bakery in Quarry Hill in', 'in Quarry Hill in 2019', 'Quarry Hill in 2019. Customers', 'Hill in 2019. Customers kept', 'in 2019. Customers kept asking'][i] }));
+  assertAccepted(quotesOf(...nine.slice(0, 8)));
+  assertRefusedWith(quotesOf(...nine), `${Q_PATH}: at most 8 quotes`);
+  assertRefusedWith(file => { personA(file).quotes = 'quotes'; }, `${Q_PATH}: not a list`);
+});
+
+test('each quote is word for word, 4 or more words, at most 280 characters, and written as it will show', () => {
+  assertRefusedWith(quotesOf({ format_id: 'fmt-a1', text: 'Customers kept asking for sourdough bread' }),
+    `${Q_PATH}[0].text: not word for word in the transcript of its clip`);
+  assertRefusedWith(quotesOf({ format_id: 'fmt-a1', text: 'We started a' }), `${Q_PATH}[0].text: fewer than 4 words`);
+  assertAccepted(quotesOf({ format_id: 'fmt-a1', text: 'So we learned how to bake it.' }));
+  assertRefusedWith(quotesOf({ format_id: 'fmt-a1', text: ' we learned how to bake it' }), `${Q_PATH}[0].text: has leading or trailing whitespace`);
+  assertRefusedWith(quotesOf({ format_id: 'fmt-a1', text: 'we learned how\nto bake it' }), `${Q_PATH}[0].text: has a line break`);
+  assertRefusedWith((file, context) => {
+    context.transcripts['fmt-a3'] = 'Flour comes Tuesday \u{2014} every single week, rain or shine.';
+    quotesOf({ format_id: 'fmt-a3', text: 'Flour comes Tuesday \u{2014} every single week' })(file);
+  }, `${Q_PATH}[0].text: has an em or en dash`);
+  assertRefusedWith(quotesOf({ format_id: 'fmt-a1', text: '' }), `${Q_PATH}[0].text: empty`);
+  assertRefusedWith(quotesOf({ format_id: 'fmt-a1' }), `${Q_PATH}[0].text: missing`);
+  assertRefusedWith(quotesOf({ format_id: 'fmt-a1', text: 'We started a small bakery', note: 'x' }), `${Q_PATH}[0].note: unknown key`);
+});
+
+test('the same words appear once among a person\'s quotes, and the lead quote may be one of them', () => {
+  assertRefusedWith(quotesOf(
+    { format_id: 'fmt-a1', text: 'We started a small bakery' },
+    { format_id: 'fmt-a1', text: 'we started a   small bakery' },
+  ), `${Q_PATH}[1].text: the same words as ${Q_PATH}[0].text`);
+  assertAccepted(quotesOf(
+    { format_id: 'fmt-a1', text: 'We started a small bakery' },
+    { format_id: 'fmt-a2', text: 'A good team is built one person at a time' },
+  ));
+});
+
+// --- role, company and LinkedIn -------------------------------------------
+
+test('a role or company in the file stands in for the portal\'s, and is plain text of up to 120 characters or null', () => {
+  // The bio is left out here: it may draw on the role and company, which these change.
+  const profileOf = (field, value) => file => { personA(file)[field] = value; personA(file).bio = null; };
+  assertAccepted(file => { profileOf('role', 'Owner')(file); personA(file).company = null; });
+  assertAccepted(profileOf('role', 'x'.repeat(120)));
+  assertRefusedWith(profileOf('role', 'x'.repeat(121)), `${A_PATH}.role: too long`);
+  assertRefusedWith(profileOf('company', ''), `${A_PATH}.company: empty`);
+  assertRefusedWith(profileOf('company', 'Corner Loaf '), `${A_PATH}.company: has leading or trailing whitespace`);
+  assertRefusedWith(profileOf('role', 'Owner\nBaker'), `${A_PATH}.role: has a line break`);
+  assertRefusedWith(profileOf('role', 'Owner \u{2013} Baker'), `${A_PATH}.role: has an em or en dash`);
+  assertRefusedWith(profileOf('role', 5), `${A_PATH}.role: not text or null`);
+  // The bio may draw on the role and company in the file, in place of the portal's.
+  const bio = 'Head Baker at Willow Loaves.';
+  assertRefusedWith(file => { personA(file).bio = bio; }, `${A_PATH}.bio: 3 capitalized words ${NOT_IN_SOURCES}`);
+  assertAccepted(file => { personA(file).bio = bio; personA(file).role = 'Head Baker'; personA(file).company = 'Willow Loaves'; });
+  assertRefusedWith(file => { personA(file).bio = 'Founder of Corner Loaf Bakery.'; personA(file).company = null; }, `${A_PATH}.bio: 2 capitalized words ${NOT_IN_SOURCES}`);
+});
+
+test('a LinkedIn address has the form the site\'s other profiles use', () => {
+  assertAccepted(file => { personA(file).linkedin_url = 'https://www.linkedin.com/in/corner-loaf_baker2'; });
+  for (const bad of [
+    'https://linkedin.com/in/cornerloaf', 'http://www.linkedin.com/in/cornerloaf', 'https://www.linkedin.com/in/cornerloaf/',
+    'https://www.linkedin.com/company/cornerloaf', 'https://www.linkedin.com/in/cl', 'https://www.linkedin.com/in/corner loaf',
+    'https://www.linkedin.com.example.com/in/cornerloaf', 'https://www.linkedin.com/in/cornerloaf?trk=x', 'javascript:alert(1)',
+  ]) {
+    assertRefusedWith(file => { personA(file).linkedin_url = bad; }, `${A_PATH}.linkedin_url: not a LinkedIn profile address of the form https://www.linkedin.com/in/<name>`);
+  }
+  assertRefusedWith(file => { personA(file).linkedin_url = null; }, `${A_PATH}.linkedin_url: not text`);
 });
 
 // --- the bio --------------------------------------------------------------

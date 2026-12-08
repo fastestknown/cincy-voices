@@ -9,13 +9,15 @@
 //   auditReport(...)    the audit as text, for the batch folder
 //
 // verify asks signed out, with no cookies and no keys. After a go-live the profile, a topic page
-// and the year page must show each clip, its public video address must answer, and each headshot
-// file must answer and show on the profile. After a takedown or a withdrawal it checks the
-// reverse. Either way the private version of each clip must still play with a freshly signed
+// and the year page must show each clip, its public video address must answer, each headshot
+// file must answer and show on the profile, and each quote must show on the profile. A quote is
+// looked for by its own id, since its words are also in the transcript of the clip they come
+// from. After a takedown or a withdrawal it checks the reverse. Either way the private version of each clip must still play with a freshly signed
 // link, because the portal plays it. An answer that is not clear (no connection, a server error,
 // a redirect) leaves that check "not checked", never passed.
 //
-// The audit changes nothing. It reports a live item the rules no longer pass, a live or staged
+// The audit changes nothing. It reports a live item the rules no longer pass (for a quote: its
+// owner, the clip it comes from, and its public row against what was approved), a live or staged
 // clip whose video or public video ID is gone, a public video ID or a headshot file that has
 // neither a staged nor a live row, a live or staged headshot whose file is missing, and a public
 // row and the ledger that disagree. It is also the check on anything done by hand.
@@ -27,7 +29,7 @@ import { PUBLIC_HEADSHOT_BUCKET } from './headshot-store.mjs';
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const YEAR_PAGE = '/2026';
 // What a profile page shows of the values a staged profile sets.
-const SHOWN_ON_PROFILE = Object.freeze({ name: 'name', role: 'role', company: 'company', hero_quote: 'lead quote' });
+const SHOWN_ON_PROFILE = Object.freeze({ name: 'name', role: 'role', company: 'company', hero_quote: 'lead quote', linkedin_url: 'LinkedIn link' });
 const REQUEST_TIMEOUT_MS = 20_000;
 const PAGE = new Set(['shows', 'lacks', 'gone']);
 // The answers that show an address no longer serves: missing (404, 410), refused (403), or the
@@ -67,6 +69,9 @@ const valueOnPage = (value) => ({ any: [...new Set([htmlText(value), value])] })
 const idOnPage = (id) => ({ any: [id] });
 // A link, as an attribute or inside the page's data, and not the start of a longer address.
 const linkOnPage = (path) => ({ any: [`${path}"`, `${path}\\"`, `${path}?`, `${path}#`] });
+// A profile value as the page shows it: a LinkedIn address as a whole link, so a shorter address is
+// never found inside a longer one; anything else as the page writes it.
+const shownOnPage = (key, value) => (key === 'linkedin_url' ? linkOnPage(value) : valueOnPage(value));
 
 const holds = (text, find) => find.any.some((needle) => text.includes(needle));
 
@@ -141,13 +146,15 @@ export function verifyChecks({ kind, plan, snapshot, site, storageOrigin } = {})
       if (row.item_kind === 'profile') {
         const values = isObject(row.leader_values) ? row.leader_values : {};
         const keys = Object.keys(SHOWN_ON_PROFILE).filter((key) => filled(values[key]));
-        for (const key of keys) page(`profile ${SHOWN_ON_PROFILE[key]}`, path, 'shows', valueOnPage(values[key]));
+        for (const key of keys) page(`profile ${SHOWN_ON_PROFILE[key]}`, path, 'shows', shownOnPage(key, values[key]));
         // A profile that changes nothing a page shows: its page must still be there, with their name.
         const name = leaders.get(row.leader_id)?.name;
         if (keys.length === 0) page('profile name', filled(name) ? path : null, 'shows', filled(name) ? valueOnPage(name) : undefined);
       } else if (row.item_kind === 'headshot') {
         file('headshot file answers', row.headshot_path, 'plays');
         page('headshot', path, 'shows', idOnPage(row.headshot_path));
+      } else if (row.item_kind === 'quote') {
+        page(`quote "${row.quote_text}"`, path, 'shows', idOnPage(row.public_quote_id));
       } else {
         const title = titleOf(row);
         page(`clip "${title}"`, path, 'shows', idOnPage(row.mux_playback_id));
@@ -170,6 +177,8 @@ export function verifyChecks({ kind, plan, snapshot, site, storageOrigin } = {})
       } else if (held.item_kind === 'headshot') {
         file('held headshot file removed', held.headshot_path, 'stopped');
         page('held headshot', path, 'lacks', idOnPage(held.headshot_path));
+      } else if (held.item_kind === 'quote') {
+        page(`held quote "${row.quote_text}"`, path, 'lacks', idOnPage(row.public_quote_id));
       }
     }
   }
@@ -207,6 +216,10 @@ export function verifyChecks({ kind, plan, snapshot, site, storageOrigin } = {})
       file('headshot file removed', shot.headshot_path, 'stopped');
       if (restored.get(shot.leader_id)?.restore?.visibility !== 'private') page('headshot', profilePath(shot.leader_id), 'lacks', idOnPage(shot.headshot_path));
     }
+    for (const quote of plan.quotes ?? []) {
+      const what = quote.quote_text ? `quote "${quote.quote_text}"` : 'quote';
+      if (restored.get(quote.leader_id)?.restore?.visibility !== 'private') page(what, profilePath(quote.leader_id), 'lacks', idOnPage(quote.public_quote_id));
+    }
     for (const row of plan.leaders) {
       const path = profilePath(row.leader_id);
       if (row.restore.visibility === 'private') {
@@ -217,9 +230,11 @@ export function verifyChecks({ kind, plan, snapshot, site, storageOrigin } = {})
       for (const key of Object.keys(SHOWN_ON_PROFILE).filter((name) => Object.hasOwn(row.restore, name))) {
         const before = row.current[key];
         const after = row.restore[key];
-        // A value taken back cannot be looked for inside the value put back in its place.
-        if (filled(before) && !(filled(after) && after.includes(before))) page(`profile ${SHOWN_ON_PROFILE[key]} taken back`, path, 'lacks', valueOnPage(before));
-        if (filled(after)) page(`profile ${SHOWN_ON_PROFILE[key]} put back`, path, 'shows', valueOnPage(after));
+        // A value taken back cannot be looked for inside the value put back in its place. A link is
+        // matched whole, so it can.
+        const inside = key !== 'linkedin_url' && filled(after) && after.includes(before);
+        if (filled(before) && !inside) page(`profile ${SHOWN_ON_PROFILE[key]} taken back`, path, 'lacks', shownOnPage(key, before));
+        if (filled(after)) page(`profile ${SHOWN_ON_PROFILE[key]} put back`, path, 'shows', shownOnPage(key, after));
       }
     }
     for (const item of plan.staged) {
@@ -362,6 +377,7 @@ export function auditFindings({ snapshot, evaluation, assets, files } = {}) {
   const live = state.ledger.filter((row) => row.takedown_at === null);
   const liveClips = live.filter((row) => row.item_kind === 'clip');
   const liveShots = live.filter((row) => row.item_kind === 'headshot');
+  const liveQuotes = live.filter((row) => row.item_kind === 'quote');
   const stagedNow = state.staged.filter((row) => row.status === 'staged');
   const ledger = new Map(state.ledger.map((row) => [row.id, row]));
   const shown = new Map(state.clips.map((row) => [row.ledger_id, row]));
@@ -381,8 +397,30 @@ export function auditFindings({ snapshot, evaluation, assets, files } = {}) {
   for (const finding of rules.headshots) {
     add('no_longer_qualifies', `live headshot of ${names.get(finding.participant_id) ?? 'someone not in this snapshot'}`, reasonText(finding.reasons, finding.details, { ...PERSON_REASONS, ...HEADSHOT_REASONS }));
   }
-  if (rules.not_checked > 0) {
-    add('not_checked', `${rules.not_checked} live item${rules.not_checked === 1 ? '' : 's'}`, 'their people are outside this snapshot, so the rules did not check them. Take a snapshot of everyone and audit again.');
+  // A live quote passes while its owner qualifies, the clip it comes from is not confidential, and
+  // its public row is still what was approved. A quote of someone outside this snapshot is not checked.
+  const people = new Map(evaluation.people.map((person) => [person.participant_id, person]));
+  const judgedClips = new Map(evaluation.clips.map((item) => [item.format_id, item]));
+  const shownQuotes = new Map(state.quotes.map((row) => [row.ledger_id, row]));
+  const stagedById = new Map(state.staged.map((row) => [row.id, row]));
+  const quoteName = (row) => {
+    const text = shownQuotes.get(row.id)?.quote_text ?? stagedById.get(row.staged_item_id)?.quote_text ?? null;
+    return `live quote of ${whose(row)}${text ? ` ("${text}")` : ''}`;
+  };
+  let quotesNotChecked = 0;
+  for (const row of liveQuotes) {
+    const owner = people.get(row.participant_id);
+    if (!owner) {
+      quotesNotChecked += 1;
+      continue;
+    }
+    if (owner.eligible !== true) add('no_longer_qualifies', quoteName(row), `Its owner does not qualify now (${owner.reasons.join(', ')}).`);
+    if (judgedClips.get(row.format_id)?.reasons.includes('client_confidential')) add('no_longer_qualifies', quoteName(row), 'The clip it comes from is listed as confidential.');
+    if (shownQuotes.get(row.id) && shownQuotes.get(row.id).fingerprint_ok !== true) add('no_longer_qualifies', quoteName(row), 'The public row no longer matches what was approved.');
+  }
+  const notChecked = rules.not_checked + quotesNotChecked;
+  if (notChecked > 0) {
+    add('not_checked', `${notChecked} live item${notChecked === 1 ? '' : 's'}`, 'their people are outside this snapshot, so the rules did not check them. Take a snapshot of everyone and audit again.');
   }
 
   // The video host.
@@ -422,6 +460,11 @@ export function auditFindings({ snapshot, evaluation, assets, files } = {}) {
     const row = ledger.get(clip.ledger_id);
     if (!row || row.takedown_at !== null) add('shown_not_live', `public clip "${clip.title}"`, 'it shows on the site with no live ledger row');
   }
+  for (const row of liveQuotes) if (!shownQuotes.has(row.id)) add('live_not_shown', quoteName(row), 'the ledger says it is live, and no public quote row shows it');
+  for (const quote of state.quotes) {
+    const row = ledger.get(quote.ledger_id);
+    if (!row || row.takedown_at !== null || row.item_kind !== 'quote') add('shown_not_live', `public quote "${quote.quote_text}"`, 'it shows on the site with no live ledger row');
+  }
 
   // The public headshot bucket.
   const inBucket = new Set(files);
@@ -451,6 +494,7 @@ export function auditFindings({ snapshot, evaluation, assets, files } = {}) {
     counts: {
       live_clips: liveClips.length,
       live_headshots: liveShots.length,
+      live_quotes: liveQuotes.length,
       staged: stagedNow.length,
       assets: Object.keys(assets).length,
       files: inBucket.size,
@@ -461,7 +505,7 @@ export function auditFindings({ snapshot, evaluation, assets, files } = {}) {
 export function auditReport({ findings, counts }, { capturedAt, auditedAt }) {
   const lines = ['# Audit of what is public', ''];
   lines.push(`Snapshot taken ${capturedAt}; audited ${auditedAt}. Nothing was changed.`, '');
-  lines.push(`Live: ${count(counts.live_clips, 'clip')} and ${count(counts.live_headshots, 'headshot')}. Staged: ${count(counts.staged, 'item')}.`);
+  lines.push(`Live: ${count(counts.live_clips, 'clip')}, ${count(counts.live_headshots, 'headshot')} and ${count(counts.live_quotes ?? 0, 'quote')}. Staged: ${count(counts.staged, 'item')}.`);
   lines.push(`The video host was asked about ${count(counts.assets, 'asset')}, and the public headshot bucket holds ${count(counts.files, 'file')}.`, '');
   lines.push(`## Findings (${findings.length})`, '');
   for (const finding of findings) lines.push(`- ${finding.what}: ${finding.detail} [${finding.code}]`);

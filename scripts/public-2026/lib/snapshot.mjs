@@ -46,20 +46,22 @@ const LEADER_COLUMNS = PUBLIC_LEADER_COLUMNS.split(',');
 const LEDGER_COLUMNS = [
   'id', 'item_kind', 'is_drill', 'leader_id', 'participant_id', 'on_camera_participant_ids',
   'format_id', 'review_version', 'source_deliverable_id', 'mux_asset_id', 'mux_playback_id',
-  'public_clip_id', 'headshot_path', 'content_sha256', 'permission_basis', 'evidence', 'packet_id', 'approved_by', 'approved_at',
-  'go_live_id', 'staged_item_id', 'published_at', 'published_by', 'takedown_at', 'takedown_reason', 'takedown_by',
+  'public_clip_id', 'public_quote_id', 'headshot_path', 'content_sha256', 'permission_basis', 'evidence', 'packet_id',
+  'approved_by', 'approved_at', 'go_live_id', 'staged_item_id', 'published_at', 'published_by', 'takedown_at', 'takedown_reason', 'takedown_by',
 ];
 const PUBLIC_CLIP_TABLE_COLUMNS = [
   'id', 'ledger_id', 'leader_id', 'event_year', 'kind', 'title', 'transcript', 'duration_ms',
   'mux_playback_id', 'topic_id', 'display_order', 'published_at',
 ];
+const PUBLIC_QUOTE_TABLE_COLUMNS = ['id', 'ledger_id', 'leader_id', 'event_year', 'quote_text', 'display_order', 'published_at'];
 // A staged item as the snapshot carries it. The transcript itself stays in the database: the
-// snapshot holds its hash and length, as for a public clip.
+// snapshot holds its hash and length, as for a public clip. A quote's words are carried whole:
+// the tools compare them with what is proposed, live or taken down.
 const STAGED_COLUMNS = [
   'id', 'item_kind', 'is_drill', 'leader_id', 'participant_id', 'on_camera_participant_ids',
   'staging_run_id', 'format_id', 'review_version', 'mux_asset_id', 'mux_playback_id',
   'public_clip_id', 'event_year', 'kind', 'title', 'duration_ms', 'topic_id', 'display_order',
-  'headshot_path', 'source_deliverable_id', 'leader_values', 'content_sha256', 'evidence',
+  'quote_text', 'public_quote_id', 'headshot_path', 'source_deliverable_id', 'leader_values', 'content_sha256', 'evidence',
   'staged_by', 'staged_at', 'status', 'status_at', 'withdrawn_reason', 'withdrawn_by',
 ];
 // The owner's words stay in the database too.
@@ -122,6 +124,7 @@ const SITE_TABLES = {
 const PUBLIC_2026_TABLES = {
   'public.cincy_voices_leaders': [HEADSHOT_PATH],
   'public.cincy_voices_public_clips': PUBLIC_CLIP_TABLE_COLUMNS,
+  'public.cincy_voices_public_quotes': PUBLIC_QUOTE_TABLE_COLUMNS,
   'public.cincy_voices_publication_ledger': LEDGER_COLUMNS,
   'public.cincy_voices_staged_items': [...STAGED_COLUMNS, 'transcript'],
   'public.cincy_voices_go_lives': GO_LIVE_COLUMNS,
@@ -134,6 +137,7 @@ const PORTAL_FUNCTIONS = [
 ];
 const PUBLIC_2026_FUNCTIONS = [
   'public.cincy_voices_public_clip_fingerprint(text,text,integer,text,text,text,integer,uuid)',
+  'public.cincy_voices_public_quote_fingerprint(text,text,integer,text)',
 ];
 
 export function sha256Hex(text) {
@@ -232,6 +236,13 @@ export function publicStateSql() {
                                        from public.cincy_voices_publication_ledger lg where lg.id = pc.ledger_id)
                 ) order by pc.leader_id, pc.display_order, pc.id), '[]'::jsonb)
                   from public.cincy_voices_public_clips pc),
+      'quotes', (select coalesce(jsonb_agg(jsonb_build_object(
+${PUBLIC_QUOTE_TABLE_COLUMNS.map((c) => `                  ${sqlText(c)}, pq.${c}`).join(',\n')},
+                  'fingerprint_ok', (select lg.content_sha256 = public.cincy_voices_public_quote_fingerprint(
+                                        lg.format_id, lg.review_version, pq.event_year::integer, pq.quote_text)
+                                       from public.cincy_voices_publication_ledger lg where lg.id = pq.ledger_id)
+                ) order by pq.leader_id, pq.display_order, pq.id), '[]'::jsonb)
+                  from public.cincy_voices_public_quotes pq),
       'ledger', (select coalesce(jsonb_agg(jsonb_build_object(
 ${LEDGER_COLUMNS.map((c) => `                  ${sqlText(c)}, lg.${c}`).join(',\n')}
                 ) order by lg.published_at, lg.id), '[]'::jsonb)
@@ -242,9 +253,12 @@ ${STAGED_COLUMNS.map((c) => `                  ${sqlText(c)}, s.${c}`).join(',\n
                   'transcript_sha256', case when s.transcript is null then null
                     else pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(s.transcript, 'UTF8')), 'hex') end,
                   'transcript_chars', pg_catalog.char_length(s.transcript),
-                  'fingerprint_ok', case when s.item_kind = 'clip' then s.content_sha256 = public.cincy_voices_public_clip_fingerprint(
+                  'fingerprint_ok', case s.item_kind
+                                      when 'clip' then s.content_sha256 = public.cincy_voices_public_clip_fingerprint(
                                        s.format_id, s.review_version, s.event_year::integer, s.kind, s.title,
-                                       s.transcript, s.duration_ms, s.topic_id) end
+                                       s.transcript, s.duration_ms, s.topic_id)
+                                      when 'quote' then s.content_sha256 = public.cincy_voices_public_quote_fingerprint(
+                                       s.format_id, s.review_version, s.event_year::integer, s.quote_text) end
                 ) order by s.staged_at, s.id), '[]'::jsonb)
                   from public.cincy_voices_staged_items s),
       'go_lives', (select coalesce(jsonb_agg(jsonb_build_object(
@@ -903,11 +917,15 @@ const PUBLIC_STATE = {
     duration_ms: 'integer', mux_playback_id: 'string', topic_id: 'uuid?', display_order: 'integer',
     published_at: 'timestamp', transcript_sha256: 'hex64', transcript_chars: 'integer', fingerprint_ok: 'boolean?',
   }],
+  quotes: [{
+    id: 'uuid', ledger_id: 'uuid', leader_id: 'uuid', event_year: 'integer', quote_text: 'string',
+    display_order: 'integer', published_at: 'timestamp', fingerprint_ok: 'boolean?',
+  }],
   ledger: [{
     id: 'uuid', item_kind: 'string', is_drill: 'boolean', leader_id: 'uuid', participant_id: 'uuid?',
     on_camera_participant_ids: ['uuid'], format_id: 'text?', review_version: 'text?',
     source_deliverable_id: 'uuid?', mux_asset_id: 'text?', mux_playback_id: 'text?', public_clip_id: 'uuid?',
-    headshot_path: 'text?', content_sha256: 'hex64', permission_basis: 'string', evidence: 'object',
+    public_quote_id: 'uuid?', headshot_path: 'text?', content_sha256: 'hex64', permission_basis: 'string', evidence: 'object',
     packet_id: 'string', approved_by: 'string', go_live_id: 'uuid', staged_item_id: 'uuid',
     approved_at: 'timestamp', published_at: 'timestamp', published_by: 'string', takedown_at: 'timestamp?',
     takedown_reason: 'text?', takedown_by: 'text?',
@@ -916,7 +934,8 @@ const PUBLIC_STATE = {
     id: 'uuid', item_kind: 'string', is_drill: 'boolean', leader_id: 'uuid', participant_id: 'uuid?',
     on_camera_participant_ids: ['uuid'], staging_run_id: 'string', format_id: 'text?', review_version: 'text?',
     mux_asset_id: 'text?', mux_playback_id: 'text?', public_clip_id: 'uuid?', event_year: 'integer?', kind: 'text?',
-    title: 'text?', duration_ms: 'integer?', topic_id: 'uuid?', display_order: 'integer?', headshot_path: 'text?',
+    title: 'text?', duration_ms: 'integer?', topic_id: 'uuid?', display_order: 'integer?', quote_text: 'text?',
+    public_quote_id: 'uuid?', headshot_path: 'text?',
     source_deliverable_id: 'uuid?', leader_values: 'object?', content_sha256: 'hex64', evidence: 'object',
     staged_by: 'string', staged_at: 'timestamp', status: 'string', status_at: 'timestamp',
     withdrawn_reason: 'text?', withdrawn_by: 'text?', transcript_sha256: 'hex64?', transcript_chars: 'integer?',

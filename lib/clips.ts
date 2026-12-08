@@ -1,11 +1,17 @@
 // One clip shape for both years, plus the small rules that decide what is shown.
 // Pure: no database, no environment. Imports types only, so tests can load it directly.
-import type { PublicClipRow, Segment, WordTimestamp } from './types';
+import type { ProfileQuote, PublicClipRow, PublicQuoteRow, Segment, WordTimestamp } from './types';
 
 // The columns the public key may read from cincy_voices_public_clips. The table has
 // one more column it may not read, so a wildcard read is refused. Every read uses this.
 export const PUBLIC_CLIP_COLUMNS =
   'id,leader_id,event_year,kind,title,transcript,duration_ms,mux_playback_id,topic_id,display_order,published_at';
+
+// The same for cincy_voices_public_quotes: every column except the ledger link.
+export const PUBLIC_QUOTE_COLUMNS = 'id,leader_id,event_year,quote_text,display_order,published_at';
+
+// The most quotes one profile shows.
+export const PROFILE_QUOTE_LIMIT = 8;
 
 // The first event, and the cohort value its leaders carry.
 export const FIRST_EVENT_YEAR = 2025;
@@ -142,6 +148,17 @@ export function visibleQuotes<T extends { segment_id?: string | null }>(
   showableSegmentIds: Set<string>
 ): T[] {
   return quotes.filter(quote => !quote.segment_id || showableSegmentIds.has(quote.segment_id));
+}
+
+// The quotes a profile shows: the 2026 quotes first, in the order given, then the 2025 ones,
+// up to the limit. Each keeps its own ID, so a check of the page can find a 2026 quote by its
+// public quote ID.
+export function profileQuotes(
+  newer: Pick<PublicQuoteRow, 'id' | 'quote_text'>[],
+  older: Pick<ProfileQuote, 'id' | 'quote_text'>[],
+  limit: number = PROFILE_QUOTE_LIMIT
+): ProfileQuote[] {
+  return [...newer, ...older].slice(0, limit).map(({ id, quote_text }) => ({ id, quote_text }));
 }
 
 // A leader's lead quote and hover clip are taken from their lead clip. When that clip is

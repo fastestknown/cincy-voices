@@ -19,7 +19,7 @@
 //   go-live-brief  --batch <id>
 //   go-live-plan   --batch <id> --approved-by <name> --approved-at <time> --words-file <file> --run-by <name> [--hold <hold>]...
 //   withdraw-plan  --batch <id> --item <staged item id>... --reason <text> --by <name>
-//   takedown-plan  --batch <id> (--person <id> | --clip <format id> | --headshot <id>) --reason <text> --by <name>
+//   takedown-plan  --batch <id> (--person <id> | --clip <format id> | --headshot <id> | --quote <public quote id>) --reason <text> --by <name>
 //   prepare        --batch <id> --op <operation> --proof <dry run error text> [--env-file <file>]
 //   confirm        --batch <id> --op <operation> --read-back <hex> [--env-file <file>]
 //   verify         --batch <id> --op <operation> --site <site address> --env-file <file>
@@ -379,7 +379,7 @@ function stagePlanCommand(argv, opts) {
   const items = plan.people.flatMap((person) => person.items);
   const count = (kind) => items.filter((item) => item.item_kind === kind).length;
   console.log(`staging run ${runId} planned`);
-  console.log(`  ${people(plan.people.length)}: ${plural(count('profile'), 'profile')}, ${plural(count('headshot'), 'headshot')}, ${plural(count('clip'), 'clip')}`);
+  console.log(`  ${people(plan.people.length)}: ${plural(count('profile'), 'profile')}, ${plural(count('headshot'), 'headshot')}, ${plural(count('clip'), 'clip')}, ${plural(count('quote'), 'quote')}`);
   for (const person of plan.people) {
     for (const skipped of person.skipped) console.log(`  ${person.name}: ${skipped.what} left out (${skipped.why})`);
     for (const note of person.notes) console.log(`  ${person.name}: ${note}`);
@@ -647,9 +647,11 @@ function goLivePlanCommand(argv, opts) {
   });
   const op = `go-live-${goLiveId}`;
   const name = (id) => plan.names[id] ?? short(id);
-  console.log(`go-live ${op} planned: ${plural(plan.expected.profiles, 'profile')}, ${plural(plan.expected.headshots, 'headshot')}, ${plural(plan.expected.clips, 'clip')}`);
-  for (const item of plan.held) console.log(`  held, to be withdrawn: ${name(item.participant_id)}, ${item.item_kind}${item.title ? ` "${item.title}"` : ''}`);
-  for (const item of plan.stays) console.log(`  stays staged: ${name(item.participant_id)}, ${item.item_kind}${item.title ? ` "${item.title}"` : ''}: ${item.why.join('; ')}`);
+  console.log(`go-live ${op} planned: ${plural(plan.expected.profiles, 'profile')}, ${plural(plan.expected.headshots, 'headshot')}, ${plural(plan.expected.clips, 'clip')}, ${plural(plan.expected.quotes, 'quote')}`);
+  // A clip by its title, a quote by its words.
+  const what = (item) => `${item.item_kind}${item.title ? ` "${item.title}"` : item.quote_text ? ` "${item.quote_text}"` : ''}`;
+  for (const item of plan.held) console.log(`  held, to be withdrawn: ${name(item.participant_id)}, ${what(item)}`);
+  for (const item of plan.stays) console.log(`  stays staged: ${name(item.participant_id)}, ${what(item)}: ${item.why.join('; ')}`);
   writeOpPlan(batch, op, 'go-live', plan, opts);
 }
 
@@ -676,10 +678,10 @@ function withdrawPlanCommand(argv, opts) {
 }
 
 function takedownPlanCommand(argv, opts) {
-  const args = parseArgs(argv, { values: ['batch', 'person', 'clip', 'headshot', 'reason', 'by'] });
+  const args = parseArgs(argv, { values: ['batch', 'person', 'clip', 'headshot', 'quote', 'reason', 'by'] });
   const batch = need(args, 'batch');
-  const named = ['person', 'clip', 'headshot'].filter((key) => args[key] !== undefined);
-  if (named.length !== 1) throw new UsageError('name exactly one of --person, --clip or --headshot');
+  const named = ['person', 'clip', 'headshot', 'quote'].filter((key) => args[key] !== undefined);
+  if (named.length !== 1) throw new UsageError('name exactly one of --person, --clip, --headshot or --quote');
   const files = { snapshot: loadSnapshot(batch, opts), inputs: loadInputs(opts) };
   const now = clockNow(opts);
   const names = Object.fromEntries(judge(files, now).people.map((item) => [item.participant_id, item.name]));
@@ -696,13 +698,14 @@ function takedownPlanCommand(argv, opts) {
     names,
   });
   const name = (participantId) => plan.names[participantId] ?? (participantId ? short(participantId) : 'nobody on record');
-  const subject = plan.target.clip ? null : plan.target.person ?? plan.target.headshot;
+  const subject = plan.target.person ?? plan.target.headshot ?? null;
   console.log(`takedown takedown-${id} planned (reason: ${plan.reason})`);
   for (const clip of plan.clips) {
     const whose = subject && clip.participant_id !== subject ? `${name(clip.participant_id)}'s, with ${name(subject)} on camera` : name(clip.participant_id);
     console.log(`  clip "${clip.title ?? clip.format_id}" (${whose})`);
   }
   for (const shot of plan.headshots) console.log(`  headshot of ${name(shot.participant_id)}`);
+  for (const quote of plan.quotes) console.log(`  quote of ${name(quote.participant_id)}${quote.quote_text ? `: "${quote.quote_text}"` : ''}${quote.public_row ? '' : ' (no public row left)'}`);
   for (const leader of plan.leaders) {
     const keys = Object.keys(leader.restore);
     if (keys.length > 0) console.log(`  profile row put back: ${keys.join(', ')}`);
@@ -760,11 +763,11 @@ async function confirmCommand(argv, opts) {
     console.log(`  ${plural(removed, 'outside object')} removed`);
   }
   if (kind === 'go-live') {
-    console.log(`go-live confirmed: ${plural(plan.expected.profiles, 'profile')}, ${plural(plan.expected.headshots, 'headshot')}, ${plural(plan.expected.clips, 'clip')} published${plan.held.length > 0 ? `; ${plan.held.length} held and withdrawn` : ''}`);
+    console.log(`go-live confirmed: ${plural(plan.expected.profiles, 'profile')}, ${plural(plan.expected.headshots, 'headshot')}, ${plural(plan.expected.clips, 'clip')}, ${plural(plan.expected.quotes, 'quote')} published${plan.held.length > 0 ? `; ${plan.held.length} held and withdrawn` : ''}`);
   } else if (kind === 'withdraw') {
     console.log(`withdrawal confirmed: ${plural(plan.items.length, 'staged item')} withdrawn`);
   } else {
-    console.log(`takedown confirmed: ${plural(plan.clips.length, 'clip')}, ${plural(plan.headshots.length, 'headshot')} taken down${plan.staged.length > 0 ? `, ${plural(plan.staged.length, 'staged item')} withdrawn` : ''}`);
+    console.log(`takedown confirmed: ${plural(plan.clips.length, 'clip')}, ${plural(plan.headshots.length, 'headshot')}, ${plural(plan.quotes.length, 'quote')} taken down${plan.staged.length > 0 ? `, ${plural(plan.staged.length, 'staged item')} withdrawn` : ''}`);
   }
 }
 

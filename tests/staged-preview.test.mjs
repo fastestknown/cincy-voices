@@ -15,11 +15,12 @@ import {
 } from '../lib/preview-token.ts';
 import {
   mergeClipRows,
+  mergeQuoteRows,
   overlayLeaders,
   parseStagedPreview,
   sortLeadersByName,
 } from '../lib/staged-preview-merge.ts';
-import { PUBLIC_CLIP_COLUMNS } from '../lib/clips.ts';
+import { PUBLIC_CLIP_COLUMNS, PUBLIC_QUOTE_COLUMNS } from '../lib/clips.ts';
 import { PUBLIC_LEADER_COLUMNS } from '../lib/public-leader-columns.ts';
 
 const SECRET = 'made-up-preview-setting-for-tests-0001';
@@ -151,18 +152,26 @@ const clip = (patch = {}) => ({
   topic_id: null, display_order: 1, published_at: '2026-12-01T10:00:00+00:00', ...patch,
 });
 
-const parse = value => parseStagedPreview(value, PUBLIC_LEADER_COLUMNS, PUBLIC_CLIP_COLUMNS);
+const quote = (patch = {}) => ({
+  id: 'quote-1', leader_id: 'leader-new', event_year: 2026, quote_text: 'A made-up quote.',
+  display_order: 1, published_at: '2026-12-01T10:00:00+00:00', ...patch,
+});
+
+const parse = value => parseStagedPreview(value, PUBLIC_LEADER_COLUMNS, PUBLIC_CLIP_COLUMNS, PUBLIC_QUOTE_COLUMNS);
+const NONE = { leaders: [], clips: [], quotes: [] };
 
 test('the preview answer is read in exactly the shape the site reads live rows', () => {
   // The made-up rows carry exactly the columns the site reads, so these tests follow the lists.
   assert.deepEqual(Object.keys(leader()).sort(), PUBLIC_LEADER_COLUMNS.split(',').sort());
   assert.deepEqual(Object.keys(clip()).sort(), PUBLIC_CLIP_COLUMNS.split(',').sort());
+  assert.deepEqual(Object.keys(quote()).sort(), PUBLIC_QUOTE_COLUMNS.split(',').sort());
   const good = {
     leaders: [leader()],
     clips: [clip(), clip({ id: 'clip-2', kind: 'group', topic_id: 'topic-1', display_order: 2 })],
+    quotes: [quote(), quote({ id: 'quote-2', quote_text: 'Another made-up quote.', display_order: 2 })],
   };
   assert.deepEqual(parse(good), good);
-  assert.deepEqual(parse({ leaders: [], clips: [] }), { leaders: [], clips: [] });
+  assert.deepEqual(parse(NONE), NONE);
 });
 
 test('any other answer is an error for the owner, never half a preview', () => {
@@ -170,22 +179,35 @@ test('any other answer is an error for the owner, never half a preview', () => {
   const bad = [
     null, [], 'text', {},
     { leaders: [leader()] },
-    { leaders: [leader()], clips: [], extra: true },
-    { leaders: {}, clips: [] },
-    { leaders: [{ ...leader(), visibility: 'public' }], clips: [] },
-    { leaders: [{ ...leader(), vault_token: 'made-up' }], clips: [] },
-    { leaders: [noId], clips: [] },
-    { leaders: [leader({ id: 7 })], clips: [] },
-    { leaders: [leader({ cohort: null })], clips: [] },
-    { leaders: [leader(), leader()], clips: [] },
-    { leaders: [leader()], clips: [{ ...clip(), extra: 1 }] },
-    { leaders: [leader()], clips: [clip({ kind: 'other' })] },
-    { leaders: [leader()], clips: [clip({ event_year: 2026.5 })] },
-    { leaders: [leader()], clips: [clip({ duration_ms: '42000' })] },
-    { leaders: [leader()], clips: [clip({ topic_id: 3 })] },
-    { leaders: [leader()], clips: [clip({ mux_playback_id: null })] },
-    { leaders: [leader()], clips: [clip({ leader_id: 'someone-not-listed' })] },
-    { leaders: [], clips: [clip()] },
+    // The answer before quotes went through the pipeline: a database without them is an error.
+    { leaders: [leader()], clips: [] },
+    { leaders: [leader()], clips: [], quotes: [], extra: true },
+    { leaders: {}, clips: [], quotes: [] },
+    { leaders: [leader()], clips: [], quotes: {} },
+    { leaders: [{ ...leader(), visibility: 'public' }], clips: [], quotes: [] },
+    { leaders: [{ ...leader(), vault_token: 'made-up' }], clips: [], quotes: [] },
+    { leaders: [noId], clips: [], quotes: [] },
+    { leaders: [leader({ id: 7 })], clips: [], quotes: [] },
+    { leaders: [leader({ cohort: null })], clips: [], quotes: [] },
+    { leaders: [leader(), leader()], clips: [], quotes: [] },
+    { leaders: [leader()], clips: [{ ...clip(), extra: 1 }], quotes: [] },
+    { leaders: [leader()], clips: [clip({ kind: 'other' })], quotes: [] },
+    { leaders: [leader()], clips: [clip({ event_year: 2026.5 })], quotes: [] },
+    { leaders: [leader()], clips: [clip({ duration_ms: '42000' })], quotes: [] },
+    { leaders: [leader()], clips: [clip({ topic_id: 3 })], quotes: [] },
+    { leaders: [leader()], clips: [clip({ mux_playback_id: null })], quotes: [] },
+    { leaders: [leader()], clips: [clip({ leader_id: 'someone-not-listed' })], quotes: [] },
+    { leaders: [], clips: [clip()], quotes: [] },
+    { leaders: [leader()], clips: [], quotes: [{ ...quote(), ledger_id: 'made-up' }] },
+    { leaders: [leader()], clips: [], quotes: [{ ...quote(), segment_id: null }] },
+    { leaders: [leader()], clips: [], quotes: [quote({ quote_text: '' })] },
+    { leaders: [leader()], clips: [], quotes: [quote({ quote_text: '   ' })] },
+    { leaders: [leader()], clips: [], quotes: [quote({ quote_text: null })] },
+    { leaders: [leader()], clips: [], quotes: [quote({ display_order: 1.5 })] },
+    { leaders: [leader()], clips: [], quotes: [quote({ event_year: '2026' })] },
+    { leaders: [leader()], clips: [], quotes: [quote({ published_at: null })] },
+    { leaders: [leader()], clips: [], quotes: [quote({ leader_id: 'someone-not-listed' })] },
+    { leaders: [], clips: [], quotes: [quote()] },
   ];
   for (const value of bad) assert.equal(parse(value), null, JSON.stringify(value));
 });
@@ -198,7 +220,12 @@ test('with no preview the live rows come back untouched', () => {
   assert.equal(overlayLeaders(live, null, () => true), live);
   const rows = [clip()];
   assert.equal(mergeClipRows(rows, null), rows);
-  assert.equal(mergeClipRows(rows, { leaders: [], clips: [] }), rows);
+  assert.equal(mergeClipRows(rows, NONE), rows);
+  const quotes = [quote()];
+  assert.equal(mergeQuoteRows(quotes, null, 'leader-new'), quotes);
+  assert.equal(mergeQuoteRows(quotes, NONE, 'leader-new'), quotes);
+  // Staged quotes of someone else leave this person's rows as they were.
+  assert.equal(mergeQuoteRows(quotes, { ...NONE, quotes: [quote({ id: 'q-other', leader_id: 'leader-other' })] }, 'leader-new'), quotes);
 });
 
 test('a staged row replaces the live one; a new person is added only where the page asks', () => {
@@ -206,6 +233,7 @@ test('a staged row replaces the live one; a new person is added only where the p
   const preview = {
     leaders: [leader({ id: 'b', name: 'Blair', role: 'A new role' }), leader({ id: 'c', name: 'Casey', slug: 'casey' })],
     clips: [],
+    quotes: [],
   };
   assert.deepEqual(overlayLeaders(live, preview).map(r => [r.id, r.role]), [['a', 'A made-up role'], ['b', 'A new role']]);
   assert.deepEqual(overlayLeaders(live, preview, () => true).map(r => r.id), ['a', 'b', 'c']);
@@ -231,10 +259,33 @@ test('staged clips join the live ones in the order the database reads them', () 
       clip({ id: 'live-1', display_order: 9, title: 'Not this one' }),
       clip({ id: 'staged-0', display_order: 1, published_at: '2026-05-01T00:00:00+00:00' }),
     ],
+    quotes: [],
   };
   const merged = mergeClipRows(live, preview);
   assert.deepEqual(merged.map(r => r.id), ['staged-0', 'live-1', 'staged-1', 'live-2']);
   assert.equal(merged.find(r => r.id === 'live-1').title, 'A made-up title');
+});
+
+test("a person's staged quotes join their live ones in the order the database reads them", () => {
+  const live = [
+    quote({ id: 'live-1', display_order: 1, published_at: '2026-06-01T00:00:00+00:00' }),
+    quote({ id: 'live-2', display_order: 3 }),
+  ];
+  const preview = {
+    leaders: [],
+    clips: [],
+    quotes: [
+      quote({ id: 'staged-1', display_order: 2 }),
+      quote({ id: 'live-1', display_order: 9, quote_text: 'Not this one.' }),
+      quote({ id: 'staged-0', display_order: 1, published_at: '2026-05-01T00:00:00+00:00' }),
+      quote({ id: 'someone-else', leader_id: 'leader-other', display_order: 0 }),
+    ],
+  };
+  const merged = mergeQuoteRows(live, preview, 'leader-new');
+  assert.deepEqual(merged.map(r => r.id), ['staged-0', 'live-1', 'staged-1', 'live-2']);
+  assert.equal(merged.find(r => r.id === 'live-1').quote_text, 'A made-up quote.');
+  assert.deepEqual(mergeQuoteRows([], preview, 'leader-other').map(r => r.id), ['someone-else']);
+  assert.deepEqual(live.map(r => r.id), ['live-1', 'live-2']);
 });
 
 // ── Where the preview must never reach ────────────────

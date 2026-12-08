@@ -42,6 +42,7 @@ import {
   SITE_ORIGIN,
   STORAGE_ORIGIN,
   applyGoLive,
+  applyTakedown,
   itemsOf,
   later,
   stageWorld,
@@ -89,23 +90,6 @@ const takedown = (world, target, extra = {}) => buildTakedown({
   snapshot: world.snapshot, target, reason: 'owner_request', by: 'Sample Owner', takedownId: TAKEDOWN, nonce: NONCE, now: NOW_3,
   names: { [RETURNING]: 'Robin Returning', [NEWCOMER]: 'Nell Newcomer', [GUEST]: 'Gus Guest' }, ...extra,
 });
-
-// What a confirmed takedown leaves in the database, applied to a snapshot.
-function applyTakedown(snapshot, plan, at) {
-  return later(snapshot, snapshot.captured_at, (next) => {
-    const state = next.public_state;
-    const down = new Set([...plan.clips, ...plan.headshots].map((row) => row.ledger_id));
-    state.clips = state.clips.filter((clip) => !down.has(clip.ledger_id));
-    for (const row of state.ledger) if (down.has(row.id)) Object.assign(row, { takedown_at: at, takedown_reason: plan.reason, takedown_by: plan.by });
-    const leaders = new Map(next.site.leaders.map((leader) => [leader.id, leader]));
-    for (const row of plan.leaders) Object.assign(leaders.get(row.leader_id), row.restore, { headshot_path: row.headshot_path_after });
-    for (const item of plan.staged) {
-      Object.assign(state.staged.find((row) => row.id === item.id), {
-        status: 'withdrawn', status_at: at, withdrawn_reason: `${STAGED_TAKEDOWN_PREFIX}${plan.reason}`, withdrawn_by: plan.by,
-      });
-    }
-  });
-}
 
 // Runs a command that must be refused; returns what it printed first and the error.
 async function refused(t, argv, opts) {
@@ -505,7 +489,7 @@ test('a go-live plan edited after it was planned or after its proof is refused a
   await assert.rejects(() => run(t, ['confirm', '--batch', BATCH, '--op', op, '--read-back', goLiveSql(JSON.parse(edited)).expected], opts), changed);
   fs.writeFileSync(planFile, original);
   const confirmed = await run(t, ['confirm', '--batch', BATCH, '--op', op, '--read-back', goLiveSql(goLive).expected], opts);
-  assert.equal(confirmed.at(-1), 'go-live confirmed: 1 profile, 1 headshot, 5 clips published');
+  assert.equal(confirmed.at(-1), 'go-live confirmed: 1 profile, 1 headshot, 5 clips, 0 quotes published');
 });
 
 // ---------------------------------------------------------------------------------------------

@@ -1,7 +1,9 @@
 import { supabase } from './supabase';
 import { PUBLIC_LEADER_COLUMNS } from './public-leader-columns';
 import {
+  PROFILE_QUOTE_LIMIT,
   PUBLIC_CLIP_COLUMNS,
+  PUBLIC_QUOTE_COLUMNS,
   clipFromPublicRow,
   clipsFromSources,
   hideWithheldLead,
@@ -9,14 +11,15 @@ import {
   leaderYears,
   mergeClipStats,
   mergeTopicCounts,
+  profileQuotes,
   visibleQuotes,
   yearMark,
 } from './clips';
 import type { Clip } from './clips';
 import { getStagedPreview } from './staged-preview';
-import { mergeClipRows, overlayLeaders, sortLeadersByName } from './staged-preview-merge';
+import { mergeClipRows, mergeQuoteRows, overlayLeaders, sortLeadersByName } from './staged-preview-merge';
 import type { StagedPreview } from './staged-preview-merge';
-import type { Leader, Topic, Segment, Quote, LeaderWithTopics, PublicClipRow, ThreadItemWithContent, TopicWithStats, VaultSegment, VaultSource } from './types';
+import type { Leader, Topic, Segment, Quote, LeaderWithTopics, ProfileQuote, PublicClipRow, PublicQuoteRow, ThreadItemWithContent, TopicWithStats, VaultSegment, VaultSource } from './types';
 
 // Live stream footage doesn't always show people -- exclude from video display
 const LIVE_STREAM_SOURCE_ID = '4a9daf4b-35ff-4529-b72d-7ced6245ffdb';
@@ -53,6 +56,25 @@ async function getPublicClipRows(preview: StagedPreview | null): Promise<PublicC
     return mergeClipRows([], preview);
   }
   return mergeClipRows((data ?? []) as PublicClipRow[], preview);
+}
+
+// ── 2026 public quotes ────────────────────────────────
+
+// One person's 2026 quotes, live plus staged in the preview, in the order the database reads
+// them. A failed read is logged and treated as "no live 2026 quotes", so 2025 quotes still render.
+async function getPublicQuoteRows(leaderId: string, preview: StagedPreview | null): Promise<PublicQuoteRow[]> {
+  const { data, error } = await supabase
+    .from('cincy_voices_public_quotes')
+    .select(PUBLIC_QUOTE_COLUMNS)
+    .eq('leader_id', leaderId)
+    .order('display_order')
+    .order('published_at');
+
+  if (error) {
+    console.error('Could not read 2026 public quotes:', error.message);
+    return mergeQuoteRows([], preview, leaderId);
+  }
+  return mergeQuoteRows((data ?? []) as PublicQuoteRow[], preview, leaderId);
 }
 
 // True once any 2026 clip is live. Until then the site shows no year marks,
@@ -308,15 +330,20 @@ export async function getLeaderTopicCounts(leaderId: string): Promise<{ topic: T
   }));
 }
 
-export async function getLeaderQuotes(leaderId: string): Promise<Quote[]> {
-  const { data } = await supabase
-    .from('cincy_voices_quotes')
-    .select('*')
-    .eq('leader_id', leaderId)
-    .limit(8);
+// A profile's quotes: the 2026 ones first (in the preview, with the staged ones), then the 2025
+// ones the quote rule lets show, up to the limit.
+export async function getLeaderQuotes(leaderId: string): Promise<ProfileQuote[]> {
+  const [newer, { data }] = await Promise.all([
+    getStagedPreview().then(preview => getPublicQuoteRows(leaderId, preview)),
+    supabase
+      .from('cincy_voices_quotes')
+      .select('*')
+      .eq('leader_id', leaderId)
+      .limit(PROFILE_QUOTE_LIMIT),
+  ]);
 
   const quotes = (data ?? []) as Quote[];
-  return visibleQuotes(quotes, await getShowableSegmentIds(quotes.map(q => q.segment_id)));
+  return profileQuotes(newer, visibleQuotes(quotes, await getShowableSegmentIds(quotes.map(q => q.segment_id))));
 }
 
 export async function getLeaderStats(leaderId: string): Promise<{ clipCount: number; totalMinutes: number }> {
@@ -503,13 +530,14 @@ export async function getBrollPlaybackIds(): Promise<string[]> {
 
 export async function getGlobalStats(): Promise<{ leaders: number; clips: number; quotes: number; topics: number }> {
   const preview = await getStagedPreview();
-  const [leaders, clips, quotes, topics, quotesFromClips, publicClips] = await Promise.all([
+  const [leaders, clips, quotes, topics, quotesFromClips, publicClips, publicQuotes] = await Promise.all([
     supabase.from('cincy_voices_leaders').select('id', { count: 'exact', head: true }),
     supabase.from('cincy_voices_segments').select('id', { count: 'exact', head: true }).not('mux_playback_id', 'is', null).neq('source_id', LIVE_STREAM_SOURCE_ID).neq('usage_rights', WITHHELD).gte('clip_quality_score', 5),
     supabase.from('cincy_voices_quotes').select('id', { count: 'exact', head: true }),
     supabase.from('cincy_voices_topics').select('id', { count: 'exact', head: true }),
     supabase.from('cincy_voices_quotes').select('id, segment_id').not('segment_id', 'is', null),
     getPublicClipRows(preview),
+    supabase.from('cincy_voices_public_quotes').select('id', { count: 'exact', head: true }),
   ]);
 
   // In the preview, everyone the go-live makes public is counted too.
@@ -525,10 +553,14 @@ export async function getGlobalStats(): Promise<{ leaders: number; clips: number
   const shownLinked = visibleQuotes(linked, await getShowableSegmentIds(linked.map(q => q.segment_id)));
   const hiddenQuotes = linked.length - shownLinked.length;
 
+  // A staged quote is never live yet: its future ID is used once, and leaves the preview when
+  // it goes live. So the staged ones simply add to the live count.
+  const newerQuotes = (publicQuotes.count ?? 0) + (preview?.quotes.length ?? 0);
+
   return {
     leaders: (leaders.count ?? 0) + newLeaders,
     clips: (clips.count ?? 0) + publicClips.length,
-    quotes: Math.max(0, (quotes.count ?? 0) - hiddenQuotes),
+    quotes: Math.max(0, (quotes.count ?? 0) - hiddenQuotes) + newerQuotes,
     topics: topics.count ?? 0,
   };
 }
