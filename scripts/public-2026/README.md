@@ -85,6 +85,16 @@ one level up, in `docs/review-packets/public-2026/`, while a command runs.
 returns to a file, and pass the file to `snapshot-save`. Every publishing command reads the
 newest snapshot, and refuses one older than 15 minutes, so take a new one right before each plan.
 
+The inputs file, `docs/review-packets/public-2026/inputs.json`, holds what only the owner can
+confirm (its form is at the top of `lib/inputs.mjs`), with the owner's words and the time for
+each confirmation. Check it before a packet:
+
+    inputs-check [--batch <id>]
+
+It prints `inputs ok` when the file is well formed, then, person by person, what is still missing.
+With `--batch` it also reads the newest snapshot and the proposals, names each person and judges
+them by the packet's rules. Its output names people: keep it in the terminal.
+
 ## 2. Stage (G7)
 
 Staging puts the approved content in the database where only the preview can read it. Visitors

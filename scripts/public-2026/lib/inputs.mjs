@@ -6,7 +6,7 @@
 //     "people": {
 //       "<participant id>": {
 //         "match":     { "public_leader_id": "<uuid, or null for someone new in 2026>", "confirmed_at": "..." },
-//         "profile":   { "role": "...", "company": "...", "confirmed_at": "..." },
+//         "profile":   { "role": "...", "company": "<text, or null for none>", "confirmed_at": "..." },
 //         "delivery":  { "notice_at": "...", "gmail_message_id": "...", "confirmed_at": "..." },
 //         "exception": { "reference": "...", "recorded_at": "..." },
 //         "headshot":  { "deliverable_id": "<uuid>", "use_retouched": true },
@@ -17,8 +17,17 @@
 //       "<clip family>": { "participants": ["<participant id>"], "others": [{ "label": "...", "cleared": true }], "confirmed_at": "..." }
 //     },
 //     "on_camera_overrides": { "<format id>": { "participants": ["<participant id>"], "confirmed_at": "..." } },
-//     "confidential_clips": ["<format id>"]
+//     "confidential_clips": ["<format id>"],
+//     "confirmations": [{ "at": "...", "words": "...", "about": "..." }]
 //   }
+//
+// A company of null says the owner confirmed that the person has none.
+//
+// `confirmations` keeps the owner's words: `at` is when they said them, `words` is what they said,
+// word for word, and `about` is what they were answering. It is the one optional key at the top.
+// When it is there, every confirmed_at in the file must be the `at` of one of its entries, written
+// the same way, so each confirmation carries the owner's words and the date. A file without it is still read;
+// confirmationsWithoutWords lists what it leaves unsupported, and inputs-check prints that.
 //
 // `restage` is the owner's word that what was taken down at someone's request may be staged
 // again: the clip or headshot taken down, or everything of theirs after a person's takedown. It
@@ -94,21 +103,28 @@ const timestamp = scalar(value => (isTimestamp(value) ? null : 'not a timestamp 
 const uuid = scalar(value => (isUuid(value) ? null : 'not a uuid'));
 const uuidOrNull = scalar(value => (value === null || isUuid(value) ? null : 'not a uuid or null'));
 const trimmedText = scalar(textProblem);
+const trimmedTextOrNull = scalar(value => {
+  if (value === null) return null;
+  return typeof value === 'string' ? textProblem(value) : 'not text or null';
+});
 const flag = scalar(value => (typeof value === 'boolean' ? null : 'not true or false'));
 
-// `value` must be an object with exactly the fields in `fields` (name -> check). Returns false
-// when it is not an object at all.
-function checkFields(value, fields, path, errors) {
+// `value` must be an object with exactly the fields in `fields` (name -> check), and may also have
+// those in `optional`. Returns false when it is not an object at all.
+function checkFields(value, fields, path, errors, optional = {}) {
   if (!isObject(value)) {
     errors.push(`${path}: not an object`);
     return false;
   }
   for (const key of Object.keys(value)) {
-    if (!Object.hasOwn(fields, key)) errors.push(`${child(path, key)}: unknown key`);
+    if (!Object.hasOwn(fields, key) && !Object.hasOwn(optional, key)) errors.push(`${child(path, key)}: unknown key`);
   }
   for (const [name, check] of Object.entries(fields)) {
     if (Object.hasOwn(value, name)) check(value[name], child(path, name), errors);
     else errors.push(`${child(path, name)}: missing`);
+  }
+  for (const [name, check] of Object.entries(optional)) {
+    if (Object.hasOwn(value, name)) check(value[name], child(path, name), errors);
   }
   return true;
 }
@@ -179,7 +195,7 @@ function checkNamed(value, fields, path, errors, extraRule) {
 
 const PERSON_SECTIONS = {
   match: { public_leader_id: uuidOrNull, confirmed_at: timestamp },
-  profile: { role: trimmedText, company: trimmedText, confirmed_at: timestamp },
+  profile: { role: trimmedText, company: trimmedTextOrNull, confirmed_at: timestamp },
   delivery: { notice_at: timestamp, gmail_message_id: trimmedText, confirmed_at: timestamp },
   exception: { reference: trimmedText, recorded_at: timestamp },
   headshot: { deliverable_id: uuid, use_retouched: flag },
@@ -217,12 +233,71 @@ const TOP_LEVEL = {
   confidential_clips: (value, path, errors) => checkUniqueList(value, path, errors, textProblem),
 };
 
+const CONFIRMATION_FIELDS = { at: timestamp, words: trimmedText, about: trimmedText };
+
+// The owner's words: a list of entries, no two at the same time as written.
+function checkConfirmations(value, path, errors) {
+  if (!Array.isArray(value)) {
+    errors.push(`${path}: not a list`);
+    return;
+  }
+  const firstAt = new Map();
+  value.forEach((entry, index) => {
+    const entryPath = `${path}[${index}]`;
+    if (!checkFields(entry, CONFIRMATION_FIELDS, entryPath, errors) || !isTimestamp(entry.at)) return;
+    if (firstAt.has(entry.at)) errors.push(`${entryPath}.at: the same time as [${firstAt.get(entry.at)}]`);
+    else firstAt.set(entry.at, index);
+  });
+}
+
+const OPTIONAL_TOP_LEVEL = { confirmations: checkConfirmations };
+
+// Every confirmed_at in the file, as { path, participant_id, at }, in file order. participant_id
+// is null for a roster or an override. Reads only what has the expected shape, so any value is safe.
+function confirmedAtFields(value) {
+  const found = [];
+  const add = (path, participantId, holder) => {
+    if (isObject(holder) && Object.hasOwn(holder, 'confirmed_at')) found.push({ path: `${path}.confirmed_at`, participant_id: participantId, at: holder.confirmed_at });
+  };
+  if (isObject(value) && isObject(value.people)) {
+    for (const [id, person] of Object.entries(value.people)) {
+      if (!isObject(person)) continue;
+      for (const section of ['match', 'profile', 'delivery']) add(child(child('people', id), section), id, person[section]);
+    }
+  }
+  for (const key of ['group_rosters', 'on_camera_overrides']) {
+    if (!isObject(value) || !isObject(value[key])) continue;
+    for (const [name, entry] of Object.entries(value[key])) add(child(key, name), null, entry);
+  }
+  return found;
+}
+
+// The times the confirmations list carries, as written, or null when the file has no list.
+function confirmationTimes(value) {
+  if (!isObject(value) || !Array.isArray(value.confirmations)) return null;
+  return new Set(value.confirmations.filter(entry => isObject(entry) && isTimestamp(entry.at)).map(entry => entry.at));
+}
+
 // Never throws. `errors` is empty exactly when `ok` is true.
 export function validateInputs(value) {
   const errors = [];
-  if (isObject(value)) checkFields(value, TOP_LEVEL, '', errors);
-  else errors.push('(top level): not an object');
+  if (isObject(value)) {
+    checkFields(value, TOP_LEVEL, '', errors, OPTIONAL_TOP_LEVEL);
+    const times = confirmationTimes(value);
+    if (times !== null) {
+      for (const field of confirmedAtFields(value)) {
+        if (isTimestamp(field.at) && !times.has(field.at)) errors.push(`${field.path}: no entry in confirmations at this time`);
+      }
+    }
+  } else errors.push('(top level): not an object');
   return { ok: errors.length === 0, errors };
+}
+
+// The confirmations in a file that passed validateInputs that carry none of the owner's words:
+// every one of them when the file has no confirmations list. Each is { path, participant_id, at }.
+export function confirmationsWithoutWords(inputs) {
+  const times = confirmationTimes(inputs);
+  return confirmedAtFields(inputs).filter(field => times === null || !times.has(field.at));
 }
 
 function invalidInputs(errors) {

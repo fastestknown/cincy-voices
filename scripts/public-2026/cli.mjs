@@ -10,6 +10,7 @@
 //
 //   node scripts/public-2026/cli.mjs snapshot-sql    --batch <id> [--participants <id,id>] [--public-state skip]
 //   node scripts/public-2026/cli.mjs snapshot-save   --batch <id> --from <saved result> [--allow-partial] [--remove-source]
+//   node scripts/public-2026/cli.mjs inputs-check    [--batch <id>]
 //   node scripts/public-2026/cli.mjs assets          --batch <id> --env-file <portal env file>
 //   node scripts/public-2026/cli.mjs proposals-check --batch <id>
 //   node scripts/public-2026/cli.mjs packet          --batch <id> --env-file <portal env file> [--sequence <n>]
@@ -31,6 +32,7 @@ import path from 'node:path';
 import { evaluate, packetItems } from './lib/eligibility.mjs';
 import { readEnvFile } from './lib/env-file.mjs';
 import { isUuid, noticeValues } from './lib/inputs.mjs';
+import { inputsReport } from './lib/inputs-check.mjs';
 import {
   buildPacket,
   currentContent,
@@ -44,6 +46,7 @@ import {
 import {
   ET_DATE,
   HEADSHOTS_FILE,
+  INPUTS_FILE,
   MUX_KEY_ID,
   MUX_PRIVATE_KEY,
   PROPOSALS_FILE,
@@ -64,7 +67,7 @@ import {
   readBatchJson,
   sha256Bytes,
 } from './lib/cli-support.mjs';
-import { REPO_ROOT, batchDir, readPrivateFile, resolveInBatch, writePrivateFile } from './lib/paths.mjs';
+import { REPO_ROOT, batchDir, outputRoot, readPrivateFile, resolveInBatch, writePrivateFile } from './lib/paths.mjs';
 import { decodeSigningKey, previewLinks } from './lib/preview-links.mjs';
 import { PUBLISH_COMMANDS } from './lib/publish-commands.mjs';
 import { CAPTION_MAX_BYTES, captionObject, fetchPrivateObject, headshotObject, srtToText } from './lib/private-assets.mjs';
@@ -222,6 +225,69 @@ function snapshotSave(argv, opts) {
       console.log('  source result file left in place (only a saved connector result under the session folder is removed)');
     }
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The inputs file
+// ---------------------------------------------------------------------------------------------
+
+// Checks the inputs file and prints, person by person, what it still lacks (lib/inputs-check.mjs).
+// With --batch it also reads the batch's newest snapshot and its proposals, so that people are
+// named and judged by the rules the packet uses. Names and ids go to this terminal only; nothing
+// is written.
+function inputsCheck(argv, opts) {
+  const args = parseArgs(argv, { values: ['batch'] });
+  const file = path.join(outputRoot(opts), INPUTS_FILE);
+  const { inputs, found } = loadInputs(opts);
+  if (!found) throw new Error(`there is no inputs file at ${file}. Its shape is described in scripts/public-2026/lib/inputs.mjs.`);
+  let evaluation = null;
+  let proposals = null;
+  let snapshotFile = null;
+  if (args.batch !== undefined) {
+    const snapshot = loadSnapshot(args.batch, opts, { allowPartial: true });
+    snapshotFile = snapshot.file;
+    evaluation = evaluate({ snapshot: snapshot.doc, inputs, decisions: null, now: clockNow(opts).toISOString() });
+    proposals = readBatchJson(args.batch, PROPOSALS_FILE, opts, null).value;
+  }
+  const report = inputsReport({ inputs, evaluation, proposals });
+  const { counts } = report;
+
+  console.log(`inputs ok: ${people(counts.people)}, ${plural(counts.group_rosters, 'group roster')}, ${plural(counts.on_camera_overrides, 'on-camera list')}, ${plural(counts.confidential_clips, 'confidential clip')}`);
+  if (report.without_words.length > 0) {
+    const count = report.without_words.length;
+    console.log(`  ${count === 1 ? '1 confirmation carries' : `${count} confirmations carry`} none of the owner's words (the file has no confirmations list)`);
+  } else if (counts.confirmations === null) {
+    console.log('  nothing in the file is confirmed yet');
+  } else {
+    console.log(`  every confirmation carries the owner's words and date (${plural(counts.confirmations, 'statement')} of theirs recorded)`);
+  }
+  if (evaluation === null) {
+    console.log('  read from the file alone, so people are shown by participant id. Pass --batch <id> to name them and use the packet\'s rules.');
+  } else {
+    console.log(`checked against ${snapshotFile} (captured ${evaluation.snapshot.captured_at}) and ${proposals === null ? 'no proposals file' : 'the proposals'} in batch ${args.batch}`);
+  }
+
+  for (const person of report.people) {
+    const label = person.name ?? person.participant_id;
+    if (person.missing.length === 0) console.log(`  ${label}: nothing missing`);
+    else {
+      console.log(`  ${label}: still missing`);
+      for (const gap of person.missing) console.log(`    - ${gap}`);
+    }
+    for (const note of person.notes) console.log(`    note: ${note}`);
+  }
+  for (const gap of report.file_gaps) console.log(`  ${gap}`);
+  if (report.not_in_snapshot.length > 0) console.log(`  in the file but not in the snapshot: ${report.not_in_snapshot.join(', ')}`);
+  if (report.not_checked.length > 0) {
+    // Names, sorted; a name the snapshot holds more than once is shown once, with how many.
+    const named = new Map();
+    for (const name of report.not_checked) named.set(name, (named.get(name) ?? 0) + 1);
+    const names = [...named].map(([name, count]) => (count === 1 ? name : `${name} (${count} records)`));
+    console.log(`  not in this batch (in the snapshot, but not proposed and not in the file): ${names.join(', ')}`);
+  }
+
+  const incomplete = report.people.filter((person) => person.missing.length > 0).length;
+  console.log(`${people(report.people.length)} checked: ${report.people.length - incomplete} with nothing missing, ${incomplete} still missing something${report.file_gaps.length > 0 ? `; ${plural(report.file_gaps.length, 'roster or on-camera confirmation')} without words` : ''}`);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -465,6 +531,7 @@ function decisions(argv, opts) {
 const COMMANDS = {
   'snapshot-sql': snapshotSql,
   'snapshot-save': snapshotSave,
+  'inputs-check': inputsCheck,
   assets,
   'proposals-check': proposalsCheck,
   packet,

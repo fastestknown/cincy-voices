@@ -12,6 +12,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   INPUTS_SCHEMA_VERSION,
+  confirmationsWithoutWords,
   emptyInputs,
   isTimestamp,
   isUuid,
@@ -266,7 +267,9 @@ const BAD_FIELD_VALUES = [
   ['profile', 'role', ' Fractional Chief Sample Officer', 'has leading or trailing whitespace'],
   ['profile', 'role', 7, 'not text'],
   ['profile', 'company', 'Sample Works ', 'has leading or trailing whitespace'],
-  ['profile', 'company', null, 'not text'],
+  ['profile', 'company', '', 'empty'],
+  ['profile', 'company', 7, 'not text or null'],
+  ['profile', 'company', false, 'not text or null'],
   ['delivery', 'gmail_message_id', '', 'empty'],
   ['delivery', 'gmail_message_id', ' sample-message-0001', 'has leading or trailing whitespace'],
   ['delivery', 'gmail_message_id', 12, 'not text'],
@@ -290,6 +293,11 @@ test('each section field refuses a value of the wrong kind', () => {
 
 test('use_retouched may be false', () => {
   assert.equal(check(inputs => { inputs.people[FULL].headshot.use_retouched = false; }).ok, true);
+});
+
+test('a company of null is accepted, as a confirmed none, but a role of null is not', () => {
+  assert.deepEqual(check(inputs => { inputs.people[FULL].profile.company = null; }), { ok: true, errors: [] });
+  assertRefusedWith(inputs => { inputs.people[FULL].profile.role = null; }, `people.${FULL}.profile.role: not text`);
 });
 
 // One test per kind of bad timestamp, run against every field that holds one.
@@ -432,6 +440,141 @@ test('confidential clips are unique, trimmed, non-empty text', () => {
   assertRefusedWith(inputs => { inputs.confidential_clips = ['']; }, 'confidential_clips[0]: empty');
   assertRefusedWith(inputs => { inputs.confidential_clips = ['localtest-format-9 ']; }, 'confidential_clips[0]: has leading or trailing whitespace');
   assertRefusedWith(inputs => { inputs.confidential_clips = [9]; }, 'confidential_clips[0]: not text');
+});
+
+// --- confirmations: the owner's words --------------------------------------
+
+// Every confirmed_at in the fixture, as written, in the order the file has them.
+const FIXTURE_CONFIRMED = [
+  { path: `people.${FULL}.match.confirmed_at`, participant_id: FULL, at: '2026-12-01T15:30:00Z' },
+  { path: `people.${FULL}.profile.confirmed_at`, participant_id: FULL, at: '2026-12-01T10:31:00-05:00' },
+  { path: `people.${FULL}.delivery.confirmed_at`, participant_id: FULL, at: '2026-12-01T15:32:00+00:00' },
+  { path: `people.${NEW_IN_2026}.match.confirmed_at`, participant_id: NEW_IN_2026, at: '2026-12-01T15:40:00Z' },
+  { path: `people.${NEW_IN_2026}.profile.confirmed_at`, participant_id: NEW_IN_2026, at: '2026-12-01T15:41:00Z' },
+  { path: `people.${NEW_IN_2026}.delivery.confirmed_at`, participant_id: NEW_IN_2026, at: '2026-12-01T15:42:00Z' },
+  { path: `group_rosters.${FAMILY}.confirmed_at`, participant_id: null, at: '2026-12-02T10:00:00Z' },
+  { path: `on_camera_overrides.${FORMAT}.confirmed_at`, participant_id: null, at: '2026-12-02T10:05:00Z' },
+];
+// The last entry withWords adds: words about something no confirmed_at points to.
+const LAST = FIXTURE_CONFIRMED.length;
+
+// Gives the inputs one entry for each time the fixture confirms something, then one more.
+function withWords(inputs) {
+  inputs.confirmations = [
+    ...FIXTURE_CONFIRMED.map(({ at }, index) => ({ at, words: `Sample words ${index + 1}`, about: `Sample question ${index + 1}` })),
+    { at: '2026-12-03T09:00:00Z', words: 'Sample words about someone left out', about: 'Sample: who stays out of the file' },
+  ];
+}
+
+test('a file without confirmations is still accepted, and then no confirmation in it carries words', () => {
+  assert.equal(Object.hasOwn(FIXTURE, 'confirmations'), false);
+  assert.deepEqual(validateInputs(FIXTURE), { ok: true, errors: [] });
+  assert.deepEqual(confirmationsWithoutWords(FIXTURE), FIXTURE_CONFIRMED);
+  assert.deepEqual(confirmationsWithoutWords(emptyInputs()), []);
+});
+
+test('confirmations that carry every confirmed_at are accepted, and then nothing lacks words', () => {
+  const inputs = structuredClone(FIXTURE);
+  withWords(inputs);
+  assert.deepEqual(validateInputs(inputs), { ok: true, errors: [] });
+  assert.deepEqual(confirmationsWithoutWords(inputs), []);
+  assert.deepEqual(parseInputs(JSON.stringify(inputs)), inputs);
+});
+
+test('one entry carries every confirmation made at its time, and an entry no confirmed_at names is fine', () => {
+  const inputs = structuredClone(FIXTURE);
+  const at = '2026-12-08T12:40:46-05:00';
+  for (const id of [FULL, NEW_IN_2026]) {
+    for (const section of ['match', 'profile', 'delivery']) inputs.people[id][section].confirmed_at = at;
+  }
+  inputs.group_rosters[FAMILY].confirmed_at = at;
+  inputs.on_camera_overrides[FORMAT].confirmed_at = at;
+  inputs.confirmations = [
+    { at, words: 'Sample yes', about: 'Sample question' },
+    { at: '2026-12-08T12:44:17-05:00', words: 'Sample: leave someone out for now', about: 'Sample: who stays out of the file' },
+  ];
+  assert.deepEqual(validateInputs(inputs), { ok: true, errors: [] });
+  assert.deepEqual(confirmationsWithoutWords(inputs), []);
+});
+
+test('with a confirmations list, a confirmed_at with no entry at its time is refused, by path', () => {
+  for (const { path, at } of FIXTURE_CONFIRMED) {
+    assertRefusedWith(
+      inputs => {
+        withWords(inputs);
+        inputs.confirmations = inputs.confirmations.filter(entry => entry.at !== at);
+      },
+      `${path}: no entry in confirmations at this time`,
+    );
+  }
+  const inputs = structuredClone(FIXTURE);
+  withWords(inputs);
+  inputs.confirmations.shift();
+  assert.deepEqual(confirmationsWithoutWords(inputs), [FIXTURE_CONFIRMED[0]]);
+});
+
+test('an entry must give the time as the file writes it, not the same moment written another way', () => {
+  assertRefusedWith(
+    inputs => {
+      withWords(inputs);
+      inputs.confirmations.find(entry => entry.at === '2026-12-01T10:31:00-05:00').at = '2026-12-01T15:31:00Z';
+    },
+    `people.${FULL}.profile.confirmed_at: no entry in confirmations at this time`,
+  );
+});
+
+test('an empty confirmations list carries no words, so every confirmed_at is refused', () => {
+  assertRefusedWith(
+    inputs => { inputs.confirmations = []; },
+    ...FIXTURE_CONFIRMED.map(({ path }) => `${path}: no entry in confirmations at this time`),
+  );
+});
+
+test('confirmations must be a list of objects', () => {
+  for (const bad of [{}, 'text', null, 7, true]) {
+    assertRefusedWith(inputs => { inputs.confirmations = bad; }, 'confirmations: not a list');
+  }
+  for (const bad of [null, [], 'text', 7]) {
+    assertRefusedWith(inputs => { withWords(inputs); inputs.confirmations[LAST] = bad; }, `confirmations[${LAST}]: not an object`);
+  }
+});
+
+test('an entry has exactly at, words and about', () => {
+  for (const field of ['at', 'words', 'about']) {
+    assertRefusedWith(inputs => { withWords(inputs); delete inputs.confirmations[LAST][field]; }, `confirmations[${LAST}].${field}: missing`);
+  }
+  assertRefusedWith(inputs => { withWords(inputs); inputs.confirmations[LAST].by = 'Sample'; }, `confirmations[${LAST}].by: unknown key`);
+});
+
+test('an entry refuses a value of the wrong kind', () => {
+  const cases = [
+    ['at', '2026-12-03T09:00:00', 'not a timestamp with a zone'],
+    ['at', '2026-02-30T09:00:00Z', 'not a timestamp with a zone'],
+    ['at', null, 'not a timestamp with a zone'],
+    ['words', '', 'empty'],
+    ['words', ' Sample yes', 'has leading or trailing whitespace'],
+    ['words', 7, 'not text'],
+    ['about', '   ', 'empty'],
+    ['about', null, 'not text'],
+  ];
+  for (const [field, bad, reason] of cases) {
+    assertRefusedWith(inputs => { withWords(inputs); inputs.confirmations[LAST][field] = bad; }, `confirmations[${LAST}].${field}: ${reason}`);
+  }
+});
+
+test('two entries at the same time, as written, are refused', () => {
+  assertRefusedWith(
+    inputs => {
+      withWords(inputs);
+      inputs.confirmations.push({ at: FIXTURE_CONFIRMED[0].at, words: 'Sample other words', about: 'Sample other question' });
+    },
+    `confirmations[${LAST + 1}].at: the same time as [0]`,
+  );
+});
+
+test('confirmationsWithoutWords never throws, whatever it is given', () => {
+  const odd = [undefined, null, 0, 'text', [], {}, { people: null }, { people: { x: null, y: { match: 5 } } }, { group_rosters: [] }, { confirmations: 'x' }];
+  for (const value of odd) assert.ok(Array.isArray(confirmationsWithoutWords(value)));
 });
 
 // --- reporting ------------------------------------------------------------
