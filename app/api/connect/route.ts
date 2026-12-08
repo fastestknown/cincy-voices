@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { supabase } from '@/lib/supabase';
+import { saveLead } from '@/lib/leads';
 
 export async function POST(request: NextRequest) {
   const body = await request.json();
@@ -9,12 +9,10 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Missing required fields' }, { status: 400 });
   }
 
-  // Save lead to Supabase
-  const { error } = await supabase
-    .from('cincy_voices_leads')
-    .insert({ name, email, type, message: message || null });
+  // Save lead to Supabase, server side only (see lib/leads.ts)
+  const saved = await saveLead({ name, email, type, message: message || null });
 
-  if (error) {
+  if (!saved) {
     return NextResponse.json({ error: 'Failed to save' }, { status: 500 });
   }
 
