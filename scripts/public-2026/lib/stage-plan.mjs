@@ -48,6 +48,10 @@ export const PROFILE_KEYS = Object.freeze([
   'micro_clip_url', 'website_url', 'linkedin_url', 'downloads_enabled', 'headshot_drive_folder_id',
   'visibility',
 ]);
+
+// The lead quote, the 2025 lead clip the site checks it against, and the card video cut from that
+// clip. A takedown that takes a lead quote back puts all three back together.
+export const LEAD_KEYS = Object.freeze(['hero_quote', 'hero_segment_id', 'micro_clip_url']);
 const PROFILE_TAG = 'cv-staged-profile-v1';
 const BATCH_PART = '[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?';
 const RUN_ID = new RegExp(`^cv-stage-\\d{4}-\\d{2}-\\d{2}-${BATCH_PART}-\\d{3}$`);
@@ -139,6 +143,10 @@ export const LEADER_VALUE_SQL = `CASE k.key
 // their row holds; the expertise tags and website their row holds, so the preview shows them; and
 // nothing that points at 2025 media. Anyone else gets only what changes, and nothing when nothing
 // does. A null in the content means "keep what the site has".
+// A new lead quote for someone already on the site comes from one of their 2026 clips, so it is
+// unlinked from their 2025 lead clip and the card video cut from it: the site hides the lead
+// quote whenever the lead clip is withheld or unreadable, and a 2026 quote must not go with a
+// 2025 clip. That clip stays on their profile as one of their clips.
 export function profileValues(content, leader) {
   const quote = content.lead_quote === null ? null : content.lead_quote.text;
   if (content.new_to_site && leaderValue(leader, 'visibility') !== 'public') {
@@ -166,6 +174,12 @@ export function profileValues(content, leader) {
   change('role', content.role);
   change('company', content.company);
   change('hero_quote', quote);
+  if (Object.hasOwn(changes, 'hero_quote') && leaderValue(leader, 'hero_segment_id') !== null) {
+    changes.hero_segment_id = null;
+    // The snapshot does not carry the card video, so its old value reads as empty: a row that
+    // held one would make the go-live refuse rather than clear it unseen.
+    changes.micro_clip_url = null;
+  }
   change('bio_summary', content.bio);
   change('linkedin_url', content.linkedin_url ?? null);
   return Object.keys(changes).length > 0 ? changes : null;

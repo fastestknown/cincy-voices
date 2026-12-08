@@ -43,7 +43,7 @@ import {
   sqlUuid,
   sqlUuidArray,
 } from './sql.mjs';
-import { PLAN_SCHEMA_VERSION, PROFILE_KEYS, leaderValue, leftOutside, requireFreshSnapshot, withdrawStatements } from './stage-plan.mjs';
+import { LEAD_KEYS, PLAN_SCHEMA_VERSION, PROFILE_KEYS, leaderValue, leftOutside, requireFreshSnapshot, withdrawStatements } from './stage-plan.mjs';
 
 export const TAKEDOWN_PLAN_KIND = 'cv-public-2026-takedown-plan';
 const NONCE = /^[0-9a-f]{32}$/;
@@ -207,8 +207,9 @@ export function buildTakedown({ snapshot, snapshotSha256 = null, target, reason,
     notes.push(`${who} joined the site in 2026 and would have no clip left on it, so their profile goes back to private and their headshot${theirQuotes.length > 0 ? ' and quotes come' : ' comes'} down too (decision 26)`);
   }
 
-  // A clip that comes down takes back the lead quote it gave, on any profile that stays up. An
-  // older quote is put back only while the clip it came from is still live.
+  // A clip that comes down takes back the lead quote it gave, on any profile that stays up, and
+  // links the 2025 lead clip again where that quote had unlinked it. An older quote is put back
+  // only while the clip it came from is still live.
   const liveFormats = new Set(live.filter((row) => row.item_kind === 'clip').map((row) => row.format_id));
   const formatsDown = new Map();
   for (const row of clips) {
@@ -220,7 +221,7 @@ export function buildTakedown({ snapshot, snapshotSha256 = null, target, reason,
     const leader = leaders.get(leaderId);
     if (!leader) continue;
     const result = restoreValues(leader, published.filter((profile) => profile.leader_id === leaderId), {
-      keys: ['hero_quote'],
+      keys: LEAD_KEYS,
       undo: (profile) => {
         const source = profile.evidence?.lead_quote?.format_id ?? null;
         return source !== null && (formats.has(source) || !liveFormats.has(source));

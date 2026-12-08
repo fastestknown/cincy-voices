@@ -186,7 +186,10 @@ Two rules keep a profile whole:
 
 - A profile's lead quote comes from one of the person's clips. It goes live only with that clip,
   or while that clip is live already. Holding the clip, or the clip failing its check, keeps the
-  profile staged too, until it is staged again with another quote.
+  profile staged too, until it is staged again with another quote. For someone already on the
+  site, a new lead quote also unlinks their 2025 lead clip, which stays on the profile, so
+  withholding that clip later does not hide the 2026 quote. A takedown that takes the quote back
+  links the clip again.
 - Someone new to the site goes live all at once: their profile, a headshot and at least one clip
   of theirs, or nothing of theirs.
 

@@ -40,7 +40,7 @@ const NONCE = /^[0-9a-f]{32}$/;
 const BRIEF_GO_LIVE_ID = '00000000-0000-4000-8000-000000000000';
 const PROFILE_WORDS = {
   name: 'name', role: 'role', company: 'company', bio_summary: 'bio', hero_quote: 'lead quote',
-  expertise_tags: 'expertise tags', hero_segment_id: '2025 hero video', micro_clip_url: '2025 card video',
+  expertise_tags: 'expertise tags', hero_segment_id: 'link to the 2025 lead clip', micro_clip_url: '2025 card video',
   website_url: 'website', linkedin_url: 'LinkedIn', downloads_enabled: 'downloads',
   headshot_drive_folder_id: '2025 headshot folder', visibility: 'listed publicly',
 };

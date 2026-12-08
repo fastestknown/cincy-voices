@@ -65,9 +65,10 @@ const kinds = (person) => person.items.map((item) => (item.item_kind === 'clip' 
 const itemFor = (plan, formatOrKind, participantId = NEWCOMER) => itemsOf(plan)
   .find((item) => item.person.participant_id === participantId && (item.format_id === formatOrKind || item.item_kind === formatOrKind));
 
-// The sample batch staged: the snapshot after the plan's writes, taken at CAPTURE_2.
-function staged(change) {
-  const world = stageWorld();
+// The sample batch staged: the snapshot after the plan's writes, taken at CAPTURE_2. `batch`
+// changes the sample world before the plan is made.
+function staged(change, batch) {
+  const world = stageWorld({ change: batch });
   const snapshot = later(world.w.snapshot, CAPTURE_2, (s) => {
     s.public_state.staged = stagedRows(world.plan, { stagedAt: STAGED_AT });
     change?.(s);
@@ -82,8 +83,8 @@ const goLiveArgs = (world, extra = {}) => ({
 });
 
 // The sample batch live: everything staged went live at PUBLISHED; snapshot taken at CAPTURE_3.
-function live({ holds = [], change } = {}) {
-  const world = staged();
+function live({ holds = [], change, batch } = {}) {
+  const world = staged(undefined, batch);
   const goLive = buildGoLive(goLiveArgs(world, { holds }));
   const snapshot = later(applyGoLive(world.snapshot, goLive, { publishedAt: PUBLISHED }), CAPTURE_3, change);
   return { ...world, goLive, snapshot };
@@ -101,6 +102,14 @@ const takedown = (world, target, extra = {}) => buildTakedown({
 const NEW_CONTENT = {
   new_to_site: true, name: 'Nell Newcomer', role: 'Fractional CFO', company: 'Sample Books',
   bio: 'A short bio.', lead_quote: { format_id: N1, text: 'Listen first.' },
+};
+
+// Robin's 2025 lead clip, and a 2026 lead quote taken from their clip R1.
+const SEG_2025 = 'e2025000-0000-4000-8000-000000000001';
+const ROBIN_QUOTE = 'Usually the trouble is that nobody wrote down who decides what.';
+const robinLeads = (w) => {
+  w.proposals.people[RETURNING].lead_quote = { format_id: R1, text: ROBIN_QUOTE };
+  w.snapshot.site.leaders.find((row) => row.id === ROW_2025).hero_segment_id = SEG_2025;
 };
 
 test('someone new gets every public column set or cleared, keeping the links and tags on their row', () => {
@@ -124,6 +133,16 @@ test('anyone else gets only what changes, and nothing when nothing does', () => 
   assert.deepEqual(profileValues(NEW_CONTENT, leader(ROW_NEWCOMER, { visibility: 'public', name: 'Nell Newcomer' })), {
     role: 'Fractional CFO', company: 'Sample Books', hero_quote: 'Listen first.', bio_summary: 'A short bio.',
   });
+});
+
+test('a new lead quote for someone already on the site unlinks their 2025 lead clip and its card video', () => {
+  const row = leader(ROW_2025, { name: 'Robin Returning', hero_quote: 'Clarity is kind.', hero_segment_id: SEG_2025, visibility: 'public' });
+  const content = { new_to_site: false, name: 'Robin Returning', role: null, company: null, bio: null, lead_quote: { format_id: R1, text: ROBIN_QUOTE } };
+  assert.deepEqual(profileValues(content, row), { hero_quote: ROBIN_QUOTE, hero_segment_id: null, micro_clip_url: null });
+  // No lead clip to unlink: only the quote changes.
+  assert.deepEqual(profileValues(content, { ...row, hero_segment_id: null }), { hero_quote: ROBIN_QUOTE });
+  // No new quote: the lead clip stays linked.
+  assert.deepEqual(profileValues({ ...content, role: 'Fractional CEO', lead_quote: null }, row), { role: 'Fractional CEO' });
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -439,6 +458,20 @@ test('a clip that comes down takes back the lead quote it gave, and a later take
   assert.equal(Object.hasOwn(person.leaders[0].restore, 'hero_quote'), false);
   assert.deepEqual(person.leaders[0].changed_by_hand, []);
   assert.deepEqual(person.notes, []);
+});
+
+test('a returning person\'s new lead quote unlinks their 2025 lead clip, and the takedown of its clip links it again', () => {
+  const ready = staged(undefined, robinLeads);
+  const brief = goLiveBrief({ snapshot: ready.snapshot, inputs: ready.w.inputs, now: NOW_2 });
+  assert.match(brief.text, new RegExp(`- Profile: lead quote, link to the 2025 lead clip \\[profile:${RETURNING}\\]`));
+
+  const world = live({ batch: robinLeads });
+  const robin = world.snapshot.site.leaders.find((row) => row.id === ROW_2025);
+  assert.deepEqual([robin.hero_quote, robin.hero_segment_id, robin.micro_clip_url], [ROBIN_QUOTE, null, null]);
+
+  const plan = takedown(world, { clip: R1 });
+  assert.deepEqual(plan.leaders.find((row) => row.leader_id === ROW_2025)?.restore, { hero_quote: 'Clarity is kind.', hero_segment_id: SEG_2025 });
+  assert.ok(plan.notes.includes('the lead quote on Robin Returning came from a clip coming down, and goes back to the one before it'));
 });
 
 test('a headshot takedown leaves someone new public with no headshot, and there must be something to take down', () => {
