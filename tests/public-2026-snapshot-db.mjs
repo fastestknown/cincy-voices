@@ -151,10 +151,14 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cv-snaptest-'));
 const env = { CV_PUBLIC_2026_OUTPUT_ROOT: path.join(tmp, 'out') };
 const opts = { env };
 
-function takeSnapshot(batch, extraArgs = []) {
+// What the Supabase connector adds to every query it runs: a blank line, then three comment
+// lines. Every snapshot here is sent with them unless a check says otherwise.
+const CONNECTOR_TRAILER = '\n\n-- source: POST /mcp\n-- user: oauth:00000000-0000-4000-8000-000000000000\n-- date: 2026-12-08T12:00:00.000Z';
+
+function takeSnapshot(batch, extraArgs = [], { trailer = CONNECTOR_TRAILER } = {}) {
   quiet(() => main(['snapshot-sql', '--batch', batch, ...extraArgs], opts));
   const sql = fs.readFileSync(path.join(env.CV_PUBLIC_2026_OUTPUT_ROOT, batch, 'snapshot.sql'), 'utf8');
-  return { sql, result: psql(sql) };
+  return { sql, result: psql(sql + trailer) };
 }
 
 function saveSnapshot(batch, stdout, saveArgs = []) {
@@ -238,7 +242,7 @@ try {
 
     const [one, two, three] = doc.people;
     assert.equal(one.has_sign_in, true);
-    assert.equal(one.portal.owner_access, true);
+    assert.ok(!('owner_access' in one.portal), 'the portal access answer is not captured');
     assert.equal(one.portal.delivery_permission, true);
     assert.equal(one.portal.restricted, false);
     assert.deepEqual(one.granted, { content_license: true, name_likeness: true });
@@ -250,7 +254,6 @@ try {
     assert.equal(Date.parse(one.window.start), Date.parse('2026-11-20T15:00:00Z'));
     assert.equal(Date.parse(one.window.end), Date.parse('2026-11-27T15:00:00Z'));
     assert.equal(two.has_sign_in, false);
-    assert.equal(two.portal.owner_access, null);
     assert.equal(two.revocations.length, 1);
     assert.equal(two.notice_at, null);
     assert.equal(two.window, null);
@@ -276,8 +279,9 @@ try {
     ]);
     assert.deepEqual(solo.edit_jobs.map((j) => `${j.format_id}:${j.state}:${j.has_error}`),
       ['sample-solo-01-16x9:ready:false', 'sample-solo-01-9x16:clarify:true']);
-    assert.deepEqual(solo.edit_status.map((s) => `${s.format_id}:${s.state}:${s.result_version}`),
+    assert.deepEqual(solo.edit_jobs.map((j) => `${j.format_id}:${j.state}:${j.result_version}`),
       ['sample-solo-01-16x9:ready:v2', 'sample-solo-01-9x16:clarify:null']);
+    assert.ok(!('edit_status' in solo), 'the portal edit status is not captured');
     assert.deepEqual(solo.feedback.map((f) => `${f.format_id}@${f.review_version}`),
       ['sample-solo-01-16x9@v1', 'sample-solo-01-9x16@v1', 'sample-solo-01-16x9@v2']);
     assert.equal(solo.feedback[1].note, 'Please trim the start | a note with a bar and "quotes".');
@@ -294,7 +298,6 @@ try {
     assert.deepEqual(second.holds, []);
     assert.equal(second.holds_readable, false);
     assert.equal(second.version_window, null);
-    assert.deepEqual(second.edit_status, []);
     assert.equal(second.edit_jobs.length, 1);
     ok('clips carry version, video, captions, source window, holds, edits, feedback and their own window');
 
@@ -327,6 +330,19 @@ try {
     ok('an answer to a different query is refused');
   }
 
+  // 3b. Only the connector's comment lines are left out of the query hash.
+  {
+    const bare = takeSnapshot('bare', ['--public-state', 'skip'], { trailer: '' });
+    assert.equal(bare.result.status, 0, bare.result.stderr);
+    assert.doesNotThrow(() => saveSnapshot('bare', bare.result.stdout, ['--allow-partial']));
+    for (const [batch, extra] of [['extra-statement', '\n;'], ['extra-block-comment', '\n/* added */']]) {
+      const sent = takeSnapshot(batch, ['--public-state', 'skip'], { trailer: CONNECTOR_TRAILER + extra });
+      assert.equal(sent.result.status, 0, sent.result.stderr);
+      assert.throws(() => saveSnapshot(batch, sent.result.stdout, ['--allow-partial']), /different query/, batch);
+    }
+    ok('the connector comment lines are left out of the query hash, and anything else after the query is not');
+  }
+
   // 4. A portal function that tries to write is stopped by the database.
   {
     mustRun(WRITING_FUNCTION, 'installing the writing function');
@@ -336,6 +352,15 @@ try {
     assert.equal(mustRun('select count(*) from public.snapshot_test_log', 'counting').trim(), '0');
     mustRun(QUIET_FUNCTION, 'restoring the function');
     ok('a write hidden in a portal function is refused by the read-only transaction');
+  }
+
+  // 4b. The stand-in for the portal's access check locks rows the way the real one does, so a
+  //     read-only transaction refuses it. Every snapshot in this file runs with it in place.
+  {
+    const refused = psql(`begin read only; select public.cv2_private_review_owner_access('${ONE}'::uuid, 'sample-actor'); rollback;`);
+    assert.notEqual(refused.status, 0);
+    assert.match(refused.stderr, /cannot execute SELECT FOR SHARE in a read-only transaction/);
+    ok('the portal access check, which locks rows, is refused read-only, and no snapshot calls it');
   }
 
   // 5. With the public-2026 tables in place: the full snapshot.

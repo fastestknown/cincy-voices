@@ -61,7 +61,7 @@ test('the fixture is a complete, valid snapshot', () => {
 
 test('a missing field is refused and named', () => {
   const cases = [
-    [(d) => delete d.people[0].portal.owner_access, /snapshot\.people\[0\]\.portal\.owner_access: missing/],
+    [(d) => delete d.people[0].portal.delivery_permission, /snapshot\.people\[0\]\.portal\.delivery_permission: missing/],
     [(d) => delete d.people[0].releases[0].document_version, /snapshot\.people\[0\]\.releases\[0\]\.document_version: missing/],
     [(d) => delete d.clips[0].video, /snapshot\.clips\[0\]\.video: missing/],
     [(d) => delete d.clips[1].version_window, /snapshot\.clips\[1\]\.version_window: missing/],
@@ -105,7 +105,7 @@ test('a snapshot that was not taken read-only is refused', () => {
 
 test('whole-document rules', () => {
   let doc = copy();
-  doc.schema_version = 2;
+  doc.schema_version = 1; // the version that still carried the portal access answer
   refusedWith(doc, /snapshot\.schema_version/);
 
   doc = copy();
@@ -355,5 +355,19 @@ test('the commands write only under the output folder and refuse a changed query
   } finally {
     console.log = log;
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// The portal's access check locks the rows it reads, and a read-only transaction refuses the
+// lock, so the query must not call it or anything that runs it.
+test('the query calls no portal function that locks rows', () => {
+  for (const options of [{}, { publicState: 'skip' }, { notices: [NOTICE], participants: [ONE, TWO] }]) {
+    const sql = buildSnapshotSql(options);
+    for (const name of [
+      'cv2_private_review_owner_access', 'cv2_private_review_actor_allowed',
+      'cv2_private_review_format_allowed', 'cv2_attendee_edit_status',
+    ]) {
+      assert.ok(!sql.includes(name), `the query calls ${name}`);
+    }
   }
 });

@@ -111,7 +111,6 @@ export function person(id, leaderId, name, change = {}) {
     leader_id: leaderId,
     portal: {
       access_granted_at: '2026-11-10T16:00:00Z',
-      owner_access: true,
       delivery_permission: true,
       restricted: false,
       review_notified_at: null,
@@ -162,7 +161,6 @@ export function clip(formatId, owner, leaderId, change = {}) {
     membership: null,
     parent_review_version: null,
     siblings: [{ format_id: formatId, review_version: 'v1', aspect: '16x9', active: true }],
-    edit_status: [],
     edit_jobs: [],
     feedback: [],
     version_window: { ...WINDOW },
@@ -191,7 +189,7 @@ export function leader(id, change = {}) {
 export function baseSnapshot() {
   playbackNumber = 0;
   return {
-    schema_version: 1,
+    schema_version: 2,
     kind: 'cv-public-2026-snapshot',
     captured_at: CAPTURED,
     read_only: 'on',

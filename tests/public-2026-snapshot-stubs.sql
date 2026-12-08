@@ -82,6 +82,17 @@ CREATE TABLE public.cincy_voices_topics (id uuid PRIMARY KEY, slug text, name te
 -- carries the answers out.
 CREATE FUNCTION public.cv2_add_business_days(p_from timestamptz, p_days integer) RETURNS timestamptz
   LANGUAGE sql STABLE AS $$ SELECT p_from + make_interval(days => p_days + 2) $$;
+-- The portal's access check locks the rows it reads (SELECT ... FOR SHARE), and its edit
+-- status runs that check. A read-only transaction refuses the lock, so these two stubs lock
+-- the same way: the snapshot must never call either of them.
+CREATE FUNCTION public.cv2_private_review_owner_access(p_participant uuid, p_actor text) RETURNS boolean
+  LANGUAGE plpgsql AS $$
+  BEGIN
+    PERFORM 1 FROM public.cv2_participants p WHERE p.id = p_participant FOR SHARE;
+    RETURN EXISTS (SELECT 1 FROM public.cv2_participants p
+                    WHERE p.id = p_participant AND p.clerk_user_id = p_actor
+                      AND p.portal_access_granted_at IS NOT NULL);
+  END $$;
 CREATE FUNCTION public.cv2_attendee_edit_status(p_participant uuid, p_actor text)
   RETURNS TABLE (format_id text, parent text, revision integer, state text, result_version text)
   LANGUAGE sql AS $$
@@ -89,12 +100,7 @@ CREATE FUNCTION public.cv2_attendee_edit_status(p_participant uuid, p_actor text
       FROM cv2_trim_private.jobs j
       JOIN public.cv2_participants p ON p.id = j.participant
      WHERE j.participant = p_participant AND p.clerk_user_id = p_actor
-  $$;
-CREATE FUNCTION public.cv2_private_review_owner_access(p_participant uuid, p_actor text) RETURNS boolean
-  LANGUAGE sql AS $$
-    SELECT EXISTS (SELECT 1 FROM public.cv2_participants p
-                    WHERE p.id = p_participant AND p.clerk_user_id = p_actor
-                      AND p.portal_access_granted_at IS NOT NULL)
+       AND public.cv2_private_review_owner_access(p_participant, p_actor)
   $$;
 CREATE FUNCTION public.cv2_private_delivery_permission(p_participant uuid, p_cohort uuid) RETURNS boolean
   LANGUAGE sql AS $$ SELECT true $$;

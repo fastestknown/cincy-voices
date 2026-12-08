@@ -11,16 +11,26 @@
 // What makes the result trustworthy:
 //   - The first statement switches the transaction to read-only, so the database itself
 //     refuses any write, even one hidden inside a portal function.
+//   - It calls no portal function that locks rows, since a read-only transaction refuses the
+//     lock too. The portal's access check (`cv2_private_review_owner_access`) locks the rows it
+//     reads, and its edit status (`cv2_attendee_edit_status`) runs that check, so both are left
+//     out: the rules have not used portal access since decision 35, and every edit request is
+//     read straight from the jobs table (`edit_jobs`), which holds all the rows the edit status
+//     would have shown.
 //   - The database hashes the document it returns. A copy that differs by one byte is refused.
 //   - The database hashes the query text it actually ran. A query that differs from the
 //     generated one by one byte is refused, so a mistyped ID or notice time cannot slip in.
+//     The one thing left out of that hash is comment lines added after the final semicolon:
+//     the Supabase connector appends its own (source, user and date) to every query it runs.
+//     Anything else after the query, even an empty statement, still changes the hash.
 //
 // Pure: no file, network or environment access here. `cli.mjs` does the reading and writing.
 import { createHash } from 'node:crypto';
 import { isTimestamp, isUuid } from './inputs.mjs';
 import { PUBLIC_LEADER_COLUMNS } from '../../../lib/public-leader-columns.ts';
 
-export const SNAPSHOT_SCHEMA_VERSION = 1;
+// 2: the portal access answer and the portal's edit status are no longer captured.
+export const SNAPSHOT_SCHEMA_VERSION = 2;
 export const SNAPSHOT_KIND = 'cv-public-2026-snapshot';
 export const EVENT_YEAR = 2026;
 export const COHORT_SLUG = 'cincy-voices-2026';
@@ -118,8 +128,6 @@ const PUBLIC_2026_TABLES = {
 };
 const PORTAL_FUNCTIONS = [
   'public.cv2_add_business_days(timestamp with time zone,integer)',
-  'public.cv2_attendee_edit_status(uuid,text)',
-  'public.cv2_private_review_owner_access(uuid,text)',
   'public.cv2_private_delivery_permission(uuid,uuid)',
   'public.cv2_private_review_restricted(uuid,uuid)',
   'public.cv2_participant_granted(uuid,text)',
@@ -316,7 +324,8 @@ end
 $preflight$;
 
 -- Statement 3 returns one row: the document as text, its hash, the hash of this whole query
--- as the database received it, and padding that keeps the result out of the conversation.
+-- as the database received it (less only the comment lines a connector adds after the last
+-- semicolon), and padding that keeps the result out of the conversation.
 with notice (participant_id, notice_at) as (
     ${noticeRows}
 ),
@@ -341,8 +350,6 @@ person as materialized (
 ),
 person_checked as materialized (
   select p.*,
-         case when p.clerk_user_id is null then null
-              else public.cv2_private_review_owner_access(p.id, p.clerk_user_id) end as owner_access,
          public.cv2_private_delivery_permission(p.id, p.cohort_id) as delivery_permission,
          case when p.leader_id is null then null
               else public.cv2_private_review_restricted(p.id, p.leader_id) end as restricted,
@@ -370,12 +377,6 @@ moment_format as materialized (
     from public.cv2_private_review_formats f
    where f.event_year = ${EVENT_YEAR}
      and (f.participant_id, f.moment_id) in (select c.participant_id, c.moment_id from clip c)
-),
-edit_status as materialized (
-  select pc.id as participant_id, s.format_id, s.parent, s.revision, s.state, s.result_version
-    from person_checked pc
-   cross join lateral public.cv2_attendee_edit_status(pc.id, pc.clerk_user_id) s
-   where pc.clerk_user_id is not null
 ),
 doc as (
   select jsonb_build_object(
@@ -408,7 +409,6 @@ doc as (
                 'leader_id', p.leader_id,
                 'portal', jsonb_build_object(
                   'access_granted_at', p.portal_access_granted_at,
-                  'owner_access', p.owner_access,
                   'delivery_permission', p.delivery_permission,
                   'restricted', p.restricted,
                   'review_notified_at', p.review_notified_at,
@@ -525,16 +525,6 @@ doc as (
                               'active', mf.active) order by mf.format_id, mf.review_version), '[]'::jsonb)
                                from moment_format mf
                               where mf.participant_id = c.participant_id and mf.moment_id = c.moment_id),
-                'edit_status', (select coalesce(jsonb_agg(jsonb_build_object(
-                              'format_id', s.format_id,
-                              'parent', s.parent,
-                              'revision', s.revision,
-                              'state', s.state,
-                              'result_version', s.result_version) order by s.format_id, s.revision), '[]'::jsonb)
-                               from edit_status s
-                              where s.participant_id = c.participant_id
-                                and s.format_id in (select mf.format_id from moment_format mf
-                                                     where mf.participant_id = c.participant_id and mf.moment_id = c.moment_id)),
                 'edit_jobs', (select coalesce(jsonb_agg(jsonb_build_object(
                               'job_id', j.id,
                               'format_id', j.format_id,
@@ -611,7 +601,8 @@ doc as (
 )
 select doc.d::text as snapshot,
        pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(doc.d::text, 'UTF8')), 'hex') as snapshot_sha256,
-       pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(pg_catalog.current_query(), 'UTF8')), 'hex') as query_sha256,
+       pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
+         pg_catalog.regexp_replace(pg_catalog.current_query(), ';(\\s|-{2}[^\\n]*)*$', ';'), 'UTF8')), 'hex') as query_sha256,
        (select pg_catalog.string_agg(pg_catalog.md5(g::text), '') from pg_catalog.generate_series(1, ${PADDING_ROWS}) g) as padding
   from doc;`;
 }
@@ -750,7 +741,6 @@ const PERSON = {
   leader_id: 'uuid?',
   portal: {
     access_granted_at: 'timestamp?',
-    owner_access: 'boolean?',
     delivery_permission: 'boolean?',
     restricted: 'boolean?',
     review_notified_at: 'timestamp?',
@@ -829,7 +819,6 @@ const CLIP = {
   } },
   parent_review_version: 'text?',
   siblings: [{ format_id: 'string', review_version: 'string', aspect: 'text?', active: 'boolean' }],
-  edit_status: [{ format_id: 'string', parent: 'text?', revision: 'integer?', state: 'text?', result_version: 'text?' }],
   edit_jobs: [{
     job_id: 'uuid',
     format_id: 'string',

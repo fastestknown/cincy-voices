@@ -714,9 +714,10 @@ export function feedbackOnActiveVersions(clip) {
 
 // An edit request is closed when it was acknowledged or superseded, or when its result is the
 // version that is active now. Every other state is open, including ones this code has never seen.
+// The rows come straight from the portal's jobs table, every request on the clip's formats.
 function openEditRequests(clip, active) {
   const open = new Map();
-  for (const row of [...clip.edit_status, ...clip.edit_jobs]) {
+  for (const row of clip.edit_jobs) {
     if (CLOSED_EDIT_STATES.has(row.state)) continue;
     const result = row.result_version ?? null;
     if (row.state === 'ready' && result !== null && active.get(row.format_id) === result) continue;

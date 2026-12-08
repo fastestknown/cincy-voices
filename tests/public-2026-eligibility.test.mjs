@@ -102,7 +102,6 @@ function person(id, leaderId, change = {}) {
     leader_id: leaderId,
     portal: {
       access_granted_at: ACCESS,
-      owner_access: true,
       delivery_permission: true,
       restricted: false,
       review_notified_at: null,
@@ -152,7 +151,6 @@ function clip(formatId, owner, leaderId, change = {}) {
     membership: null,
     parent_review_version: null,
     siblings: [{ format_id: formatId, review_version: 'v1', aspect: '16x9', active: true }],
-    edit_status: [],
     edit_jobs: [],
     feedback: [],
     version_window: null,
@@ -180,7 +178,7 @@ function leader(id, change = {}) {
 
 function baseSnapshot() {
   return {
-    schema_version: 1,
+    schema_version: 2,
     kind: 'cv-public-2026-snapshot',
     captured_at: CAPTURED,
     read_only: 'on',
@@ -772,8 +770,6 @@ test('nothing waits on a delivery notice, portal access or a review window', () 
   const openWindow = { start: '2026-11-28T16:00:00Z', end: '2026-12-05T05:00:00Z' };
   const cases = {
     'no sign-in': ({ snapshot }) => { snapPerson(snapshot, RETURNING).has_sign_in = false; },
-    'the portal says no access': ({ snapshot }) => { snapPerson(snapshot, RETURNING).portal.owner_access = false; },
-    'the portal gave no answer on access': ({ snapshot }) => { snapPerson(snapshot, RETURNING).portal.owner_access = null; },
     'access never switched on': ({ snapshot }) => { snapPerson(snapshot, RETURNING).portal.access_granted_at = null; },
     'a review window that is still open': ({ snapshot }) => {
       Object.assign(snapPerson(snapshot, RETURNING), { notice_at: '2026-11-28T15:00:00Z', window: { ...openWindow } });
@@ -799,7 +795,6 @@ test('nothing waits on a delivery notice, portal access or a review window', () 
 test('a review marked restricted in the portal is shown, and holds nothing back', () => {
   const result = judged({ before: ({ snapshot }) => {
     snapPerson(snapshot, RETURNING).portal.restricted = true;
-    snapPerson(snapshot, RETURNING).portal.owner_access = false;
   } });
   assert.deepEqual(personIn(result, RETURNING).reasons, []);
   assert.deepEqual(personIn(result, RETURNING).warnings, ['review_restricted']);
@@ -959,9 +954,6 @@ const editWarnings = (before) => {
 test('open edit request: queued, rendering, needs detail, retrying or awaiting clarification', () => {
   for (const state of ['queued', 'rendering', 'needs_detail', 'retry', 'clarify']) {
     assert.deepEqual(editWarnings(({ snapshot }) => { snapClip(snapshot, SOLO).edit_jobs = [editJob(SOLO, state)]; }), ['open_edit_request'], `job ${state}`);
-    assert.deepEqual(editWarnings(({ snapshot }) => {
-      snapClip(snapshot, SOLO).edit_status = [{ format_id: SOLO, parent: 'sample-parent', revision: 1, state, result_version: null }];
-    }), ['open_edit_request'], `status ${state}`);
   }
 });
 
@@ -969,9 +961,6 @@ test('open edit request: a state nobody has seen counts as open', () => {
   for (const state of ['paused', 'READY', '']) {
     assert.deepEqual(editWarnings(({ snapshot }) => { snapClip(snapshot, SOLO).edit_jobs = [editJob(SOLO, state || 'unheard-of')]; }), ['open_edit_request'], state);
   }
-  assert.deepEqual(editWarnings(({ snapshot }) => {
-    snapClip(snapshot, SOLO).edit_status = [{ format_id: SOLO, parent: null, revision: null, state: null, result_version: null }];
-  }), ['open_edit_request']);
 });
 
 test('open edit request: ready is closed only when its result is the active version', () => {
@@ -1468,7 +1457,6 @@ test('everything about wishes and privacy at once is shown, and holds nothing ba
     p.releases = [release({ grants: { content_license: false, name_likeness: false, recording: true } })];
     p.revocations = [{ id: uuid(7), scope: 'all', received_at: CONFIRMED, honor_by: CONFIRMED, honored_at: null, received_via: null }];
     p.has_sign_in = false;
-    p.portal.owner_access = false;
     p.portal.restricted = true;
     p.portal.review_opened_at = null;
     snapPerson(snapshot, GUEST).status = 'declined';

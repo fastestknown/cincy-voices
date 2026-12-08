@@ -10,6 +10,8 @@ public. Every command is run as `node scripts/public-2026/cli.mjs <command> ...`
 - **No command talks to the database.** Each one writes SQL to the batch folder. Run that SQL
   exactly as written through the Supabase connector (`execute_sql`) in the session, then pass
   back what it returned. Never edit the generated SQL: plan again instead. Never `supabase db push`.
+  The connector adds three comment lines (source, user, date) to the end of every query. The
+  snapshot's query hash leaves out those comment lines and nothing else.
 - **Every write is proved before it is made.** Its dry run ends in an error,
   `cv-dry-run-ok <nonce>:<count>`. That error is the proof: the whole write ran, changed the
   planned number of rows, and was rolled back. Only then is the real write produced. Its last
