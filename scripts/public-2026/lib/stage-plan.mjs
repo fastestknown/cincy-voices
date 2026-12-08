@@ -480,9 +480,16 @@ function rowSql(plan, person, item, playbackId) {
   ];
 }
 
+// The words of a quote as SQL compares them, the same way quoteWordsSha256 does (comparableQuote in
+// proposals.mjs): curly quotes made straight, each run of whitespace one space, the ends trimmed,
+// capitals made small. The migration's indexes on a person's quote words use this expression, and
+// a test holds the two together. The database may count a rare character as whitespace where
+// JavaScript does not, or the reverse; the go-live plan compares the words again in JavaScript.
+export const quoteWordsSql = (expr) => `pg_catalog.lower(pg_catalog.btrim(pg_catalog.regexp_replace(pg_catalog.translate(${expr}, '\u2018\u2019\u201C\u201D', '\'\'\'\'""'), '\\s+', ' ', 'g')))`;
+
 // One person's statements: a check that nothing of theirs is live where only one may be (a
-// quote's words included), the insert, a count, and a check that the database gave each profile
-// the planned fingerprint.
+// quote's words included, and words staged already), the insert, a count, and a check that the
+// database gave each profile the planned fingerprint.
 function personStatements(plan, person, playbackOf) {
   const clips = person.items.filter((item) => item.item_kind === 'clip');
   const quotes = person.items.filter((item) => item.item_kind === 'quote');
@@ -497,10 +504,16 @@ function personStatements(plan, person, playbackOf) {
   END IF;`);
   }
   if (quotes.length > 0) {
+    const words = `ARRAY[${quotes.map((item) => quoteWordsSql(sqlText(item.quote_text))).join(', ')}]::text[]`;
     lines.push(`  IF EXISTS (SELECT 1 FROM public.cincy_voices_public_quotes q
               WHERE q.leader_id = ${sqlUuid(person.leader_id)}
-                AND pg_catalog.lower(q.quote_text) = ANY (ARRAY[${quotes.map((item) => `pg_catalog.lower(${sqlText(item.quote_text)})`).join(', ')}]::text[])) THEN
+                AND ${quoteWordsSql('q.quote_text')} = ANY (${words})) THEN
     RAISE EXCEPTION 'cv-stage: a quote of participant % is live already; take it down first', ${sqlText(person.participant_id)};
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.cincy_voices_staged_items s
+              WHERE s.item_kind = 'quote' AND s.status = 'staged' AND s.leader_id = ${sqlUuid(person.leader_id)}
+                AND ${quoteWordsSql('s.quote_text')} = ANY (${words})) THEN
+    RAISE EXCEPTION 'cv-stage: the same words of participant % are staged already; withdraw that quote first', ${sqlText(person.participant_id)};
   END IF;`);
   }
   const rows = person.items.map((item) => `    (${rowSql(plan, person, item, item.item_kind === 'clip' ? playbackOf(item) : null).join(', ')})`);

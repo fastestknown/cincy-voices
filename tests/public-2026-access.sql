@@ -1349,6 +1349,16 @@ BEGIN
   -- ID belongs to one staged item.
   PERFORM t.expect_fail(t.stage_sql('{"item_kind":"quote","leader_id":"aaaaaaaa-0000-4000-8000-000000000005","quote_text":"A second synthetic quote."}'),
     '23505', 'the same words are staged once per person at a time');
+  PERFORM t.expect_fail(t.stage_sql('{"item_kind":"quote","leader_id":"aaaaaaaa-0000-4000-8000-000000000005","quote_text":"a  second Synthetic\tquote."}'),
+    '23505', 'the same words in other capitals or spacing are the same words');
+  -- Curly and straight quotation marks count as the same words too. Both rows go in one block, which
+  -- is refused and leaves nothing behind.
+  BEGIN
+    EXECUTE t.stage_sql('{"item_kind":"quote","leader_id":"aaaaaaaa-0000-4000-8000-000000000003","quote_text":"It''s a \"slow down\" moment."}');
+    EXECUTE t.stage_sql('{"item_kind":"quote","leader_id":"aaaaaaaa-0000-4000-8000-000000000003","quote_text":"It’s a “slow down” moment."}');
+    RAISE EXCEPTION 'FAIL curly and straight quotation marks are the same words: both were staged';
+  EXCEPTION WHEN unique_violation THEN NULL;
+  END;
   PERFORM t.expect_fail(t.stage_sql('{"item_kind":"quote","public_quote_id":"90000000-0000-4000-8000-000000000001"}'),
     '23505', 'a public quote ID belongs to one staged item');
   PERFORM t.expect_fail($q$UPDATE public.cincy_voices_staged_items SET quote_text = 'Other words here.' WHERE id = '5a000000-0000-4000-8000-000000000021'$q$,
@@ -1519,17 +1529,17 @@ END $$;
 RESET ROLE;
 
 -- Words taken down can go live again as a new publication. Words that are live already for that
--- person cannot go live a second time: that go-live publishes nothing.
+-- person cannot go live a second time, in any capitals or spacing: that go-live publishes nothing.
 SET ROLE service_role;
 DO $$
 DECLARE
   v jsonb;
 BEGIN
   EXECUTE t.stage_sql('{"id":"5a000000-0000-4000-8000-000000000025","item_kind":"quote","leader_id":"aaaaaaaa-0000-4000-8000-000000000005","format_id":"fmt-n1","quote_text":"The first synthetic quote, word for word.","public_quote_id":"90000000-0000-4000-8000-000000000005"}');
-  EXECUTE t.stage_sql('{"id":"5a000000-0000-4000-8000-000000000026","item_kind":"quote","leader_id":"aaaaaaaa-0000-4000-8000-000000000005","format_id":"fmt-n2","quote_text":"A second synthetic quote.","public_quote_id":"90000000-0000-4000-8000-000000000006"}');
+  EXECUTE t.stage_sql('{"id":"5a000000-0000-4000-8000-000000000026","item_kind":"quote","leader_id":"aaaaaaaa-0000-4000-8000-000000000005","format_id":"fmt-n2","quote_text":"a second  SYNTHETIC quote.","public_quote_id":"90000000-0000-4000-8000-000000000006"}');
   EXECUTE t.go_live_sql(ARRAY['5a000000-0000-4000-8000-000000000025', '5a000000-0000-4000-8000-000000000026']::uuid[], '{"id":"601e0000-0000-4000-8000-000000000007"}');
   PERFORM t.expect_fail($q$SELECT public.cincy_voices_go_live_publish('601e0000-0000-4000-8000-000000000007', 'synthetic test')$q$,
-    '23505', 'a go-live that would show the same words twice on one profile publishes nothing');
+    '23505', 'a go-live that would show the same words twice on one profile, even in other capitals or spacing, publishes nothing');
   PERFORM t.expect_count($q$SELECT count(*) FROM public.cincy_voices_public_quotes WHERE id IN ('90000000-0000-4000-8000-000000000005', '90000000-0000-4000-8000-000000000006')$q$, 0,
     'neither quote of that go-live went live');
   UPDATE public.cincy_voices_staged_items SET status = 'withdrawn', withdrawn_reason = 'already live', withdrawn_by = 'synthetic test'

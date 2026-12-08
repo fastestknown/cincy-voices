@@ -4,14 +4,15 @@
 // takedowns, and what verify and the audit check. Built on the packet tests' sample batch. Made-up people, clips and ids only. The SQL
 // runs against the migration in tests/public-2026-access.sql and tests/public-2026-publish-db.mjs.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { test } from 'node:test';
 import { evaluate } from '../scripts/public-2026/lib/eligibility.mjs';
 import { quoteFingerprint } from '../scripts/public-2026/lib/fingerprint.mjs';
 import { buildGoLive, goLiveBrief, goLiveSql, sortStaged } from '../scripts/public-2026/lib/go-live-plan.mjs';
 import { stagingContent } from '../scripts/public-2026/lib/packet.mjs';
-import { quoteWordsSha256 } from '../scripts/public-2026/lib/proposals.mjs';
+import { comparableQuote, quoteWordsSha256 } from '../scripts/public-2026/lib/proposals.mjs';
 import { readBackOf } from '../scripts/public-2026/lib/sql.mjs';
-import { buildWithdrawal, profileValues, stageDryRunSql, stageWriteSql } from '../scripts/public-2026/lib/stage-plan.mjs';
+import { buildWithdrawal, profileValues, quoteWordsSql, stageDryRunSql, stageWriteSql } from '../scripts/public-2026/lib/stage-plan.mjs';
 import { buildTakedown, takedownSql } from '../scripts/public-2026/lib/takedown-plan.mjs';
 import { auditFindings, auditReport, verifyChecks } from '../scripts/public-2026/lib/verify.mjs';
 import {
@@ -181,8 +182,8 @@ test('the review packet shows each person\'s quotes, the clips they come from, a
   assert.ok(html.includes('<li>&quot;Write the process down before you hand it to someone&quot; (from &quot;Write it down first&quot;)</li>'));
   assert.ok(html.includes(`<th>LinkedIn</th><td>${LINKEDIN}</td>`));
   assert.ok(html.includes('<th>Role</th><td>Fractional CFO at Sample Books</td>'));
-  // Someone returning sees that the new quotes come first on their page.
-  assert.match(html, /<strong>Quotes for their page \(1\)<\/strong> <span class="small">\(shown before the ones on their page now\)<\/span>/);
+  // Someone returning sees that 2026 quotes come first on their page.
+  assert.match(html, /<strong>Quotes for their page \(1\)<\/strong> <span class="small">\(2026 quotes come first on their page\)<\/span>/);
   assert.ok(render(build(batch())).includes('No quotes proposed for their page.'));
 });
 
@@ -218,13 +219,18 @@ test('each quote is staged as its own item, with its words, place, source versio
   assert.deepEqual([profile.leader_values.role, profile.leader_values.company, profile.leader_values.linkedin_url], ['Fractional CFO at Sample Books', null, LINKEDIN]);
   assert.deepEqual([profile.evidence.seen.role, profile.evidence.seen.company], ['Fractional CFO', 'Sample Books']);
 
-  // The SQL writes each quote's own columns, and refuses words of theirs that are live already.
+  // The SQL writes each quote's own columns, and refuses words of theirs that are live or staged
+  // already, compared the way the tools compare them.
   assert.equal(stageDryRunSql(plan).proof, `${NONCE}:10`);
   const playbacks = playbacksOf(plan);
   const write = stageWriteSql(plan, NEWCOMER, playbacks);
+  const words = `ARRAY[${quoteWordsSql(`E'${CASH}'`)}, ${quoteWordsSql(`E'${PROCESS}'`)}]::text[]`;
   assert.match(write.sql, /FROM public\.cincy_voices_public_quotes q\s+WHERE q\.leader_id = 'b0000000-0000-4000-8000-000000000002'::uuid/);
-  assert.ok(write.sql.includes(`pg_catalog.lower(q.quote_text) = ANY (ARRAY[pg_catalog.lower(E'${CASH}'), pg_catalog.lower(E'${PROCESS}')]::text[])`));
+  assert.ok(write.sql.includes(`${quoteWordsSql('q.quote_text')} = ANY (${words})`));
   assert.match(write.sql, /RAISE EXCEPTION 'cv-stage: a quote of participant % is live already; take it down first'/);
+  assert.match(write.sql, /FROM public\.cincy_voices_staged_items s\s+WHERE s\.item_kind = 'quote' AND s\.status = 'staged' AND s\.leader_id = 'b0000000-0000-4000-8000-000000000002'::uuid/);
+  assert.ok(write.sql.includes(`${quoteWordsSql('s.quote_text')} = ANY (${words})`));
+  assert.match(write.sql, /RAISE EXCEPTION 'cv-stage: the same words of participant % are staged already; withdraw that quote first'/);
   for (const item of quotesOf(plan, NEWCOMER)) {
     assert.ok(write.sql.includes(`E'${item.quote_text}', '${item.public_quote_id}'::uuid`), `${item.quote_text} is written with its public id`);
   }
@@ -314,6 +320,16 @@ test('a person never has more quotes live or staged than their page shows', () =
   });
 });
 
+test('the database compares a person\'s quote words the way the tools do', () => {
+  // Both indexes that keep the same words from being staged or live twice use the tools' own
+  // comparison: curly quotes straight, whitespace runs one space, the ends trimmed, capitals small.
+  const migration = fs.readFileSync(new URL('../supabase/migrations/20261204190000_public_2026_clips.sql', import.meta.url), 'utf8');
+  const index = `(leader_id, pg_catalog.md5(${quoteWordsSql('quote_text')}))`;
+  assert.ok(migration.includes(`ON public.cincy_voices_staged_items ${index}\n  WHERE item_kind = 'quote' AND status = 'staged';`));
+  assert.ok(migration.includes(`ON public.cincy_voices_public_quotes ${index};`));
+  assert.equal(comparableQuote('  ‘Cash’ IS a story\t\tabout “timing” '), '\'cash\' is a story about "timing"');
+});
+
 test('withdrawing a clip before the go-live leaves the quotes taken from it staged, and says so', () => {
   const world = staged();
   const n2 = itemsOf(world.plan).find((item) => item.format_id === N2 && item.item_kind === 'clip');
@@ -342,6 +358,92 @@ test('quotes go live with the go-live yes, each its own item, counted and read b
   const write = goLiveSql(plan);
   assert.match(write.sql, /WHEN s\.item_kind = 'quote' THEN CASE WHEN EXISTS \(\s+SELECT 1 FROM public\.cincy_voices_public_quotes q WHERE q\.id = s\.public_quote_id\)/);
   assert.equal(write.expected, readBackOf([...plan.items.map(goingLine), `go-live|${GO_LIVE}|10`]));
+});
+
+test('a quote added for someone already staged goes live with everything else of theirs', () => {
+  // Run 1 stages two quotes for the newcomer. Run 2 adds a third and stages only that quote, since
+  // their profile is staged already and unchanged. The newest approval of them now covers three
+  // quotes, but nothing their profile writes changed, so the profile goes live, and with it the rest.
+  const first = staged();
+  const EXTRA = 'the monthly close stops being scary';
+  const withThird = (w) => {
+    withQuotes(w);
+    w.proposals.people[NEWCOMER].quotes.push({ format_id: N2, text: EXTRA });
+  };
+  const second = restage(first.snapshot, { change: withThird, createdAt: NOW_2 });
+  assert.deepEqual(second.people.map((person) => [person.participant_id, kinds(person)]), [[NEWCOMER, ['quote']]]);
+  const snapshot = later(first.snapshot, CAPTURE_3, (s) => {
+    s.public_state.staged.push(...stagedRows(second, { stagedAt: '2026-12-01T12:22:00Z' }));
+  });
+  const profileRow = snapshot.public_state.staged.find((row) => row.item_kind === 'profile' && row.participant_id === NEWCOMER);
+  const added = snapshot.public_state.staged.find((row) => row.item_kind === 'quote' && row.quote_text === EXTRA);
+  assert.notEqual(profileRow.evidence.seen.content_sha256, added.evidence.person.seen.content_sha256, 'the newest approval covers the added quote');
+
+  const approvedAt = '2026-12-01T12:25:00Z';
+  const plan = buildGoLive(goLiveArgs({ ...first, snapshot }, { now: NOW_3, approvedAt }));
+  assert.deepEqual(plan.stays, []);
+  assert.deepEqual(plan.expected, { profiles: 1, headshots: 1, clips: 5, quotes: 4 });
+
+  // A profile staged under other confirmed facts than the newest approval still waits.
+  const older = later(snapshot, CAPTURE_3, (s) => {
+    s.public_state.staged.find((row) => row.item_kind === 'profile' && row.participant_id === NEWCOMER).evidence.seen.role = 'Former role';
+  });
+  const sorted = sortStaged({ snapshot: older, inputs: first.w.inputs, now: NOW_3, approvedAt, approvedBy: 'Sample Approver', goLiveId: GO_LIVE });
+  const stays = sorted.stays.find(({ row }) => row.item_kind === 'profile' && row.participant_id === NEWCOMER);
+  assert.ok(stays.why.includes('their confirmed details changed after the profile was staged; withdraw the profile and stage it again'));
+});
+
+test('the same words staged twice, in another form, go live once', () => {
+  // Two plans made from one snapshot could each stage the same words. This copy differs by a
+  // no-break space, which the tools count as a space and the database may not.
+  const world = staged();
+  const copyId = 'f8000000-0000-4000-8000-000000000001';
+  const NBSP = 'Cash is a story about timing';
+  const snapshot = later(world.snapshot, world.snapshot.captured_at, (s) => {
+    const row = s.public_state.staged.find((entry) => entry.item_kind === 'quote' && entry.quote_text === CASH);
+    s.public_state.staged.push({
+      ...structuredClone(row), id: copyId, public_quote_id: 'f8000000-0000-4000-8000-000000000002', quote_text: NBSP,
+      content_sha256: quoteFingerprint({ format_id: row.format_id, review_version: row.review_version, event_year: row.event_year, quote_text: NBSP }),
+      staged_at: '2026-12-01T12:11:00Z', status_at: '2026-12-01T12:11:00Z',
+    });
+  });
+  assert.equal(quoteWordsSha256(NBSP), quoteWordsSha256(CASH));
+  const sorted = sortStaged({ snapshot, inputs: world.w.inputs, now: NOW_2, approvedAt: APPROVED, approvedBy: 'Sample Approver', goLiveId: GO_LIVE });
+  assert.deepEqual(sorted.stays.map(({ row, why }) => [row.id, why]), [[copyId, ['the same words are going live in another quote of theirs; withdraw one of the two']]]);
+  assert.equal(sorted.goes.filter((row) => row.item_kind === 'quote' && quoteWordsSha256(row.quote_text) === quoteWordsSha256(CASH)).length, 1);
+});
+
+test('a go-live never puts more quotes on a page than it shows, the live ones counted first', () => {
+  // Two plans made from one snapshot could stage past the limit between them. The newcomer has two
+  // quotes live and seven staged: six go, in page order, and the last waits.
+  const MORE = [
+    { format_id: N2, text: 'When you see it that way' },
+    { format_id: N2, text: 'the monthly close stops being scary' },
+    { format_id: N2, text: 'Cash is a story' },
+    { format_id: N2, text: 'a story about timing' },
+    { format_id: N4, text: 'or you are handing them a guess' },
+    { format_id: N4, text: 'before you hand it to someone' },
+  ];
+  const SEVENTH = 'Write the process down';
+  const world = live();
+  const six = restage(world.snapshot, { change: (w) => { withQuotes(w); w.proposals.people[NEWCOMER].quotes = MORE; } });
+  assert.equal(quotesOf(six, NEWCOMER).length, 6);
+  const copyId = 'f8000000-0000-4000-8000-000000000001';
+  const snapshot = later(world.snapshot, CAPTURE_4, (s) => {
+    s.public_state.staged.push(...stagedRows(six, { stagedAt: '2026-12-01T12:31:30Z' }));
+    const row = s.public_state.staged.find((entry) => entry.item_kind === 'quote' && entry.quote_text === MORE[5].text);
+    s.public_state.staged.push({
+      ...structuredClone(row), id: copyId, public_quote_id: 'f8000000-0000-4000-8000-000000000002', quote_text: SEVENTH,
+      display_order: row.display_order + 1,
+      content_sha256: quoteFingerprint({ format_id: row.format_id, review_version: row.review_version, event_year: row.event_year, quote_text: SEVENTH }),
+    });
+  });
+  const sorted = sortStaged({
+    snapshot, inputs: world.w.inputs, now: NOW_4, approvedAt: '2026-12-01T12:33:30Z', approvedBy: 'Sample Approver', goLiveId: GO_LIVE,
+  });
+  assert.deepEqual(sorted.stays.map(({ row, why }) => [row.id, why]),
+    [[copyId, ['their page shows at most 8 quotes, and 8 of theirs are live or going; take one down first (G9)']]]);
+  assert.equal(sorted.goes.filter((row) => row.item_kind === 'quote' && row.participant_id === NEWCOMER).length, 6);
 });
 
 test('the go-live brief lists each quote with the clip it comes from and its own hold handle', () => {

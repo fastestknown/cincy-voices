@@ -95,7 +95,10 @@ and bio, and where it gives them, the quotes for their page (at most 8, each wor
 of their proposed clips or alternates) and a role, company or LinkedIn address that stands in for
 the confirmed one. The file's form is at the top of `lib/proposals.mjs`. A page shows at most 8
 quotes, so someone whose live and staged quotes, with the new ones, would come to more is left
-out, with the reason printed, until some come down or are withdrawn.
+out, with the reason printed, until some come down or are withdrawn. On a page, 2026 quotes come
+before older ones, ordered by their place in the list that staged them and then by when they went
+live. A later list counts from the top again, so its first quote shows after the first one already
+live and before the second.
 
     stage-plan --batch <id> --staged-by "<name>"
 
@@ -181,7 +184,8 @@ The quotes on a page go live each on its own. One is held by its staged item id.
 it comes from does not hold it; holding the person does. A quote stays staged, with the reason
 printed, when the clip it comes from is not in the snapshot, has a newer version or is listed as
 confidential, when its words were taken down at the person's request and the owner has not said
-they may come back, or when the same words are live on their page already.
+they may come back, when the same words are live on their page already or going live in another
+quote of theirs, or when it would put more than 8 quotes on their page.
 Then, as for every operation (`prepare` refuses a plan more than 15 minutes old):
 
 1. Run `dry-run.sql`.

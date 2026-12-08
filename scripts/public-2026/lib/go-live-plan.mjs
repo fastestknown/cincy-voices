@@ -16,7 +16,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { CLOCK_SKEW_ALLOWED_MS, DECISIONS_SCHEMA_VERSION, WARNINGS, evaluate, validateDecisions } from './eligibility.mjs';
 import { isUuid } from './inputs.mjs';
-import { quoteWordsSha256 } from './proposals.mjs';
+import { QUOTES_MAX, quoteWordsSha256 } from './proposals.mjs';
 import {
   doBlock,
   dryRunProof,
@@ -170,10 +170,19 @@ function quoteProblems(row, source, person, liveWords) {
   return why;
 }
 
+// The facts about a person that their profile row rests on. The rest of what the owner was shown
+// about them (their quotes, a lead quote's clip, a stand-in equal to what their row holds) changes
+// nothing the profile writes: the profile writes exactly the values it was staged with, and each
+// quote and clip is judged on its own. So a quote added to someone already staged does not keep
+// their profile back.
+const PROFILE_FACTS = Object.freeze(['publish_under', 'new_to_site', 'role', 'company']);
+
 function profileProblems(row, personDecision, leader) {
   const why = [];
-  if (!personDecision || !isDeepStrictEqual(row.evidence?.seen, personDecision.seen)) {
-    why.push('their details changed after the profile was staged; stage it again');
+  const seen = isObject(row.evidence?.seen) ? row.evidence.seen : null;
+  const latest = isObject(personDecision?.seen) ? personDecision.seen : null;
+  if (!seen || !latest || PROFILE_FACTS.some((key) => !isDeepStrictEqual(seen[key], latest[key]))) {
+    why.push('their confirmed details changed after the profile was staged; withdraw the profile and stage it again');
   }
   if (!leader) why.push('their profile row is not in the snapshot');
   else {
@@ -270,6 +279,32 @@ export function sortStaged({ snapshot, inputs, now, approvedAt, approvedBy, goLi
           ? 'they are new to the site, and no clip of theirs is going live with them'
           : null;
     if (missing) for (const verdict of group) if (!verdict.why.includes(missing)) verdict.why.push(missing);
+  }
+
+  // Of the quotes still going, in each person's page order: the same words never go live twice for
+  // one person (two staging runs planned from one snapshot could each have staged them, in other
+  // capitals or spacing), and a page shows at most QUOTES_MAX quotes, the live ones counted first.
+  const shown = new Map();
+  for (const row of live.filter((entry) => entry.item_kind === 'quote')) shown.set(row.leader_id, (shown.get(row.leader_id) ?? 0) + 1);
+  const goingWords = new Set();
+  const goingQuotes = verdicts
+    .filter((verdict) => verdict.row.item_kind === 'quote' && verdict.why.length === 0)
+    .sort((a, b) => compare(a.row.leader_id, b.row.leader_id) || a.row.display_order - b.row.display_order
+      || compare(a.row.staged_at, b.row.staged_at) || compare(a.row.id, b.row.id));
+  for (const verdict of goingQuotes) {
+    const { row } = verdict;
+    const words = `${row.leader_id}|${quoteWordsSha256(row.quote_text)}`;
+    if (goingWords.has(words)) {
+      verdict.why.push('the same words are going live in another quote of theirs; withdraw one of the two');
+      continue;
+    }
+    goingWords.add(words);
+    const count = shown.get(row.leader_id) ?? 0;
+    if (count >= QUOTES_MAX) {
+      verdict.why.push(`their page shows at most ${QUOTES_MAX} quotes, and ${QUOTES_MAX} of theirs are live or going; take one down first (G9)`);
+      continue;
+    }
+    shown.set(row.leader_id, count + 1);
   }
 
   return {

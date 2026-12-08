@@ -947,7 +947,7 @@ function profileTable(person) {
   ];
   const quotes = proposed.quotes.length === 0
     ? '<p class="small">No quotes proposed for their page.</p>'
-    : `<p><strong>Quotes for their page (${proposed.quotes.length})</strong>${current ? ' <span class="small">(shown before the ones on their page now)</span>' : ''}</p><ol class="quotes">${proposed.quotes.map((quote) => `<li>${escapeHtml(quoteText(quote))}</li>`).join('')}</ol>`;
+    : `<p><strong>Quotes for their page (${proposed.quotes.length})</strong>${current ? ' <span class="small">(2026 quotes come first on their page)</span>' : ''}</p><ol class="quotes">${proposed.quotes.map((quote) => `<li>${escapeHtml(quoteText(quote))}</li>`).join('')}</ol>`;
   if (!current) {
     return `<table class="profile"><tbody>${rows.map(([field, , next]) => `<tr><th>${field}</th><td>${next === null || next === undefined ? '<span class="small">None</span>' : escapeHtml(next)}</td></tr>`).join('')}</tbody></table>${quotes}`;
   }

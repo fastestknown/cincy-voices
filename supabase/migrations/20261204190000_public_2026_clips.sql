@@ -119,9 +119,11 @@ CREATE UNIQUE INDEX cincy_voices_staged_items_one_headshot
 CREATE UNIQUE INDEX cincy_voices_staged_items_one_profile
   ON public.cincy_voices_staged_items (leader_id)
   WHERE item_kind = 'profile' AND status = 'staged';
--- A person can have several quotes staged, but never the same words twice.
+-- A person can have several quotes staged, but never the same words twice. Words are compared
+-- the way the publishing tools compare them (quoteWordsSql in scripts/public-2026/lib/stage-plan.mjs):
+-- curly quotes made straight, each run of whitespace one space, the ends trimmed, capitals small.
 CREATE UNIQUE INDEX cincy_voices_staged_items_one_quote
-  ON public.cincy_voices_staged_items (leader_id, pg_catalog.md5(quote_text))
+  ON public.cincy_voices_staged_items (leader_id, pg_catalog.md5(pg_catalog.lower(pg_catalog.btrim(pg_catalog.regexp_replace(pg_catalog.translate(quote_text, '‘’“”', '''''""'), '\s+', ' ', 'g')))))
   WHERE item_kind = 'quote' AND status = 'staged';
 -- A public video ID, a public clip ID, a public quote ID and a headshot file name each belong to
 -- one staged item for good. Restaging always makes new ones.
@@ -299,9 +301,9 @@ COMMENT ON TABLE public.cincy_voices_public_quotes IS
   'Quotes from the 2026 pipeline that are live on the public site. Each row needs a live ledger row whose fingerprint it matches. Readable by the public only while its leader row is public.';
 
 CREATE INDEX cincy_voices_public_quotes_leader_idx ON public.cincy_voices_public_quotes (leader_id);
--- The same words never show twice on one profile.
+-- The same words never show twice on one profile, compared as the staged items' index compares them.
 CREATE UNIQUE INDEX cincy_voices_public_quotes_once
-  ON public.cincy_voices_public_quotes (leader_id, pg_catalog.md5(quote_text));
+  ON public.cincy_voices_public_quotes (leader_id, pg_catalog.md5(pg_catalog.lower(pg_catalog.btrim(pg_catalog.regexp_replace(pg_catalog.translate(quote_text, '‘’“”', '''''""'), '\s+', ' ', 'g')))));
 
 -- ── 5. Guards ────────────────────────────────────────────────────────────────
 -- One fingerprint for everything the public can see of a clip, together with the private
