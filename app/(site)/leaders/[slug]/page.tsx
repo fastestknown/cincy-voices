@@ -3,15 +3,19 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import {
   getLeaderBySlug,
-  getLeaderSegments,
+  getLeaderClips,
   getLeaderQuotes,
   getRelatedLeaders,
   getLeaderTopicCounts,
   getLeaderStats,
   getAllLeaderSlugs,
+  getYearLeaders,
+  hasPublic2026,
 } from '@/lib/queries';
+import { leaderYears, yearMark } from '@/lib/clips';
 import { getEditorialArticleForLeader } from '@/lib/editorial';
 import { SITE } from '@/lib/constants';
+import { PROFILE_COPY } from '@/lib/site-copy';
 import { ProfileHero } from '@/components/leader/profile-hero';
 import { ClipSequence } from '@/components/leader/clip-sequence';
 import { QuoteMosaic } from '@/components/leader/quote-mosaic';
@@ -22,6 +26,9 @@ import { RecommendationProvider, RecommendationButton } from '@/components/share
 import { RECOMMENDATION_LEADERS } from '@/lib/recommendations';
 
 export const revalidate = 3600;
+
+// The class shown in the row of other leaders, for someone with no 2025 related leaders.
+const CLASS_ROW_YEAR = 2026;
 
 export async function generateStaticParams() {
   const slugs = await getAllLeaderSlugs();
@@ -49,14 +56,26 @@ export default async function LeaderProfilePage({ params }: { params: Promise<{ 
   const leader = await getLeaderBySlug(slug);
   if (!leader) notFound();
 
-  const [segments, quotes, relatedLeaders, topicCounts, stats] = await Promise.all([
-    getLeaderSegments(leader.id),
+  const [clips, quotes, relatedLeaders, topicCounts, stats, siteHas2026] = await Promise.all([
+    getLeaderClips(leader.id),
     getLeaderQuotes(leader.id),
     getRelatedLeaders(leader.id),
     getLeaderTopicCounts(leader.id),
     getLeaderStats(leader.id),
+    hasPublic2026(),
   ]);
   const editorialArticle = getEditorialArticleForLeader(leader.slug);
+
+  // The years this leader took part, from data. Shown only once the site has a 2026 leader.
+  const publicClipYears = clips.filter(clip => clip.origin === 'public_clip').map(clip => clip.eventYear);
+  const heroYearMark = yearMark(leaderYears(leader.cohort, publicClipYears), siteHas2026);
+
+  // Someone with no related leaders from a 2025 conversation, but with 2026 clips, gets a row
+  // of the other public 2026 leaders in its place.
+  const classmates =
+    relatedLeaders.length === 0 && clips.some(clip => clip.eventYear === CLASS_ROW_YEAR)
+      ? (await getYearLeaders(CLASS_ROW_YEAR)).filter(other => other.id !== leader.id)
+      : [];
 
   const recommendationsEnabled = process.env.RECOMMENDATIONS_ENABLED === 'true' && Object.hasOwn(RECOMMENDATION_LEADERS, leader.slug);
   const content = (
@@ -68,6 +87,7 @@ export default async function LeaderProfilePage({ params }: { params: Promise<{ 
         quoteCount={quotes.length}
         topicCount={topicCounts.length}
         totalMinutes={stats.totalMinutes}
+        yearMark={heroYearMark}
       />
 
       {/* Bio section */}
@@ -133,7 +153,7 @@ export default async function LeaderProfilePage({ params }: { params: Promise<{ 
       )}
 
       {/* Video clips */}
-      {segments.length > 0 && (
+      {clips.length > 0 && (
         <section className="bg-cv-cream py-10 sm:py-16 px-4 sm:px-6 border-t border-cv-border/50">
           <div className="max-w-content mx-auto">
             <ScrollReveal>
@@ -142,7 +162,7 @@ export default async function LeaderProfilePage({ params }: { params: Promise<{ 
                 Watch &amp; Listen
               </h2>
             </ScrollReveal>
-            <ClipSequence segments={segments} leaderName={leader.name} heroSegmentId={leader.hero_segment_id} />
+            <ClipSequence clips={clips} leaderName={leader.name} heroSegmentId={leader.hero_segment_id} />
           </div>
         </section>
       )}
@@ -173,6 +193,24 @@ export default async function LeaderProfilePage({ params }: { params: Promise<{ 
               </h2>
             </ScrollReveal>
             <RelatedLeaders leaders={relatedLeaders} />
+          </div>
+        </section>
+      )}
+
+      {/* 2026 class: for someone with no related leaders above */}
+      {classmates.length > 0 && (
+        <section
+          data-class-row={CLASS_ROW_YEAR}
+          className="bg-cv-cream py-10 sm:py-16 px-4 sm:px-6 border-t border-cv-border/50"
+        >
+          <div className="max-w-content mx-auto">
+            <ScrollReveal>
+              <span className="font-mono-label text-cv-muted text-xs tracking-widest">{PROFILE_COPY.classRow.eyebrow}</span>
+              <h2 className="font-display text-fluid-h2 font-bold text-cv-charcoal mt-2 mb-8">
+                {PROFILE_COPY.classRow.heading}
+              </h2>
+            </ScrollReveal>
+            <RelatedLeaders leaders={classmates.map(classmate => ({ leader: classmate }))} detail="role" />
           </div>
         </section>
       )}

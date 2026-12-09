@@ -7,6 +7,8 @@ import { motion } from 'framer-motion';
 import { trackEvent } from '@/lib/analytics';
 import { ANALYTICS_EVENTS } from '@/lib/constants';
 import { headshotPosition } from '@/lib/headshot-position';
+import { headshotSrc } from '@/lib/headshots';
+import { YearMark } from '@/components/shared/year-mark';
 import type { LeaderWithTopics } from '@/lib/types';
 
 interface LeaderCardProps {
@@ -30,7 +32,7 @@ export function LeaderCard({ leader }: LeaderCardProps) {
         {/* Avatar / Micro-clip area */}
         <div className="relative aspect-[4/3] bg-gradient-to-br from-cv-navy/10 to-cv-sage/20 overflow-hidden">
           <Image
-            src={`/headshots/${leader.slug}.jpg`}
+            src={headshotSrc(leader)}
             alt={leader.name}
             fill
             sizes="(max-width: 640px) 100vw, (max-width: 1024px) 50vw, 33vw"
@@ -61,6 +63,9 @@ export function LeaderCard({ leader }: LeaderCardProps) {
               {leader.role}{leader.role && leader.company ? ', ' : ''}{leader.company}
             </p>
           )}
+
+          {/* Draws nothing until the site has a public 2026 leader */}
+          <YearMark years={leader.year_mark} className="block mt-2 text-cv-muted" />
 
           {/* Topic tags with thread colors */}
           {leader.topic_tags.length > 0 && (

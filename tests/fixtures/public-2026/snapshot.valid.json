@@ -1,0 +1,678 @@
+{
+  "kind": "cv-public-2026-snapshot",
+  "site": {
+    "topics": [
+      {
+        "id": "70000000-0000-4000-8000-000000000001",
+        "name": "Sample Topic A",
+        "slug": "sample-topic-a",
+        "sort_order": 1
+      },
+      {
+        "id": "70000000-0000-4000-8000-000000000002",
+        "name": "Sample Topic B",
+        "slug": "sample-topic-b",
+        "sort_order": 2
+      }
+    ],
+    "leaders": [
+      {
+        "id": "aa000000-0000-4000-8000-000000000001",
+        "name": "Sample Person One",
+        "role": null,
+        "slug": "sample-person-one",
+        "cohort": "round_two",
+        "company": "Sample Co",
+        "attached": {
+          "quotes": 0,
+          "segments": 0,
+          "thread_items": 0,
+          "segments_public": 0
+        },
+        "created_at": "2026-12-08T12:01:25.119867+00:00",
+        "hero_quote": null,
+        "visibility": "private",
+        "bio_summary": null,
+        "website_url": null,
+        "linkedin_url": null,
+        "headshot_path": null,
+        "expertise_tags": [],
+        "micro_clip_url": null,
+        "hero_segment_id": null,
+        "downloads_enabled": false,
+        "headshot_drive_folder_id": null
+      },
+      {
+        "id": "aa000000-0000-4000-8000-000000000002",
+        "name": "Sample Person Two",
+        "role": null,
+        "slug": "sample-person-two",
+        "cohort": "round_two",
+        "company": null,
+        "attached": {
+          "quotes": 0,
+          "segments": 0,
+          "thread_items": 0,
+          "segments_public": 0
+        },
+        "created_at": "2026-12-08T12:01:25.119867+00:00",
+        "hero_quote": null,
+        "visibility": "private",
+        "bio_summary": null,
+        "website_url": null,
+        "linkedin_url": null,
+        "headshot_path": null,
+        "expertise_tags": [],
+        "micro_clip_url": null,
+        "hero_segment_id": null,
+        "downloads_enabled": false,
+        "headshot_drive_folder_id": null
+      },
+      {
+        "id": "aa000000-0000-4000-8000-000000000009",
+        "name": "Sample Returning Leader",
+        "role": "Founder",
+        "slug": "sample-returning",
+        "cohort": "round_one",
+        "company": "Old Co",
+        "attached": {
+          "quotes": 1,
+          "segments": 2,
+          "thread_items": 1,
+          "segments_public": 1
+        },
+        "created_at": "2026-12-08T12:01:25.119867+00:00",
+        "hero_quote": "A line from 2025.",
+        "visibility": "public",
+        "bio_summary": null,
+        "website_url": null,
+        "linkedin_url": null,
+        "headshot_path": null,
+        "expertise_tags": [],
+        "micro_clip_url": null,
+        "hero_segment_id": null,
+        "downloads_enabled": false,
+        "headshot_drive_folder_id": null
+      }
+    ]
+  },
+  "clips": [
+    {
+      "kind": "group",
+      "holds": [
+        "Please check the caption wording",
+        "Check the ending"
+      ],
+      "title": "Sample group title",
+      "video": null,
+      "aspect": "16x9",
+      "labels": {
+        "finishing": null,
+        "stage_state": null,
+        "release_state": null,
+        "question_status": null,
+        "caption_delivery": null,
+        "editorial_acceptance": null,
+        "publication_approval": null,
+        "publication_approved": null,
+        "attendee_delivery_approval": null
+      },
+      "source": {
+        "window": {
+          "basis": "metadata.source_window_ms",
+          "end_ms": 50000,
+          "start_ms": 5000
+        },
+        "source_id": null,
+        "root_media_id": null
+      },
+      "captions": null,
+      "feedback": [],
+      "siblings": [
+        {
+          "active": true,
+          "aspect": "16x9",
+          "format_id": "sample-group-01-16x9",
+          "review_version": "v1"
+        }
+      ],
+      "edit_jobs": [],
+      "format_id": "sample-group-01-16x9",
+      "leader_id": "aa000000-0000-4000-8000-000000000001",
+      "moment_id": "GS-3-SO-01",
+      "created_at": "2026-11-10T10:00:00+00:00",
+      "membership": null,
+      "duration_ms": 45000,
+      "holds_readable": true,
+      "review_version": "v1",
+      "version_window": {
+        "end": "2026-11-27T15:00:00+00:00",
+        "start": "2026-11-20T15:00:00+00:00"
+      },
+      "manifest_sha256": "manifest-group-v1",
+      "owner_participant_id": "b0000000-0000-4000-8000-000000000001",
+      "parent_review_version": null
+    },
+    {
+      "kind": "solo",
+      "holds": [],
+      "title": "Sample solo title",
+      "video": {
+        "policy": "signed",
+        "sha256": "aa",
+        "status": "ready",
+        "asset_id": "asset-sample-1",
+        "playback_id": "signed-sample-1",
+        "review_version": "v2"
+      },
+      "aspect": "16x9",
+      "labels": {
+        "finishing": "separately held; not applied",
+        "stage_state": null,
+        "release_state": null,
+        "question_status": null,
+        "caption_delivery": null,
+        "editorial_acceptance": "Private draft for participant review",
+        "publication_approval": null,
+        "publication_approved": false,
+        "attendee_delivery_approval": null
+      },
+      "source": {
+        "window": {
+          "basis": "metadata.source_window",
+          "end_ms": 62000,
+          "start_ms": 1000
+        },
+        "source_id": "50000000-0000-4000-8000-000000000001",
+        "root_media_id": null
+      },
+      "captions": {
+        "key": "sample/one/review/solo-01.srt",
+        "bytes": 512,
+        "sha256": "bb",
+        "mime_type": "application/x-subrip"
+      },
+      "feedback": [
+        {
+          "note": "A note on the old cut.",
+          "in_ms": null,
+          "out_ms": null,
+          "revision": 1,
+          "saved_at": "2026-11-11T10:00:00+00:00",
+          "format_id": "sample-solo-01-16x9",
+          "review_version": "v1"
+        },
+        {
+          "note": "Please trim the start | a note with a bar and \"quotes\".",
+          "in_ms": 0,
+          "out_ms": 1500,
+          "revision": 1,
+          "saved_at": "2026-11-12T10:00:00+00:00",
+          "format_id": "sample-solo-01-9x16",
+          "review_version": "v1"
+        },
+        {
+          "note": "Looks good to me.",
+          "in_ms": null,
+          "out_ms": null,
+          "revision": 1,
+          "saved_at": "2026-11-23T10:00:00+00:00",
+          "format_id": "sample-solo-01-16x9",
+          "review_version": "v2"
+        }
+      ],
+      "siblings": [
+        {
+          "active": false,
+          "aspect": "16x9",
+          "format_id": "sample-solo-01-16x9",
+          "review_version": "v1"
+        },
+        {
+          "active": true,
+          "aspect": "16x9",
+          "format_id": "sample-solo-01-16x9",
+          "review_version": "v2"
+        },
+        {
+          "active": true,
+          "aspect": "9x16",
+          "format_id": "sample-solo-01-9x16",
+          "review_version": "v1"
+        }
+      ],
+      "edit_jobs": [
+        {
+          "state": "ready",
+          "job_id": "1b000000-0000-4000-8000-000000000001",
+          "parent": "sample-solo-01",
+          "attempts": 0,
+          "revision": 1,
+          "format_id": "sample-solo-01-16x9",
+          "has_error": false,
+          "operation": "remove",
+          "created_at": "2026-11-12T12:00:00+00:00",
+          "result_version": "v2"
+        },
+        {
+          "state": "clarify",
+          "job_id": "1b000000-0000-4000-8000-000000000002",
+          "parent": "sample-solo-01",
+          "attempts": 0,
+          "revision": 1,
+          "format_id": "sample-solo-01-9x16",
+          "has_error": true,
+          "operation": "caption",
+          "created_at": "2026-11-24T12:00:00+00:00",
+          "result_version": null
+        }
+      ],
+      "format_id": "sample-solo-01-16x9",
+      "leader_id": "aa000000-0000-4000-8000-000000000001",
+      "moment_id": "S-ONE-01",
+      "created_at": "2026-11-22T10:00:00+00:00",
+      "membership": {
+        "end_ms": 62000,
+        "start_ms": 1000,
+        "source_id": "50000000-0000-4000-8000-000000000001",
+        "revoked_at": null,
+        "verified_at": "2026-11-22T11:00:00+00:00"
+      },
+      "duration_ms": 61000,
+      "holds_readable": true,
+      "review_version": "v2",
+      "version_window": {
+        "end": "2026-11-29T10:00:00+00:00",
+        "start": "2026-11-22T10:00:00+00:00"
+      },
+      "manifest_sha256": "manifest-solo-v2",
+      "owner_participant_id": "b0000000-0000-4000-8000-000000000001",
+      "parent_review_version": "v1"
+    },
+    {
+      "kind": "solo",
+      "holds": [],
+      "title": "Second person solo",
+      "video": null,
+      "aspect": "16x9",
+      "labels": {
+        "finishing": null,
+        "stage_state": null,
+        "release_state": null,
+        "question_status": null,
+        "caption_delivery": null,
+        "editorial_acceptance": null,
+        "publication_approval": null,
+        "publication_approved": null,
+        "attendee_delivery_approval": null
+      },
+      "source": {
+        "window": null,
+        "source_id": null,
+        "root_media_id": null
+      },
+      "captions": null,
+      "feedback": [],
+      "siblings": [
+        {
+          "active": true,
+          "aspect": "16x9",
+          "format_id": "sample-solo-02-16x9",
+          "review_version": "v1"
+        }
+      ],
+      "edit_jobs": [
+        {
+          "state": "superseded",
+          "job_id": "1b000000-0000-4000-8000-000000000003",
+          "parent": "sample-solo-02",
+          "attempts": 0,
+          "revision": 1,
+          "format_id": "sample-solo-02-16x9",
+          "has_error": false,
+          "operation": "keep",
+          "created_at": "2026-11-12T12:00:00+00:00",
+          "result_version": null
+        }
+      ],
+      "format_id": "sample-solo-02-16x9",
+      "leader_id": "aa000000-0000-4000-8000-000000000002",
+      "moment_id": "S-TWO-01",
+      "created_at": "2026-11-10T10:00:00+00:00",
+      "membership": null,
+      "duration_ms": 30000,
+      "holds_readable": false,
+      "review_version": "v1",
+      "version_window": null,
+      "manifest_sha256": "manifest-two-v1",
+      "owner_participant_id": "b0000000-0000-4000-8000-000000000002",
+      "parent_review_version": null
+    }
+  ],
+  "event": {
+    "year": 2026,
+    "cohort_id": "c0000000-0000-4000-8000-000000000001",
+    "event_date": "2026-09-30",
+    "cohort_slug": "cincy-voices-2026",
+    "holidays_through": "2027-01-01",
+    "window_business_days": 5,
+    "cohort_review_close_at": "2026-12-20T05:00:00+00:00",
+    "cohort_review_window_days": 7
+  },
+  "scope": {
+    "participants": null
+  },
+  "people": [
+    {
+      "name": "Sample Person One",
+      "portal": {
+        "restricted": false,
+        "review_opened_at": "2026-11-21T09:30:00+00:00",
+        "access_granted_at": "2026-11-20T15:00:00+00:00",
+        "review_notified_at": "2026-11-18T15:00:00+00:00",
+        "delivery_permission": true
+      },
+      "status": "consented",
+      "window": {
+        "end": "2026-11-27T15:00:00+00:00",
+        "start": "2026-11-20T15:00:00+00:00"
+      },
+      "company": "Sample Co",
+      "granted": {
+        "name_likeness": true,
+        "content_license": true
+      },
+      "releases": [
+        {
+          "grants": {
+            "recording": true,
+            "name_likeness": true,
+            "content_license": true
+          },
+          "signed_at": "2026-09-20T12:00:00+00:00",
+          "consent_id": "d0000000-0000-4000-8000-000000000002",
+          "signed_name": "Sample Person One",
+          "document_key": "participant_release",
+          "subject_type": "participant",
+          "document_version": "v1.5"
+        },
+        {
+          "grants": {
+            "recording": true,
+            "name_likeness": true,
+            "content_license": false
+          },
+          "signed_at": "2026-09-01T12:00:00+00:00",
+          "consent_id": "d0000000-0000-4000-8000-000000000001",
+          "signed_name": "Sample Person One",
+          "document_key": "participant_release",
+          "subject_type": "participant",
+          "document_version": "v1.3"
+        }
+      ],
+      "headshots": [
+        {
+          "url": "storage://cincy-voices-private/sample/one/old.jpg",
+          "label": "Old headshot",
+          "created_at": "2026-10-01T12:00:00+00:00",
+          "delivered_at": null,
+          "retouched_url": null,
+          "superseded_at": "2026-10-05T12:00:00+00:00",
+          "deliverable_id": "f0000000-0000-4000-8000-000000000002",
+          "external_exposure": false,
+          "retouched_reviewed_at": null
+        },
+        {
+          "url": "storage://cincy-voices-private/sample/one/headshot.jpg",
+          "label": "Headshot",
+          "created_at": "2026-10-05T12:00:00+00:00",
+          "delivered_at": null,
+          "retouched_url": "storage://cincy-voices-private/sample/one/headshot-retouched.png",
+          "superseded_at": null,
+          "deliverable_id": "f0000000-0000-4000-8000-000000000001",
+          "external_exposure": false,
+          "retouched_reviewed_at": "2026-10-09T12:00:00+00:00"
+        }
+      ],
+      "leader_id": "aa000000-0000-4000-8000-000000000001",
+      "notice_at": "2026-11-19T20:00:00+00:00",
+      "match_hint": {
+        "method": null,
+        "confirmed_at": null,
+        "confirmed_by": null,
+        "candidate_count": 1
+      },
+      "role_title": "Owner",
+      "has_sign_in": true,
+      "revocations": [],
+      "participant_id": "b0000000-0000-4000-8000-000000000001"
+    },
+    {
+      "name": "Sample Person Two",
+      "portal": {
+        "restricted": false,
+        "review_opened_at": null,
+        "access_granted_at": null,
+        "review_notified_at": null,
+        "delivery_permission": true
+      },
+      "status": "paid",
+      "window": null,
+      "company": null,
+      "granted": {
+        "name_likeness": false,
+        "content_license": false
+      },
+      "releases": [],
+      "headshots": [],
+      "leader_id": "aa000000-0000-4000-8000-000000000002",
+      "notice_at": null,
+      "match_hint": {
+        "method": null,
+        "confirmed_at": null,
+        "confirmed_by": null,
+        "candidate_count": 0
+      },
+      "role_title": null,
+      "has_sign_in": false,
+      "revocations": [
+        {
+          "id": "e0000000-0000-4000-8000-000000000001",
+          "scope": "all",
+          "honor_by": "2026-12-05T12:00:00+00:00",
+          "honored_at": null,
+          "received_at": "2026-11-25T12:00:00+00:00",
+          "received_via": "email"
+        }
+      ],
+      "participant_id": "b0000000-0000-4000-8000-000000000002"
+    },
+    {
+      "name": "Sample Person Three",
+      "portal": {
+        "restricted": null,
+        "review_opened_at": null,
+        "access_granted_at": null,
+        "review_notified_at": null,
+        "delivery_permission": true
+      },
+      "status": "declined",
+      "window": null,
+      "company": null,
+      "granted": {
+        "name_likeness": false,
+        "content_license": false
+      },
+      "releases": [],
+      "headshots": [],
+      "leader_id": null,
+      "notice_at": null,
+      "match_hint": {
+        "method": null,
+        "confirmed_at": null,
+        "confirmed_by": null,
+        "candidate_count": 0
+      },
+      "role_title": null,
+      "has_sign_in": false,
+      "revocations": [],
+      "participant_id": "b0000000-0000-4000-8000-000000000003"
+    }
+  ],
+  "partial": false,
+  "database": {
+    "role": "postgres",
+    "server_version": "17.10 (Debian 17.10-1.pgdg13+1)"
+  },
+  "read_only": "on",
+  "sensitive": {
+    "rights_holds": [
+      {
+        "id": "4d000000-0000-4000-8000-000000000001",
+        "end_ms": 4000,
+        "reason": "sample reason",
+        "item_id": "sample-item",
+        "start_ms": 0,
+        "leader_id": "aa000000-0000-4000-8000-000000000009",
+        "sensitive": true,
+        "created_at": "2025-10-01T10:00:00+00:00",
+        "root_media_id": "60000000-0000-4000-8000-0000000000aa"
+      }
+    ],
+    "source_bindings": [
+      {
+        "source_id": "50000000-0000-4000-8000-000000000001",
+        "revoked_at": null,
+        "verified_at": "2026-11-01T10:00:00+00:00",
+        "root_media_id": "60000000-0000-4000-8000-000000000001",
+        "root_offset_ms": 0
+      }
+    ],
+    "operator_boundaries": [
+      {
+        "basis": "operator_adopted_conservative_exclusion",
+        "alias_id": "0b000000-0000-4000-8000-000000000001",
+        "leader_id": "aa000000-0000-4000-8000-000000000001",
+        "source_id": "50000000-0000-4000-8000-000000000001",
+        "revoked_at": null,
+        "recorded_at": "2026-11-02T10:00:00+00:00",
+        "root_media_id": "60000000-0000-4000-8000-000000000001",
+        "participant_id": "b0000000-0000-4000-8000-000000000001",
+        "sensitive_end_ms": 95000,
+        "prior_drop_end_ms": 96000,
+        "sensitive_start_ms": 90000,
+        "prior_drop_start_ms": 88000
+      }
+    ]
+  },
+  "captured_at": "2026-12-08T12:01:25.773958+00:00",
+  "public_state": {
+    "clips": [
+      {
+        "id": "c1000000-0000-4000-8000-000000000001",
+        "kind": "solo",
+        "title": "A live sample clip",
+        "topic_id": null,
+        "leader_id": "aa000000-0000-4000-8000-000000000009",
+        "ledger_id": "1e000000-0000-4000-8000-000000000001",
+        "event_year": 2026,
+        "duration_ms": 20000,
+        "published_at": "2026-12-08T12:01:25.704148+00:00",
+        "display_order": 0,
+        "fingerprint_ok": true,
+        "mux_playback_id": "public-live",
+        "transcript_chars": 21,
+        "transcript_sha256": "33fbe5add2fa8977272a57e40b4a725bf5a1fef0b10a512637d9b69654c80651"
+      }
+    ],
+    "quotes": [],
+    "ledger": [
+      {
+        "id": "1e000000-0000-4000-8000-000000000001",
+        "evidence": {},
+        "is_drill": false,
+        "format_id": "sample-live-16x9",
+        "item_kind": "clip",
+        "leader_id": "aa000000-0000-4000-8000-000000000009",
+        "packet_id": "sample-packet",
+        "go_live_id": "60000000-0000-4000-8000-000000000002",
+        "approved_at": "2026-11-09T15:00:00+00:00",
+        "approved_by": "Sample Approver",
+        "takedown_at": null,
+        "takedown_by": null,
+        "mux_asset_id": "asset-live",
+        "published_at": "2026-12-08T12:01:25.704148+00:00",
+        "published_by": "Sample Publisher",
+        "headshot_path": null,
+        "content_sha256": "e165529534c1a5876ff208fc4986d1b7058914b57aba0eca92ac9f30866184ef",
+        "participant_id": "b0000000-0000-4000-8000-000000000001",
+        "public_clip_id": "c1000000-0000-4000-8000-000000000001",
+        "review_version": "v1",
+        "staged_item_id": "5e000000-0000-4000-8000-000000000008",
+        "mux_playback_id": "public-live",
+        "takedown_reason": null,
+        "permission_basis": "owner_approval",
+        "source_deliverable_id": null,
+        "on_camera_participant_ids": [],
+        "public_quote_id": null
+      }
+    ],
+    "staged": [
+      {
+        "id": "5e000000-0000-4000-8000-000000000001",
+        "kind": "solo",
+        "title": "A staged sample clip",
+        "status": "staged",
+        "evidence": {},
+        "is_drill": false,
+        "topic_id": null,
+        "format_id": "sample-staged-16x9",
+        "item_kind": "clip",
+        "leader_id": "aa000000-0000-4000-8000-000000000009",
+        "staged_at": "2026-12-08T12:01:25.704148+00:00",
+        "staged_by": "Sample Stager",
+        "status_at": "2026-12-08T12:01:25.704148+00:00",
+        "event_year": 2026,
+        "duration_ms": 30000,
+        "mux_asset_id": "asset-staged",
+        "withdrawn_by": null,
+        "display_order": 0,
+        "headshot_path": null,
+        "leader_values": null,
+        "content_sha256": "6beab22625acb091118ed30ebe9522d310c4ccea81a95954388b74f1ba843035",
+        "fingerprint_ok": true,
+        "participant_id": "b0000000-0000-4000-8000-000000000001",
+        "public_clip_id": "c1000000-0000-4000-8000-000000000002",
+        "review_version": "v2",
+        "staging_run_id": "cv-stage-2026-12-01-sample-001",
+        "mux_playback_id": "public-staged",
+        "transcript_chars": 21,
+        "withdrawn_reason": null,
+        "transcript_sha256": "b06c31298acfadcbb7f27ca63539c75f1077e9c1dce32bdfb28a28420bd118da",
+        "source_deliverable_id": null,
+        "on_camera_participant_ids": [
+          "b0000000-0000-4000-8000-000000000001"
+        ],
+        "quote_text": null,
+        "public_quote_id": null
+      }
+    ],
+    "go_lives": [
+      {
+        "id": "60000000-0000-4000-8000-000000000001",
+        "items": [
+          {
+            "content_sha256": "abababababababababababababababababababababababababababababababab",
+            "staged_item_id": "5e000000-0000-4000-8000-000000000009"
+          }
+        ],
+        "is_drill": false,
+        "approved_at": "2026-11-09T14:00:00+00:00",
+        "approved_by": "Sample Approver",
+        "recorded_at": "2026-12-08T12:01:25.704148+00:00",
+        "recorded_by": "Sample Recorder"
+      }
+    ]
+  },
+  "schema_version": 2
+}

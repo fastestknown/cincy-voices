@@ -6,6 +6,7 @@ import { CinematicPlayer } from '@/components/video/cinematic-player';
 import { ScrollReveal } from '@/components/shared/scroll-reveal';
 import { FocusedOverlay } from '@/components/leader/focused-overlay';
 import { extractPullQuote } from '@/lib/pull-quote';
+import { clipFromSegment } from '@/lib/clips';
 import { headshotPosition } from '@/lib/headshot-position';
 import type { ThreadItemWithContent, Topic } from '@/lib/types';
 
@@ -18,19 +19,20 @@ export function ThreadScroll({ items, topic }: ThreadScrollProps) {
   const [focusedItem, setFocusedItem] = useState<ThreadItemWithContent | null>(null);
   const [scrollPos, setScrollPos] = useState(0);
 
+  // The overlay holds the page still while it is open and hands focus back when it closes
   const openFocus = useCallback((item: ThreadItemWithContent) => {
     setScrollPos(window.scrollY);
     setFocusedItem(item);
-    document.body.style.overflow = 'hidden';
   }, []);
 
   const closeFocus = useCallback(() => {
     setFocusedItem(null);
-    document.body.style.overflow = '';
     window.scrollTo(0, scrollPos);
   }, [scrollPos]);
 
   let lastLeaderId = '';
+
+  const focusedClip = focusedItem?.segment ? clipFromSegment(focusedItem.segment) : null;
 
   return (
     <>
@@ -109,9 +111,9 @@ export function ThreadScroll({ items, topic }: ThreadScrollProps) {
       </div>
 
       {/* Focused overlay for video clips */}
-      {focusedItem?.segment?.mux_playback_id && (
+      {focusedItem && focusedClip && (
         <FocusedOverlay
-          segment={focusedItem.segment}
+          clip={focusedClip}
           leaderName={focusedItem.leader.name}
           onClose={closeFocus}
         />

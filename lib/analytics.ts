@@ -8,6 +8,8 @@ interface EventProps {
   segment_id?: string;
   source_page?: string;
   destination?: string;
+  /** The event year of the clip a video event is about: 2025 or 2026. */
+  event_year?: number;
 }
 
 export function trackEvent(name: EventName, props?: EventProps) {

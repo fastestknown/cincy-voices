@@ -1,0 +1,72 @@
+#:schema https://supabase.com/schemas/config/v1.json
+
+# Disposable local data layer for the public site's access tests. Filled with made-up data.
+# Started and stopped only by tests/local-stack/up.sh and down.sh, always with
+# --workdir tests/local-stack. Never link, push or pull this project.
+#
+# Another local stack on this Mac (project roebling-pilot-20260905) holds host ports 55421, 55422
+# and 55424. This stack stays inside 55320-55339 and has its own project_id, so container, volume
+# and network names never overlap with it.
+project_id = "cv-public-localtest"
+
+[api]
+enabled = true
+port = 55321
+schemas = ["public", "graphql_public"]
+extra_search_path = ["public", "extensions"]
+max_rows = 1000
+
+[db]
+port = 55322
+# Only used by `db diff`, which is never run here. Kept inside this stack's own port range.
+shadow_port = 55330
+health_timeout = "2m"
+major_version = 17
+
+[db.pooler]
+enabled = false
+port = 55331
+
+[db.migrations]
+# up.sh loads baseline.sql, the two site migrations and seed.sql itself, in a fixed order.
+# The CLI must not apply or reset anything on its own.
+enabled = false
+
+[db.seed]
+enabled = false
+
+# Switched off: only the REST API and Storage are needed to exercise the public reads.
+[auth]
+enabled = false
+
+[realtime]
+enabled = false
+
+[studio]
+enabled = false
+port = 55332
+
+[local_smtp]
+enabled = false
+port = 55333
+
+[analytics]
+enabled = false
+port = 55334
+
+[edge_runtime]
+enabled = false
+inspector_port = 55335
+
+[storage]
+enabled = true
+file_size_limit = "50MiB"
+
+[storage.s3_protocol]
+enabled = false
+
+[storage.image_transformation]
+enabled = false
+
+[storage.vector]
+enabled = false

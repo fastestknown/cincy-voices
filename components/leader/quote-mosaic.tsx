@@ -1,10 +1,10 @@
 'use client';
 
 import { ScrollReveal } from '@/components/shared/scroll-reveal';
-import type { Quote } from '@/lib/types';
+import type { ProfileQuote } from '@/lib/types';
 
 interface QuoteMosaicProps {
-  quotes: Quote[];
+  quotes: ProfileQuote[];
   leaderName: string;
 }
 
@@ -19,6 +19,7 @@ export function QuoteMosaic({ quotes, leaderName }: QuoteMosaicProps) {
         return (
           <ScrollReveal key={quote.id} delay={i * 0.06}>
             <blockquote
+              data-quote-id={quote.id}
               className={`p-4 sm:p-6 rounded-xl border border-cv-border/50 transition-all duration-300 hover:shadow-lg hover:-translate-y-0.5 ${
                 isFeatured
                   ? 'md:col-span-2 bg-cv-navy text-cv-light-text'

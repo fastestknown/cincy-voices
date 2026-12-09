@@ -6,13 +6,16 @@ import {
   getTopicBySlug,
   getThreadItems,
   getTopicLeaders,
+  getTopicPublicClips,
   getAllTopics,
   getAllTopicSlugs,
 } from '@/lib/queries';
 import { SITE, TOPIC_COLORS } from '@/lib/constants';
 import { ThreadHero } from '@/components/thread/thread-hero';
 import { ThreadTimeline } from '@/components/thread/thread-timeline';
+import { YearClipGroup } from '@/components/thread/year-clip-group';
 import { headshotPosition } from '@/lib/headshot-position';
+import { headshotSrc } from '@/lib/headshots';
 import { ScrollReveal } from '@/components/shared/scroll-reveal';
 
 export const revalidate = 3600;
@@ -43,10 +46,11 @@ export default async function TopicThreadPage({ params }: { params: Promise<{ sl
   const topic = await getTopicBySlug(slug);
   if (!topic) notFound();
 
-  const [items, leaders, allTopics] = await Promise.all([
+  const [items, leaders, allTopics, yearClips] = await Promise.all([
     getThreadItems(topic.id),
     getTopicLeaders(topic.id),
     getAllTopics(),
+    getTopicPublicClips(topic.id),
   ]);
 
   const otherTopics = allTopics.filter(t => t.id !== topic.id);
@@ -57,7 +61,7 @@ export default async function TopicThreadPage({ params }: { params: Promise<{ sl
       <ThreadHero topic={topic} leaders={leaders} />
 
       {/* Vertical Conversation Timeline */}
-      <section className="bg-cv-cream py-12 sm:py-20 px-4 sm:px-6">
+      <section data-thread-conversation className="bg-cv-cream py-12 sm:py-20 px-4 sm:px-6">
         <div className="max-w-[800px] mx-auto relative">
           {/* Timeline header */}
           <ScrollReveal>
@@ -75,6 +79,9 @@ export default async function TopicThreadPage({ params }: { params: Promise<{ sl
           <ThreadTimeline items={items} topic={topic} />
         </div>
       </section>
+
+      {/* 2026 clips filed under this topic, after the 2025 conversation */}
+      {yearClips.length > 0 && <YearClipGroup clips={yearClips} topic={topic} />}
 
       {/* Explore More Topics — dark section with gradient transition */}
       <section className="bg-cv-navy relative pt-12 sm:pt-20 pb-12 sm:pb-20 px-4 sm:px-6">
@@ -127,7 +134,7 @@ export default async function TopicThreadPage({ params }: { params: Promise<{ sl
               <Link key={leader.id} href={`/leaders/${leader.slug}`} className="group text-center">
                 <div className="relative w-16 h-16 mx-auto rounded-full overflow-hidden border-2 border-white/20 group-hover:border-cv-gold transition-colors">
                   <Image
-                    src={`/headshots/${leader.slug}.jpg`}
+                    src={headshotSrc(leader)}
                     alt={leader.name}
                     fill
                     sizes="64px"

@@ -6,7 +6,9 @@ import Link from 'next/link';
 import { ScrollReveal } from '@/components/shared/scroll-reveal';
 import { FocusedOverlay } from '@/components/leader/focused-overlay';
 import { extractPullQuote } from '@/lib/pull-quote';
+import { clipFromSegment } from '@/lib/clips';
 import { headshotPosition } from '@/lib/headshot-position';
+import { headshotSrc } from '@/lib/headshots';
 import type { ThreadItemWithContent, Topic } from '@/lib/types';
 
 interface ThreadTimelineProps {
@@ -18,17 +20,18 @@ export function ThreadTimeline({ items, topic }: ThreadTimelineProps) {
   const [focusedItem, setFocusedItem] = useState<ThreadItemWithContent | null>(null);
   const [scrollPos, setScrollPos] = useState(0);
 
+  // The overlay holds the page still while it is open and hands focus back when it closes
   const openFocus = useCallback((item: ThreadItemWithContent) => {
     setScrollPos(window.scrollY);
     setFocusedItem(item);
-    document.body.style.overflow = 'hidden';
   }, []);
 
   const closeFocus = useCallback(() => {
     setFocusedItem(null);
-    document.body.style.overflow = '';
     window.scrollTo(0, scrollPos);
   }, [scrollPos]);
+
+  const focusedClip = focusedItem?.segment ? clipFromSegment(focusedItem.segment) : null;
 
   return (
     <>
@@ -53,7 +56,7 @@ export function ThreadTimeline({ items, topic }: ThreadTimelineProps) {
                   style={{ border: `3px solid ${topic.color}` }}
                 >
                   <Image
-                    src={`/headshots/${item.leader.slug}.jpg`}
+                    src={headshotSrc(item.leader)}
                     alt={item.leader.name}
                     fill
                     sizes="52px"
@@ -138,9 +141,9 @@ export function ThreadTimeline({ items, topic }: ThreadTimelineProps) {
       </div>
 
       {/* Focused overlay for video clips */}
-      {focusedItem?.segment?.mux_playback_id && (
+      {focusedItem && focusedClip && (
         <FocusedOverlay
-          segment={focusedItem.segment}
+          clip={focusedClip}
           leaderName={focusedItem.leader.name}
           onClose={closeFocus}
         />

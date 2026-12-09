@@ -105,6 +105,6 @@ test('public leader paths use explicit allowlist, preserve downloads flag and om
   assert.ok(PUBLIC_LEADER_COLUMNS.split(',').includes('downloads_enabled'));
   const source = fs.readFileSync(path.join(__dirname, '../lib/queries.ts'), 'utf8');
   const projections = [...source.matchAll(/\.from\('cincy_voices_leaders'\)\s*\.select\(([^)]*)\)/g)].map(m => m[1]);
-  assert.equal(projections.filter(p => p === 'PUBLIC_LEADER_COLUMNS').length, 5);
+  assert.equal(projections.filter(p => p === 'PUBLIC_LEADER_COLUMNS').length, 6);
   assert.ok(projections.every(p => !p.includes('*') && !p.includes('vault_token')));
 });
