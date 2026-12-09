@@ -379,8 +379,17 @@ test('a quote added for someone already staged goes live with everything else of
   const added = snapshot.public_state.staged.find((row) => row.item_kind === 'quote' && row.quote_text === EXTRA);
   assert.notEqual(profileRow.evidence.seen.content_sha256, added.evidence.person.seen.content_sha256, 'the newest approval covers the added quote');
 
+  // Their page changed after both reviewers cleared it, so it waits until both clear it again
+  // (decision 40); their earlier answer still stands.
   const approvedAt = '2026-12-01T12:25:00Z';
-  const plan = buildGoLive(goLiveArgs({ ...first, snapshot }, { now: NOW_3, approvedAt }));
+  const notAgain = buildGoLive(goLiveArgs({ ...first, snapshot }, { now: NOW_3, approvedAt }));
+  assert.deepEqual([...new Set(notAgain.stays.map((stay) => stay.participant_id))], [NEWCOMER]);
+  assert.ok(notAgain.stays.every((stay) => stay.why.includes('their review before going live is not finished: '
+    + 'the owner cleared their page before it was last staged; the second reviewer cleared their page before it was last staged')));
+  const inputs = structuredClone(first.w.inputs);
+  inputs.people[NEWCOMER].review.second.cleared_at = '2026-12-01T12:23:00Z';
+  inputs.people[NEWCOMER].review.owner.confirmed_at = '2026-12-01T12:23:30Z';
+  const plan = buildGoLive(goLiveArgs({ ...first, snapshot }, { now: NOW_3, approvedAt, inputs }));
   assert.deepEqual(plan.stays, []);
   assert.deepEqual(plan.expected, { profiles: 1, headshots: 1, clips: 5, quotes: 4 });
 
@@ -388,7 +397,7 @@ test('a quote added for someone already staged goes live with everything else of
   const older = later(snapshot, CAPTURE_3, (s) => {
     s.public_state.staged.find((row) => row.item_kind === 'profile' && row.participant_id === NEWCOMER).evidence.seen.role = 'Former role';
   });
-  const sorted = sortStaged({ snapshot: older, inputs: first.w.inputs, now: NOW_3, approvedAt, approvedBy: 'Sample Approver', goLiveId: GO_LIVE });
+  const sorted = sortStaged({ snapshot: older, inputs, now: NOW_3, approvedAt, approvedBy: 'Sample Approver', goLiveId: GO_LIVE });
   const stays = sorted.stays.find(({ row }) => row.item_kind === 'profile' && row.participant_id === NEWCOMER);
   assert.ok(stays.why.includes('their confirmed details changed after the profile was staged; withdraw the profile and stage it again'));
 });

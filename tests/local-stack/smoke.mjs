@@ -25,8 +25,10 @@
 //   data-class-size="first|multi"   a class-size line: today's wording, or the wording
 //                                   used once a later year is public
 //   data-preview-banner="on|error"  the line at the foot of every page of the private preview
+//   data-preview-for="all|leader"   who that preview is for: the owner and the second reviewer,
+//                                   or one leader, who sees only their own staged items
 import { readFileSync } from 'node:fs';
-import { PREVIEW_COOKIE, signPreviewLink } from '../../lib/preview-token.ts';
+import { EVERYONE, PREVIEW_COOKIE, signPreviewLink } from '../../lib/preview-token.ts';
 
 const args = process.argv.slice(2);
 const baseFlag = args.indexOf('--base');
@@ -415,37 +417,68 @@ function session() {
   previewSession ??= (async () => {
     expect(/^[0-9a-f]{64}$/.test(previewSetting), 'the env file has no preview setting. Run up.sh, then restart dev.sh.');
     const now = Date.now();
-    const r = await openPreview(await signPreviewLink(previewSetting, now + HOUR, now));
+    const r = await openPreview(await signPreviewLink(previewSetting, now + HOUR, now, EVERYONE));
     expect(r.status === 303, `a good link answered ${r.status}. Restart dev.sh after up.sh: each up.sh makes a new preview setting.`);
     const pairs = r.cookies.map(c => c.split(';')[0]);
     const draft = pairs.find(p => p.startsWith('__prerender_bypass='));
     const preview = pairs.find(p => p.startsWith(`${PREVIEW_COOKIE}=`));
     expect(draft && preview, 'a good link did not set both cookies');
-    const [expiry, sig] = preview.slice(PREVIEW_COOKIE.length + 1).split('.');
+    // The cookie is <expiry>.<who it is for>.<signature>; each tampered copy changes one part.
+    const [expiry, who, sig] = preview.slice(PREVIEW_COOKIE.length + 1).split('.');
+    expect(who === 'all' && /^[A-Za-z0-9_-]{43}$/.test(sig ?? ''), 'the preview cookie is not <expiry>.all.<signature>');
+    const someLeader = leadersNow.find(l => l.cohort !== 'test');
     return {
       on: `${draft}; ${preview}`,
       draftOnly: draft,
       previewOnly: preview,
-      changedSig: `${draft}; ${PREVIEW_COOKIE}=${expiry}.${sig[0] === 'A' ? 'B' : 'A'}${sig.slice(1)}`,
-      changedExpiry: `${draft}; ${PREVIEW_COOKIE}=${Number(expiry) - 1}.${sig}`,
+      changedSig: `${draft}; ${PREVIEW_COOKIE}=${expiry}.${who}.${sig[0] === 'A' ? 'B' : 'A'}${sig.slice(1)}`,
+      changedExpiry: `${draft}; ${PREVIEW_COOKIE}=${Number(expiry) - 1}.${who}.${sig}`,
+      changedAudience: `${draft}; ${PREVIEW_COOKIE}=${expiry}.${someLeader.id}.${sig}`,
     };
   })();
   return previewSession;
 }
 
+// A leader's own link (decision 40): the live site with their own staged items and nobody else's.
+const OWN = 'sample-new-one';
+let leaderSession;
+function ownSession() {
+  leaderSession ??= (async () => {
+    expect(/^[0-9a-f]{64}$/.test(previewSetting), 'the env file has no preview setting. Run up.sh, then restart dev.sh.');
+    const own = leadersNow.find(l => l.slug === OWN);
+    expect(own, `the seed has no ${OWN}`);
+    const now = Date.now();
+    const link = await signPreviewLink(previewSetting, now + HOUR, now, { kind: 'leader', leaderId: own.id });
+    const r = await openPreview({ ...link, to: `/leaders/${OWN}` });
+    expect(r.status === 303 && new URL(r.location, base).pathname === `/leaders/${OWN}`, `a leader's link answered ${r.status}, to ${r.location}`);
+    const pairs = r.cookies.map(c => c.split(';')[0]);
+    const draft = pairs.find(p => p.startsWith('__prerender_bypass='));
+    const preview = pairs.find(p => p.startsWith(`${PREVIEW_COOKIE}=`));
+    expect(draft && preview, "a leader's link did not set both cookies");
+    expect(preview.slice(PREVIEW_COOKIE.length + 1).split('.')[1] === own.id, "the leader's cookie does not name them");
+    return { own, cookie: `${draft}; ${preview}` };
+  })();
+  return leaderSession;
+}
+
 check('preview', 'a missing, changed, expired or too-long link is refused and sets no cookie', async () => {
   expect(/^[0-9a-f]{64}$/.test(previewSetting), 'the env file has no preview setting. Run up.sh, then restart dev.sh.');
   const now = Date.now();
-  const good = await signPreviewLink(previewSetting, now + HOUR, now);
-  const other = await signPreviewLink('a-made-up-setting-this-server-does-not-have', now + HOUR, now);
+  const good = await signPreviewLink(previewSetting, now + HOUR, now, EVERYONE);
+  const other = await signPreviewLink('a-made-up-setting-this-server-does-not-have', now + HOUR, now, EVERYONE);
+  const [first, second] = leadersNow.filter(l => l.cohort !== 'test');
+  const forFirst = await signPreviewLink(previewSetting, now + HOUR, now, { kind: 'leader', leaderId: first.id });
   const cases = {
     'no link at all': {},
     'no signature': { exp: good.exp },
     'no expiry': { sig: good.sig },
     'a link made with another setting': { exp: good.exp, sig: other.sig },
     'a changed expiry': { exp: String(Number(good.exp) + 1), sig: good.sig },
-    'an expired link': await signPreviewLink(previewSetting, now - HOUR, now - 2 * HOUR),
-    'a link longer than 14 days': await signPreviewLink(previewSetting, now + 20 * DAY, now + 10 * DAY),
+    'an expired link': await signPreviewLink(previewSetting, now - HOUR, now - 2 * HOUR, EVERYONE),
+    'a link longer than 14 days': await signPreviewLink(previewSetting, now + 20 * DAY, now + 10 * DAY, EVERYONE),
+    "a leader's link with who taken off": { exp: forFirst.exp, sig: forFirst.sig },
+    "a leader's link with another leader in who": { ...forFirst, who: second.id },
+    'a link for everyone with a who added': { ...good, who: first.id },
   };
   for (const [label, params] of Object.entries(cases)) {
     const r = await openPreview(params);
@@ -458,7 +491,7 @@ check('preview', 'a missing, changed, expired or too-long link is refused and se
 check('preview', 'a good link turns the preview on and lands only on this site', async () => {
   await session();
   const now = Date.now();
-  const link = await signPreviewLink(previewSetting, now + HOUR, now);
+  const link = await signPreviewLink(previewSetting, now + HOUR, now, EVERYONE);
   const landings = [
     [undefined, '/'], ['/2026', '/2026'], ['/leaders/sample-new-one', '/leaders/sample-new-one'],
     ['//elsewhere.example', '/'], ['https://elsewhere.example/x', '/'], ['/\\elsewhere.example', '/'], ['/a?b=c', '/'],
@@ -501,6 +534,41 @@ check('preview', 'with the preview on, every page shows the banner and nothing t
 });
 
 if (mode === 'staged') {
+  check('preview', "a leader's own link shows their staged page and nothing else staged, on any page", async () => {
+    const { own, cookie } = await ownSession();
+    const html = await ok(`/leaders/${OWN}`, { cookie });
+    expect(banner(html).length > 0 && banner(html).every(v => v === 'on'), `/leaders/${OWN} has no working preview banner`);
+    expect(attrValues(html, 'data-preview-for').includes('leader'), "the banner does not use the leader's wording");
+    expect(attrValues(html, 'data-clip-origin').filter(v => v === 'public_clip').length === 3, 'their three 2026 clips are expected');
+    expectQuotes(html, OWN, `the leader preview of /leaders/${OWN}`);
+
+    const otherSlugs = newSlugs.filter(slug => slug !== OWN);
+    const others = stagedClips.filter(c => c.leader_id !== own.id);
+    const otherQuotes = staged.filter(s => s.item_kind === 'quote' && s.leader_id !== own.id);
+    expect(otherSlugs.length > 0 && others.length > 0 && otherQuotes.length > 0, 'the staged seed has nobody else staged to hide');
+    for (const slug of otherSlugs) await notFound(`/leaders/${slug}`, { cookie });
+    const topics = await rows('cincy_voices_topics?select=id,slug');
+    const topicPaths = topics.filter(t => stagedClips.some(c => c.topic_id === t.id)).map(t => `/topics/${t.slug}`);
+    for (const path of new Set([...PREVIEW_PATHS, '/2026', ...topicPaths, '/leaders/sample-returning', '/leaders/sample-2025-only'])) {
+      const page = await ok(path, { cookie });
+      expect(attrValues(page, 'data-preview-for').every(v => v === 'leader'), `${path} shows the preview for everyone`);
+      for (const slug of otherSlugs) expect(!linksTo(page, `/leaders/${slug}`), `${path} links to ${slug} in another leader's preview`);
+      for (const clip of others) {
+        expect(!clip.title || !mentions(page, clip.title), `${path} shows the title of someone else's staged clip`);
+        expect(!clip.mux_playback_id || livePlayback.has(clip.mux_playback_id) || !page.includes(clip.mux_playback_id),
+          `${path} shows someone else's staged video`);
+      }
+      for (const quote of otherQuotes) {
+        expect(!quote.quote_text || !mentions(page, quote.quote_text), `${path} shows the words of someone else's staged quote`);
+        expect(!quote.public_quote_id || !page.includes(quote.public_quote_id), `${path} shows someone else's staged quote`);
+      }
+    }
+    const year = await ok('/2026', { cookie });
+    expect(linksTo(year, `/leaders/${OWN}`) && !linksTo(year, '/leaders/sample-returning'), `/2026 in the preview of ${OWN} lists the wrong people`);
+    const returning = await ok('/leaders/sample-returning', { cookie });
+    expect(attrIndex(returning, 'data-year-heading', '2026') < 0, "the returning leader's staged 2026 clips show in another leader's preview");
+  });
+
   check('preview', 'the preview shows the staged class as the go-live will leave it', async () => {
     const { on } = await session();
     const html = await ok('/leaders/sample-new-one', { cookie: on });
@@ -573,6 +641,7 @@ check('preview', 'without both good cookies there is no banner and nothing stage
     'the preview cookie alone': s.previewOnly,
     'a changed preview signature': s.changedSig,
     'a changed preview expiry': s.changedExpiry,
+    'a preview cookie changed to name a leader': s.changedAudience,
   };
   for (const [label, cookie] of Object.entries(variants)) {
     for (const path of ['/', '/leaders', '/about']) {

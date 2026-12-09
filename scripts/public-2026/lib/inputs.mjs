@@ -10,7 +10,8 @@
 //         "delivery":  { "notice_at": "...", "gmail_message_id": "...", "confirmed_at": "..." },
 //         "exception": { "reference": "...", "recorded_at": "..." },
 //         "headshot":  { "deliverable_id": "<uuid>", "use_retouched": true },
-//         "restage":   { "reference": "...", "recorded_at": "..." }
+//         "restage":   { "reference": "...", "recorded_at": "..." },
+//         "review":    { "owner": {...}, "second": {...}, "sent": {...}, "reply": {...}, "waived": {...} }
 //       }
 //     },
 //     "group_rosters": {
@@ -34,7 +35,19 @@
 // covers their requests made before recorded_at, never a later one. `reference` says where the
 // owner's words are kept.
 //
-// A person may have any of the six sections, or none, but a section that is there must be
+// `review` is the review before someone's first go-live (decision 40). Each part is written once
+// it has happened, and the review may have any of them:
+//   "owner":  { "confirmed_at": "..." }   the owner cleared their page on the staged site
+//   "second": { "by": "...", "cleared_at": "...", "reference": "..." }   the second reviewer cleared it;
+//             `reference` says where their words are kept
+//   "sent":   { "at": "...", "gmail_message_id": "..." }   the email that asked the leader to look
+//   "reply":  { "at": "...", "reference": "...", "asks_for_changes": false }   their answer, and whether it
+//             asks for a change; a reply needs the email it answers, and comes after it
+//   "waived": { "confirmed_at": "..." }   the owner's word that the rest of the review is not needed
+// The owner's two times are confirmations like the others. The go-live rules (go-live-plan.mjs)
+// read the review; nothing here decides whether it is finished.
+//
+// A person may have any of the seven sections, or none, but a section that is there must be
 // complete. Unknown keys at any level are errors, so a misspelled name is caught instead of
 // being ignored. Timestamps carry a zone, for example 2026-12-04T15:30:00-05:00.
 //
@@ -202,6 +215,27 @@ const PERSON_SECTIONS = {
   restage: { reference: trimmedText, recorded_at: timestamp },
 };
 
+// The parts of a review, each complete when it is there (decision 40).
+const REVIEW_PART_FIELDS = {
+  owner: { confirmed_at: timestamp },
+  second: { by: trimmedText, cleared_at: timestamp, reference: trimmedText },
+  sent: { at: timestamp, gmail_message_id: trimmedText },
+  reply: { at: timestamp, reference: trimmedText, asks_for_changes: flag },
+  waived: { confirmed_at: timestamp },
+};
+const REVIEW_PARTS = Object.fromEntries(Object.entries(REVIEW_PART_FIELDS)
+  .map(([part, fields]) => [part, (value, path, errors) => checkFields(value, fields, path, errors)]));
+
+function checkReview(review, path, errors) {
+  if (!checkFields(review, {}, path, errors, REVIEW_PARTS)) return;
+  const { sent, reply } = review;
+  if (!isObject(reply)) return;
+  if (!Object.hasOwn(review, 'sent')) errors.push(`${child(path, 'reply')}: a reply needs the email it answers (review.sent)`);
+  else if (isObject(sent) && isTimestamp(reply.at) && isTimestamp(sent.at) && Date.parse(reply.at) < Date.parse(sent.at)) {
+    errors.push(`${child(child(path, 'reply'), 'at')}: before the email it answers (review.sent.at)`);
+  }
+}
+
 function checkPeople(people, path, errors) {
   if (!isObject(people)) {
     errors.push(`${path}: not an object`);
@@ -217,6 +251,7 @@ function checkPeople(people, path, errors) {
     for (const [section, body] of Object.entries(person)) {
       const sectionPath = child(personPath, section);
       if (Object.hasOwn(PERSON_SECTIONS, section)) checkFields(body, PERSON_SECTIONS[section], sectionPath, errors);
+      else if (section === 'review') checkReview(body, sectionPath, errors);
       else errors.push(`${sectionPath}: unknown section`);
     }
   }
@@ -263,6 +298,9 @@ function confirmedAtFields(value) {
     for (const [id, person] of Object.entries(value.people)) {
       if (!isObject(person)) continue;
       for (const section of ['match', 'profile', 'delivery']) add(child(child('people', id), section), id, person[section]);
+      if (isObject(person.review)) {
+        for (const part of ['owner', 'waived']) add(child(child(child('people', id), 'review'), part), id, person.review[part]);
+      }
     }
   }
   for (const key of ['group_rosters', 'on_camera_overrides']) {

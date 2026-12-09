@@ -8,6 +8,10 @@
 //   buildGoLive(...)  the plan, once the owner has said yes
 //   goLiveSql(plan)   its block, or the dry run of it, and the read-back
 //
+// Someone with nothing live yet from this work also waits for their review (decision 40): the
+// owner and a second reviewer clear their page, they are asked to look, and they answer or three
+// days pass. reviewProblems says what is still missing.
+//
 // The approval of each item is rebuilt from what was staged: the facts a staged item records are
 // the facts the preview showed. The rules then judge everything again on a fresh snapshot, so
 // anything that changed after staging stays behind, with the reason.
@@ -194,8 +198,61 @@ function profileProblems(row, personDecision, leader) {
   return why;
 }
 
+// ---------------------------------------------------------------------------------------------
+// The review before someone's first go-live (decision 40)
+// ---------------------------------------------------------------------------------------------
+
+export const REVIEW_DAYS = 3;
+const REVIEW_MS = REVIEW_DAYS * 24 * 60 * 60 * 1000;
+const when = (ms) => new Date(ms).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+
+// What is still missing from someone's review as of the go-live yes, as plain phrases; none when
+// it is finished. `review` is people.<id>.review from the inputs file, or absent. The review is
+// finished when the owner and the second reviewer both cleared the page after it was last staged,
+// the email asking them to look went out, and they replied or three days passed since it went;
+// or when the owner waived it after the page was last staged. Something dated after the yes did
+// not happen yet as far as the yes knows. A request for changes holds them whenever it came, until
+// the owner clears the page (or waives the review) after it and by the yes: a request after the
+// yes always needs a new yes. A time that is not a time holds them; it never lets them through.
+export function reviewProblems(review, { lastStagedMs, approvedMs }) {
+  if (!Number.isFinite(approvedMs)) throw new Error('a review is judged as of the go-live yes, and no time was given for it');
+  const r = isObject(review) ? review : {};
+  const ms = (value) => (isTimestamp(value) ? Date.parse(value) : NaN);
+  const ownerMs = ms(r.owner?.confirmed_at);
+  const waivedMs = ms(r.waived?.confirmed_at);
+  const replyMs = ms(r.reply?.at);
+  const problems = [];
+  if (!Number.isFinite(lastStagedMs)) return ['when their page was last staged is not known'];
+  if (r.reply?.asks_for_changes === true) {
+    const asked = Number.isNaN(replyMs) ? 'they asked for a change' : `they asked for a change on ${when(replyMs)}`;
+    // The owner's answers to it: a clearing or a waiver after the request. NaN never counts.
+    const answers = [ownerMs, waivedMs].filter((value) => value >= replyMs);
+    if (replyMs > approvedMs) problems.push(`${asked}, after the go-live yes`);
+    else if (answers.length === 0) problems.push(`${asked}, and the owner has not cleared their page since`);
+    else if (!answers.some((value) => value <= approvedMs)) problems.push(`${asked}, and the owner cleared their page again only after the go-live yes`);
+  }
+  if (waivedMs >= lastStagedMs && waivedMs <= approvedMs) return problems;
+
+  const cleared = (value, who) => {
+    if (Number.isNaN(value)) return `${who} has not cleared their page`;
+    if (value < lastStagedMs) return `${who} cleared their page before it was last staged`;
+    if (value > approvedMs) return `${who} cleared their page after the go-live yes`;
+    return null;
+  };
+  for (const problem of [cleared(ownerMs, 'the owner'), cleared(ms(r.second?.cleared_at), 'the second reviewer')]) {
+    if (problem) problems.push(problem);
+  }
+  const sentMs = ms(r.sent?.at);
+  if (Number.isNaN(sentMs) || sentMs > approvedMs) problems.push('the email asking them to look has not gone out');
+  else if (!(replyMs >= sentMs && replyMs <= approvedMs) && approvedMs < sentMs + REVIEW_MS) {
+    problems.push(`they have not answered, and their ${REVIEW_DAYS} days end ${when(sentMs + REVIEW_MS)}`);
+  }
+  return problems;
+}
+
 // Every staged item judged again, with holds taken out first. Returns
-//   { evaluation, decisions, held: [rows], goes: [rows], stays: [{ row, why }] }
+//   { evaluation, decisions, held: [rows], goes: [rows], stays: [{ row, why }], reviews }
+// `reviews` lists each person whose review applies, as { participant_id, review, problems }.
 export function sortStaged({ snapshot, inputs, now, approvedAt, approvedBy, goLiveId, holds = [] } = {}) {
   requireFreshSnapshot(snapshot, now);
   const staged = stagedNow(snapshot);
@@ -281,6 +338,22 @@ export function sortStaged({ snapshot, inputs, now, approvedAt, approvedBy, goLi
     if (missing) for (const verdict of group) if (!verdict.why.includes(missing)) verdict.why.push(missing);
   }
 
+  // The review before a first go-live (decision 40): someone with nothing of theirs live keeps
+  // everything back until their review is finished, so their page goes public as they and both
+  // reviewers saw it last.
+  const liveParticipants = new Set(live.map((row) => row.participant_id));
+  const reviews = [];
+  for (const [participantId, group] of byPerson) {
+    if (liveParticipants.has(participantId)) continue;
+    const review = Object.hasOwn(inputs.people, participantId) ? inputs.people[participantId].review ?? null : null;
+    const lastStagedMs = Math.max(...group.map((verdict) => Date.parse(verdict.row.staged_at)));
+    const problems = reviewProblems(review, { lastStagedMs, approvedMs });
+    reviews.push({ participant_id: participantId, review, problems });
+    if (problems.length === 0) continue;
+    const why = `their review before going live is not finished: ${problems.join('; ')}`;
+    for (const verdict of group) verdict.why.push(why);
+  }
+
   // Of the quotes still going, in each person's page order: the same words never go live twice for
   // one person (two staging runs planned from one snapshot could each have staged them, in other
   // capitals or spacing), and a page shows at most QUOTES_MAX quotes, the live ones counted first.
@@ -313,6 +386,7 @@ export function sortStaged({ snapshot, inputs, now, approvedAt, approvedBy, goLi
     held: staged.filter((row) => heldIds.has(row.id)),
     goes: verdicts.filter((verdict) => verdict.why.length === 0).map((verdict) => verdict.row),
     stays: verdicts.filter((verdict) => verdict.why.length > 0),
+    reviews,
   };
 }
 
@@ -344,6 +418,19 @@ function itemLine(row, leader) {
   return `Clip "${row.title}" (${row.kind}, ${duration(row.duration_ms)})`;
 }
 
+// What someone's review records so far, for the brief.
+function reviewFacts(review) {
+  const r = isObject(review) ? review : {};
+  const at = (value) => (isTimestamp(value) ? when(Date.parse(value)) : null);
+  const parts = [];
+  if (at(r.waived?.confirmed_at)) parts.push(`waived by the owner ${at(r.waived.confirmed_at)}`);
+  if (at(r.owner?.confirmed_at)) parts.push(`cleared by the owner ${at(r.owner.confirmed_at)}`);
+  if (at(r.second?.cleared_at)) parts.push(`cleared by ${r.second.by} ${at(r.second.cleared_at)}`);
+  if (at(r.sent?.at)) parts.push(`asked to look ${at(r.sent.at)}`);
+  if (at(r.reply?.at)) parts.push(`answered ${at(r.reply.at)}${r.reply.asks_for_changes === true ? ', asking for a change' : ', asking for no change'}`);
+  return parts.length > 0 ? parts.join('; ') : 'nothing recorded yet';
+}
+
 // How the brief names an item for a hold.
 const holdTag = (row) => {
   if (row.item_kind === 'clip') return `clip:${row.format_id}`;
@@ -352,11 +439,11 @@ const holdTag = (row) => {
 };
 
 // The text the go-live question is asked with: everything staged, grouped by person, with what
-// is worth knowing, and what would stay staged and why. It names people, so it is written to the
+// is worth knowing, what would stay staged and why, and where each first-time review stands. It names people, so it is written to the
 // batch folder only.
 export function goLiveBrief({ snapshot, inputs, now } = {}) {
   const at = toIso(now);
-  const { evaluation, goes, stays } = sortStaged({ snapshot, inputs, now, approvedAt: at, approvedBy: 'the owner', goLiveId: BRIEF_GO_LIVE_ID });
+  const { evaluation, goes, stays, reviews } = sortStaged({ snapshot, inputs, now, approvedAt: at, approvedBy: 'the owner', goLiveId: BRIEF_GO_LIVE_ID });
   const people = new Map(evaluation.people.map((item) => [item.participant_id, item]));
   const clips = new Map(evaluation.clips.map((item) => [item.format_id, item]));
   const shots = new Map(evaluation.headshots.filter((item) => item.chosen).map((item) => [item.participant_id, item]));
@@ -393,11 +480,20 @@ export function goLiveBrief({ snapshot, inputs, now } = {}) {
     lines.push(`- ${nameOf(row.participant_id)}, ${itemLine(row, leaders.get(row.leader_id))}: ${why.join('; ')} [${row.id}]`);
   }
   if (stays.length === 0) lines.push('Nothing.');
+  lines.push('', `## Review before going live (${reviews.length})`, '');
+  lines.push(`For someone with nothing live yet: both reviewers clear the page, then they are asked to look and answer or ${REVIEW_DAYS} days pass (decision 40).`, '');
+  for (const entry of [...reviews].sort((a, b) => compare(nameOf(a.participant_id), nameOf(b.participant_id)) || compare(a.participant_id, b.participant_id))) {
+    const facts = reviewFacts(entry.review);
+    lines.push(entry.problems.length === 0
+      ? `- ${nameOf(entry.participant_id)}: finished (${facts})`
+      : `- ${nameOf(entry.participant_id)}: not finished: ${entry.problems.join('; ')}. So far: ${facts}.`);
+  }
+  if (reviews.length === 0) lines.push('Nobody: everyone staged has something live already.');
   lines.push('', '## Holding something back', '');
   lines.push('A hold is passed as person:<participant id>, profile:<participant id>, headshot:<participant id>,');
   lines.push('clip:<format id>, or a staged item id (each quote is held by its own). A held item is withdrawn');
   lines.push('in the same step as the go-live. Holding a clip does not hold the quotes taken from it.');
-  return { text: `${lines.join('\n')}\n`, goes: goes.length, stays: stays.length };
+  return { text: `${lines.join('\n')}\n`, goes: goes.length, stays: stays.length, reviewsOpen: reviews.filter((entry) => entry.problems.length > 0).length };
 }
 
 // ---------------------------------------------------------------------------------------------

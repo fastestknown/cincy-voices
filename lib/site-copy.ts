@@ -136,3 +136,16 @@ export const TOPIC_COPY = {
     heading: 'The Conversation Continues',
   },
 };
+
+// ── Private preview ───────────────────────────────────
+
+/** The line at the foot of every page of the private preview (plan decisions 37 and 40). */
+export const PREVIEW_COPY = {
+  /** The owner's and the colleague's preview, which shows everything staged. */
+  everyone: 'Preview: the site as it will look after the next go-live. Visitors still see the live site.',
+  everyoneError: 'Preview is on, but the staged items could not be loaded. Visitors still see the live site.',
+  /** A leader's own preview, which shows only their staged items. Leaders read these two lines. */
+  leader: "This is your private preview: your page as it will look once it's live. Nothing new here is public yet.",
+  leaderError: "Your preview couldn't load just now. Please try your link again in a little while.",
+  leave: 'Leave preview',
+};

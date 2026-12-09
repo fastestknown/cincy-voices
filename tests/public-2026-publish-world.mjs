@@ -91,11 +91,34 @@ export function publicHeadshot(change = {}) {
   };
 }
 
+// The review before someone's first go-live (decision 40), finished: both reviewers cleared the
+// page after the sample staging at 12:10, the leader was asked to look, and they answered asking
+// for no change, all before the sample go-live yes at 12:15. Made-up names and references.
+export const REVIEWED = Object.freeze({
+  second: '2026-12-01T12:12:00Z', owner: '2026-12-01T12:12:30Z', sent: '2026-12-01T12:13:00Z', reply: '2026-12-01T12:13:30Z',
+});
+
+export const finishedReview = (times = REVIEWED) => ({
+  owner: { confirmed_at: times.owner },
+  second: { by: 'Sample Colleague', cleared_at: times.second, reference: 'sample colleague note' },
+  sent: { at: times.sent, gmail_message_id: 'sample-review-message' },
+  reply: { at: times.reply, reference: 'sample reply', asks_for_changes: false },
+});
+
+// The inputs with a finished review for everyone in them.
+export function withFinishedReviews(inputs, times = REVIEWED) {
+  const next = structuredClone(inputs);
+  for (const person of Object.values(next.people)) person.review = finishedReview(times);
+  return next;
+}
+
 // The sample batch (changed by `change` first), what it stages, and the plan. A `snapshot` given
 // here stands in for the batch's own after the proposals were read, as when the state of the site
-// changed in between: the plan's own checks are what it tests.
+// changed in between: the plan's own checks are what it tests. Everyone's review is finished
+// (REVIEWED), so a go-live judges the rest; a test of the review changes w.inputs.
 export function stageWorld({ change = () => {}, createdAt = NOW, publicHeadshots = { [NEWCOMER]: publicHeadshot() }, newId = counter(), snapshot } = {}) {
   const w = batch(change);
+  w.inputs = withFinishedReviews(w.inputs);
   if (snapshot) w.snapshot = snapshot;
   const content = stagingContent({
     evaluation: w.evaluation, snapshot: w.snapshot, inputs: w.inputs, proposals: w.proposals,

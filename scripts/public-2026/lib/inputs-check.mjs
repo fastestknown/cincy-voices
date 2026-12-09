@@ -14,7 +14,8 @@
 // owner's word to stage something again (restage) is needed only after a takedown at someone's
 // request. Delivery notices, exceptions and on-camera lists are no longer needed. What the owner
 // approves in a packet is not an input, so it is never listed here. Every confirmation in the file
-// should also carry the owner's words (confirmationsWithoutWords).
+// should also carry the owner's words (confirmationsWithoutWords). The review before going live
+// (decision 40) is not needed to stage anyone; the go-live brief says where each one stands.
 //
 // Pure: no files, network, environment or clock.
 import { isEvaluation } from './eligibility.mjs';
@@ -36,9 +37,14 @@ const MATCH_NOTES = ['portal_suggests_match', 'portal_has_no_match'];
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-// people.<id>.<section>.confirmed_at -> <section>
-const sectionOf = (path) => path.split('.').at(-2);
-const wordsGap = (field) => `the owner's words for the ${sectionOf(field.path)} confirmed at ${field.at}`;
+// What a confirmation was about, from its path: people.<id>.<section>.confirmed_at is the
+// section; people.<id>.review.<part>.confirmed_at is the owner clearing or waiving their review.
+function confirmedWhat(path) {
+  const parts = path.split('.');
+  if (parts.at(-3) === 'review') return parts.at(-2) === 'waived' ? 'waiving their review' : 'clearing their page (review)';
+  return `the ${parts.at(-2)}`;
+}
+const wordsGap = (field) => `the owner's words for ${confirmedWhat(field.path)} confirmed at ${field.at}`;
 
 // What the file alone says is missing for one of its people.
 function gapsFromFile(entry) {

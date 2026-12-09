@@ -37,7 +37,7 @@ import {
   headshotsFor,
   transcriptsFor,
 } from './public-2026-packet-world.mjs';
-import { CLEAN_JPEG, STORAGE_ORIGIN, fakeHosts, sampleAssets, sha256 } from './public-2026-publish-world.mjs';
+import { CLEAN_JPEG, STORAGE_ORIGIN, fakeHosts, sampleAssets, sha256, withFinishedReviews } from './public-2026-publish-world.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CONTAINER = `cv-publishtest-${process.pid}`;
@@ -322,7 +322,13 @@ try {
   assert.equal(preview().quotes.length, 3, 'the quotes stay staged on their own');
   ok('a withdrawal takes the item out of the preview and removes its video ID once its read-back proves it');
 
-  // 3. The go-live, holding one clip and one quote. The quote from the held clip still goes.
+  // 3. The go-live, holding one clip and one quote. The quote from the held clip still goes. First,
+  // each review before going live (decision 40) is finished: both reviewers cleared the page after it
+  // was last staged, the email went out, and the answer asked for no change.
+  const reviewedAt = dbNow();
+  fs.writeFileSync(path.join(tmp, 'inputs.json'), JSON.stringify(withFinishedReviews(baseInputs(), {
+    second: reviewedAt, owner: reviewedAt, sent: reviewedAt, reply: reviewedAt,
+  })));
   const approvedAt = dbNow();
   snapshotNow();
   const brief = await run(['go-live-brief', '--batch', BATCH]);

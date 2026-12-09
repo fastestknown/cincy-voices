@@ -228,6 +228,25 @@ test('an empty file says nothing is confirmed yet', (t) => {
   ]);
 });
 
+test('a review is not needed to stage anyone, and the owner\'s clearing and waiver in it need words like the rest', (t) => {
+  const inputs = inputsWithWords();
+  inputs.people[NEWCOMER].review = {
+    owner: { confirmed_at: '2026-12-09T15:00:00Z' },
+    second: { by: 'Sample Colleague', cleared_at: '2026-12-09T14:00:00Z', reference: 'sample colleague note' },
+    waived: { confirmed_at: '2026-12-09T16:00:00Z' },
+  };
+  inputs.confirmations.push({ at: '2026-12-09T15:00:00Z', words: 'Sample: their page looks good', about: 'Sample: is their page ready' });
+  const broken = setup(t, { inputs });
+  assert.throws(() => main(['inputs-check'], broken.opts), /review\.waived\.confirmed_at: no entry in confirmations at this time/);
+
+  delete inputs.confirmations;
+  const s = setup(t, { inputs });
+  const printed = run(t, ['inputs-check'], s.opts);
+  assert.ok(printed.includes(`    - the owner's words for clearing their page (review) confirmed at 2026-12-09T15:00:00Z`));
+  assert.ok(printed.includes(`    - the owner's words for waiving their review confirmed at 2026-12-09T16:00:00Z`));
+  assert.equal(printed.some((line) => /review/.test(line) && !/the owner's words for/.test(line)), false, 'nothing else about the review');
+});
+
 test('the report never repeats a role, a company or the owner\'s words from the file', (t) => {
   const s = setup(t);
   const printed = [...run(t, ['inputs-check'], s.opts), ...run(t, ['inputs-check', '--batch', BATCH], s.opts)].join('\n');

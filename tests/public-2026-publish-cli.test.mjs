@@ -11,8 +11,8 @@ import { goLiveSql } from '../scripts/public-2026/lib/go-live-plan.mjs';
 import { EMPTY_READ_BACK } from '../scripts/public-2026/lib/sql.mjs';
 import { withdrawalSql } from '../scripts/public-2026/lib/stage-plan.mjs';
 import { takedownSql } from '../scripts/public-2026/lib/takedown-plan.mjs';
-import { verifyPreviewLink } from '../lib/preview-token.ts';
-import { N3, NEWCOMER, NOW, RETURNING, RG } from './public-2026-packet-world.mjs';
+import { readPreviewLink, verifyPreviewLink } from '../lib/preview-token.ts';
+import { GUEST, N3, NEWCOMER, NOW, RETURNING, RG, ROW_2025, ROW_NEWCOMER } from './public-2026-packet-world.mjs';
 import {
   BATCH,
   RUN,
@@ -103,6 +103,21 @@ test('nothing is made when an asset has a public ID nothing accounts for, or the
   await assert.rejects(() => prepare(t, s), /public headshot copy for Nell Newcomer changed after the plan was made\. Nothing was made/);
 });
 
+test('the brief says how many people are still in review, whose items all stay staged', async (t) => {
+  const { s } = await stagedBatch(t);
+  const file = path.join(s.root, 'inputs.json');
+  const inputs = readJson(file);
+  delete inputs.people[NEWCOMER].review;
+  fs.writeFileSync(file, JSON.stringify(inputs));
+  const brief = await run(t, ['go-live-brief', '--batch', BATCH], s.at('2026-12-01T12:21:00Z'));
+  assert.deepEqual(brief.slice(1), [
+    '  2 items would go live with a yes, 5 would stay staged',
+    '  1 person still in review (decision 40): everything of theirs stays staged',
+  ]);
+  const text = fs.readFileSync(path.join(s.dir, 'go-live-brief-20261201T122000Z.md'), 'utf8');
+  assert.match(text, /- Nell Newcomer: not finished: the owner has not cleared their page;/);
+});
+
 test('the go-live: brief, plan with a hold, dry run, write, and the held clip\'s video ID removed after', async (t) => {
   const { s, plan } = await stagedBatch(t);
   const opts = s.at('2026-12-01T12:21:00Z');
@@ -187,4 +202,44 @@ test('the owner\'s preview link is saved to a private file, never printed, and t
   await assert.rejects(() => run(t, ['preview-link', '--batch', BATCH, '--site', 'https://voices.sample.test/api', '--env-file', env], s.opts), /--site is the site's address alone/);
   fs.writeFileSync(env, 'STAGED_PREVIEW_SECRET=too-short\n');
   await assert.rejects(() => run(t, args, s.opts), /the preview setting is missing or too short/);
+});
+
+test("a leader's preview link is for them alone, opens on their page and lasts a week", async (t) => {
+  const { s } = await stagedBatch(t);
+  const env = path.join(s.root, 'site.env');
+  const secret = 'sample-preview-setting-made-up-for-tests';
+  fs.writeFileSync(env, `STAGED_PREVIEW_SECRET=${secret}\n`);
+  const args = ['preview-link', '--batch', BATCH, '--site', 'https://voices.sample.test', '--env-file', env];
+  // A leader's link is made from a fresh snapshot: this one was taken at 12:20.
+  const opts = s.at('2026-12-01T12:21:00Z');
+  const lines = await run(t, [...args, '--person', NEWCOMER], opts);
+  const file = path.join(s.dir, 'preview-link-20261201T122100Z-sample-0002.txt');
+  assert.deepEqual(lines, [
+    `preview link saved in ${file}; it works until 2026-12-08T12:21:00.000Z`,
+    '  for one leader: it opens on /leaders/sample-0002 and shows their own staged items, and nothing else staged.',
+    '  it goes in the email the owner approves (decision 40). Changing STAGED_PREVIEW_SECRET on the site ends it, with every other link.',
+    '  after each deploy of the site, open it again.',
+  ]);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  const link = new URL(fs.readFileSync(file, 'utf8').trim());
+  assert.equal(`${link.origin}${link.pathname}`, 'https://voices.sample.test/api/preview');
+  assert.deepEqual([...link.searchParams.keys()], ['exp', 'sig', 'who', 'to']);
+  assert.equal(link.searchParams.get('to'), '/leaders/sample-0002');
+  const [exp, sig, who] = ['exp', 'sig', 'who'].map((name) => link.searchParams.get(name));
+  assert.equal(who, ROW_NEWCOMER);
+  const at = Date.parse('2026-12-01T12:21:00Z');
+  assert.deepEqual(await readPreviewLink(secret, exp, sig, who, at), { kind: 'leader', leaderId: ROW_NEWCOMER });
+  assert.equal(await readPreviewLink(secret, exp, sig, null, at), null, 'never a link to everything staged');
+  assert.equal(await readPreviewLink(secret, exp, sig, ROW_2025, at), null);
+
+  // Someone returning lands on the page they already have; --days still sets how long it lasts.
+  const returning = await run(t, [...args, '--person', RETURNING, '--days', '2'], opts);
+  assert.equal(returning[0], `preview link saved in ${path.join(s.dir, 'preview-link-20261201T122100Z-robin-returning.txt')}; it works until 2026-12-03T12:21:00.000Z`);
+
+  // Nobody can be sent a link to a page with nothing of theirs staged, or by anything but their id.
+  await assert.rejects(() => run(t, [...args, '--person', GUEST], opts), /nothing of theirs is staged in the latest snapshot/);
+  await assert.rejects(() => run(t, [...args, '--person', 'Nell Newcomer'], opts), /--person is their participant id/);
+  await assert.rejects(() => run(t, [...args, '--person', NEWCOMER.toUpperCase()], opts), /--person is their participant id/);
+  // An old snapshot may no longer say what is staged.
+  await assert.rejects(() => run(t, [...args, '--person', NEWCOMER], s.at('2026-12-01T12:40:00Z')), /the snapshot is 20 minutes old/);
 });

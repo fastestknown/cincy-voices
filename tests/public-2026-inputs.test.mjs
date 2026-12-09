@@ -572,6 +572,107 @@ test('two entries at the same time, as written, are refused', () => {
   );
 });
 
+// --- review: the review before going live (decision 40) --------------------
+
+const REVIEW = () => ({
+  owner: { confirmed_at: '2026-12-09T10:00:00-05:00' },
+  second: { by: 'Sample Colleague', cleared_at: '2026-12-09T09:30:00-05:00', reference: 'sample colleague note' },
+  sent: { at: '2026-12-09T11:00:00-05:00', gmail_message_id: 'sample-message-0003' },
+  reply: { at: '2026-12-10T08:00:00-05:00', reference: 'sample reply', asks_for_changes: true },
+  waived: { confirmed_at: '2026-12-10T09:00:00-05:00' },
+});
+const REVIEW_FIELDS = {
+  owner: ['confirmed_at'],
+  second: ['by', 'cleared_at', 'reference'],
+  sent: ['at', 'gmail_message_id'],
+  reply: ['at', 'reference', 'asks_for_changes'],
+  waived: ['confirmed_at'],
+};
+const withReview = (review = REVIEW()) => inputs => { inputs.people[NEW_IN_2026].review = review; };
+const REVIEW_PATH = `people.${NEW_IN_2026}.review`;
+
+test('a review may have all five parts, any one of them but a reply, or none', () => {
+  assert.deepEqual(check(withReview()), { ok: true, errors: [] });
+  assert.deepEqual(check(withReview({})), { ok: true, errors: [] });
+  for (const part of ['owner', 'second', 'sent', 'waived']) {
+    assert.deepEqual(check(withReview({ [part]: REVIEW()[part] })), { ok: true, errors: [] }, part);
+  }
+  assert.equal(check(withReview({ ...REVIEW(), reply: { ...REVIEW().reply, asks_for_changes: false } })).ok, true);
+});
+
+test('a review is an object of known parts, each complete, with no extra keys', () => {
+  for (const bad of [null, [], 'text', true]) assertRefusedWith(withReview(bad), `${REVIEW_PATH}: not an object`);
+  assertRefusedWith(withReview({ ...REVIEW(), notes: {} }), `${REVIEW_PATH}.notes: unknown key`);
+  for (const [part, fields] of Object.entries(REVIEW_FIELDS)) {
+    for (const bad of [null, [], 'text']) {
+      const review = REVIEW();
+      review[part] = bad;
+      assertRefusedWith(withReview(review), `${REVIEW_PATH}.${part}: not an object`);
+    }
+    for (const field of fields) {
+      const review = REVIEW();
+      delete review[part][field];
+      assertRefusedWith(withReview(review), `${REVIEW_PATH}.${part}.${field}: missing`);
+    }
+    const review = REVIEW();
+    review[part].extra = 1;
+    assertRefusedWith(withReview(review), `${REVIEW_PATH}.${part}.extra: unknown key`);
+  }
+});
+
+test('each review field refuses a value of the wrong kind', () => {
+  const cases = [
+    ['owner', 'confirmed_at', '2026-12-09 10:00', 'not a timestamp with a zone'],
+    ['second', 'by', ' Sample Colleague', 'has leading or trailing whitespace'],
+    ['second', 'cleared_at', '2026-12-09', 'not a timestamp with a zone'],
+    ['second', 'reference', '', 'empty'],
+    ['sent', 'at', 1765296000000, 'not a timestamp with a zone'],
+    ['sent', 'gmail_message_id', null, 'not text'],
+    ['reply', 'at', '2026-02-30T08:00:00Z', 'not a timestamp with a zone'],
+    ['reply', 'reference', 7, 'not text'],
+    ['reply', 'asks_for_changes', 'no', 'not true or false'],
+    ['waived', 'confirmed_at', null, 'not a timestamp with a zone'],
+  ];
+  for (const [part, field, bad, reason] of cases) {
+    const review = REVIEW();
+    review[part][field] = bad;
+    assertRefusedWith(withReview(review), `${REVIEW_PATH}.${part}.${field}: ${reason}`);
+  }
+});
+
+test('a reply needs the email it answers, and cannot come before it', () => {
+  const { reply } = REVIEW();
+  assertRefusedWith(withReview({ reply }), `${REVIEW_PATH}.reply: a reply needs the email it answers (review.sent)`);
+  const early = REVIEW();
+  early.reply.at = '2026-12-09T10:59:59-05:00';
+  assertRefusedWith(withReview(early), `${REVIEW_PATH}.reply.at: before the email it answers (review.sent.at)`);
+  const same = REVIEW();
+  same.reply.at = '2026-12-09T16:00:00Z';
+  assert.equal(check(withReview(same)).ok, true, 'the same moment, written another way, is not before it');
+});
+
+test("the owner's clearing and waiver are confirmations, needing an entry when the file has a list", () => {
+  const owner = { path: `${REVIEW_PATH}.owner.confirmed_at`, participant_id: NEW_IN_2026, at: '2026-12-09T10:00:00-05:00' };
+  const waived = { path: `${REVIEW_PATH}.waived.confirmed_at`, participant_id: NEW_IN_2026, at: '2026-12-10T09:00:00-05:00' };
+  const inputs = structuredClone(FIXTURE);
+  withReview()(inputs);
+  assert.deepEqual(confirmationsWithoutWords(inputs), [...FIXTURE_CONFIRMED.slice(0, 6), owner, waived, ...FIXTURE_CONFIRMED.slice(6)]);
+  assertRefusedWith(
+    next => { withReview()(next); withWords(next); },
+    `${owner.path}: no entry in confirmations at this time`,
+    `${waived.path}: no entry in confirmations at this time`,
+  );
+  const covered = check(next => {
+    withReview()(next);
+    withWords(next);
+    next.confirmations.push(
+      { at: owner.at, words: 'Sample: their page looks good', about: 'Sample: is their page ready' },
+      { at: waived.at, words: 'Sample: no need to wait', about: 'Sample: wait for their answer' },
+    );
+  });
+  assert.deepEqual(covered, { ok: true, errors: [] });
+});
+
 test('confirmationsWithoutWords never throws, whatever it is given', () => {
   const odd = [undefined, null, 0, 'text', [], {}, { people: null }, { people: { x: null, y: { match: 5 } } }, { group_rosters: [] }, { confirmations: 'x' }];
   for (const value of odd) assert.ok(Array.isArray(confirmationsWithoutWords(value)));

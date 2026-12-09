@@ -25,7 +25,7 @@
 //   verify         --batch <id> --op <operation> --site <site address> --env-file <file>
 //   audit          --batch <id> --env-file <file>
 //   preview-access --batch <id> (--env-file <file with STAGED_PREVIEW_SECRET> --set-by <name> | --off) [--read-back <hex>]
-//   preview-link   --batch <id> --site <site address> --env-file <file with STAGED_PREVIEW_SECRET> [--days <1-14>]
+//   preview-link   --batch <id> --site <site address> --env-file <file with STAGED_PREVIEW_SECRET> [--person <participant id>] [--days <1-14>]
 //
 // Staging goes one person at a time (stage-prepare, run the write, stage-confirm). The go-live,
 // a withdrawal and a takedown are one write each (prepare, run the write, confirm). After each
@@ -66,7 +66,7 @@ import {
 } from './cli-support.mjs';
 import { PUBLISH_MAX_SNAPSHOT_AGE_MS } from './eligibility.mjs';
 import { readEnvFile } from './env-file.mjs';
-import { GO_LIVE_PLAN_KIND, buildGoLive, checkGoLivePlan, goLiveBrief, goLiveSql } from './go-live-plan.mjs';
+import { GO_LIVE_PLAN_KIND, buildGoLive, checkGoLivePlan, goLiveBrief, goLiveSql, stagedNow } from './go-live-plan.mjs';
 import { reencodeHeadshot, storageClient, storageOrigin } from './headshot-store.mjs';
 import { isUuid } from './inputs.mjs';
 import { appendJournal, lastEntry, newAttemptId, objectsOf, readJournal } from './journal.mjs';
@@ -616,6 +616,7 @@ function goLiveBriefCommand(argv, opts) {
   const file = writePrivateFile(batch, `go-live-brief-${captureLabel(snapshot.doc)}.md`, brief.text, opts);
   console.log(`brief written: ${file}`);
   console.log(`  ${plural(brief.goes, 'item')} would go live with a yes, ${brief.stays} would stay staged`);
+  if (brief.reviewsOpen > 0) console.log(`  ${people(brief.reviewsOpen)} still in review (decision 40): everything of theirs stays staged`);
 }
 
 function goLivePlanCommand(argv, opts) {
@@ -865,22 +866,67 @@ function previewAccessCommand(argv, opts) {
     : `the preview key is set: links signed with this ${PREVIEW_SECRET} open the staged site, and links signed with an earlier one no longer do`);
 }
 
-// The owner's private preview link (decision 37): the site's /api/preview address with an expiry
-// and a signature made with the site's STAGED_PREVIEW_SECRET, read from a local env file. Whoever
-// holds the link sees what is staged until it expires (at most 14 days) or the setting changes,
-// so it is saved to a private file in the batch folder and never printed.
+// How long a leader's link lasts unless --days says otherwise: their three days to look, with
+// room for an email read late (decision 40).
+export const LEADER_LINK_DAYS = 7;
+const PAGE_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+// The profile row someone's staged items sit under, from the batch's latest snapshot, for a link
+// that shows them their own page. Refuses when nothing of theirs is staged, since their link would
+// show only the live site, or when their items sit under more than one row.
+export function stagedLeaderOf(snapshot, participantId, now) {
+  if (!isUuid(participantId)) throw new UsageError('--person is their participant id, as the inputs file keys them');
+  requireFreshSnapshot(snapshot, now);
+  const staged = stagedNow(snapshot);
+  const rows = staged.filter((row) => row.participant_id === participantId);
+  if (rows.length === 0) {
+    throw new Error('nothing of theirs is staged in the latest snapshot, so their link would show only the live site. Stage their items and save a snapshot first.');
+  }
+  const leaderIds = [...new Set(rows.map((row) => row.leader_id))];
+  if (leaderIds.length !== 1) throw new Error('their staged items sit under more than one profile row. Look at the staging before sending them a link.');
+  // The site keeps a leader's preview to their profile row, so anyone else's items under it would show.
+  if (staged.some((row) => row.leader_id === leaderIds[0] && row.participant_id !== participantId)) {
+    throw new Error('their profile row also holds someone else\'s staged items, which their link would show. Look at the staging before sending them a link.');
+  }
+  const leader = snapshot.site.leaders.find((row) => row.id === leaderIds[0]);
+  if (!leader || typeof leader.slug !== 'string' || !PAGE_SLUG.test(leader.slug)) {
+    throw new Error('their profile row has no usable web address (slug) in the snapshot, so their link could not open their page');
+  }
+  const pageStaged = rows.some((row) => row.item_kind === 'profile' && row.leader_values?.visibility === 'public');
+  if (leader.visibility !== 'public' && !pageStaged) {
+    throw new Error('their page is not public and no public profile of theirs is staged, so their link would open on a missing page. Stage their profile first.');
+  }
+  return { id: leader.id, slug: leader.slug };
+}
+
+// A private preview link (decisions 37 and 40): the site's /api/preview address with an expiry,
+// who it is for, and a signature over both made with the site's STAGED_PREVIEW_SECRET, read from a
+// local env file. Without --person it is for the owner and the second reviewer, shows everything
+// staged, and lasts 3 days unless --days says otherwise. With --person it is for that one leader:
+// it shows the live site with their own staged items and nothing else staged, opens on their page,
+// and lasts 7 days. Whoever holds a link sees what it shows until it expires (at most 14 days) or
+// the setting changes, so it is saved to a private file in the batch folder and never printed.
 async function previewLinkCommand(argv, opts) {
-  const args = parseArgs(argv, { values: ['batch', 'site', 'env-file', 'days'] });
+  const args = parseArgs(argv, { values: ['batch', 'site', 'env-file', 'days', 'person'] });
   const batch = need(args, 'batch');
   const site = siteOrigin(need(args, 'site'));
   if (args.days !== undefined && !/^(?:[1-9]|1[0-4])$/.test(args.days)) throw new UsageError('--days is a whole number from 1 to 14');
-  const days = args.days === undefined ? 3 : Number(args.days);
-  const secret = readEnvFile(need(args, 'env-file'), [PREVIEW_SECRET])[PREVIEW_SECRET];
   const now = clockNow(opts);
-  const { exp, sig } = await signPreviewLink(secret, now.getTime() + days * DAY_MS, now.getTime());
-  const file = writePrivateFile(batch, `preview-link-${timeLabel(now)}.txt`, `${site}/api/preview?${new URLSearchParams({ exp, sig })}\n`, opts);
-  console.log(`preview link saved in ${file}; it works until ${new Date(Number(exp)).toISOString()}`);
-  console.log(`  for the owner only: whoever holds it sees what is staged. Changing ${PREVIEW_SECRET} on the site ends it.`);
+  const leader = args.person === undefined ? null : stagedLeaderOf(loadSnapshot(batch, opts).doc, args.person, now);
+  const days = args.days !== undefined ? Number(args.days) : leader ? LEADER_LINK_DAYS : 3;
+  const secret = readEnvFile(need(args, 'env-file'), [PREVIEW_SECRET])[PREVIEW_SECRET];
+  const audience = leader ? { kind: 'leader', leaderId: leader.id } : { kind: 'all' };
+  const signed = await signPreviewLink(secret, now.getTime() + days * DAY_MS, now.getTime(), audience);
+  const query = new URLSearchParams(leader ? { ...signed, to: `/leaders/${leader.slug}` } : signed);
+  const name = leader ? `preview-link-${timeLabel(now)}-${leader.slug}.txt` : `preview-link-${timeLabel(now)}.txt`;
+  const file = writePrivateFile(batch, name, `${site}/api/preview?${query}\n`, opts);
+  console.log(`preview link saved in ${file}; it works until ${new Date(Number(signed.exp)).toISOString()}`);
+  if (leader) {
+    console.log(`  for one leader: it opens on /leaders/${leader.slug} and shows their own staged items, and nothing else staged.`);
+    console.log(`  it goes in the email the owner approves (decision 40). Changing ${PREVIEW_SECRET} on the site ends it, with every other link.`);
+  } else {
+    console.log(`  for the owner and the second reviewer: whoever holds it sees everything staged. Changing ${PREVIEW_SECRET} on the site ends it.`);
+  }
   console.log('  after each deploy of the site, open it again.');
 }
 

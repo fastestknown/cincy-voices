@@ -25,7 +25,7 @@ import {
   headshotsFor,
   transcriptsFor,
 } from './public-2026-packet-world.mjs';
-import { CLEAN_JPEG, NONCE, STORAGE_ORIGIN, counter, fakeHosts, later, sampleAssets, sha256, stagedRows } from './public-2026-publish-world.mjs';
+import { CLEAN_JPEG, NONCE, STORAGE_ORIGIN, counter, fakeHosts, later, sampleAssets, sha256, stagedRows, withFinishedReviews } from './public-2026-publish-world.mjs';
 
 export const BATCH = 'pilot';
 export const RUN = 'cv-stage-2026-12-01-pilot-001';
@@ -47,7 +47,7 @@ export function setup() {
   fs.mkdirSync(path.join(dir, 'assets', 'headshots'), { recursive: true, mode: 0o700 });
   const snapshot = baseSnapshot();
   saveSnapshot(dir, snapshot);
-  fs.writeFileSync(path.join(root, 'inputs.json'), JSON.stringify(baseInputs()));
+  fs.writeFileSync(path.join(root, 'inputs.json'), JSON.stringify(withFinishedReviews(baseInputs())));
   fs.writeFileSync(path.join(dir, 'proposals.json'), JSON.stringify(baseProposals()));
   fs.writeFileSync(path.join(dir, 'assets', 'transcripts.json'), JSON.stringify(transcriptsFor(snapshot)));
   const image = `assets/headshots/${NEWCOMER}.jpg`;

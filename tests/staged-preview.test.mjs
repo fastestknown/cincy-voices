@@ -4,11 +4,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
+  EVERYONE,
   MIN_SECRET_LENGTH,
   PREVIEW_COOKIE_MAX_MS,
   PREVIEW_LINK_MAX_MS,
   previewCookieFor,
+  readPreviewCookie,
+  readPreviewLink,
   signPreviewLink,
   verifyPreviewCookie,
   verifyPreviewLink,
@@ -16,10 +21,13 @@ import {
 import {
   mergeClipRows,
   mergeQuoteRows,
+  onlyLeader,
   overlayLeaders,
+  previewFor,
   parseStagedPreview,
   sortLeadersByName,
 } from '../lib/staged-preview-merge.ts';
+import { PREVIEW_COPY } from '../lib/site-copy.ts';
 import { PUBLIC_CLIP_COLUMNS, PUBLIC_QUOTE_COLUMNS } from '../lib/clips.ts';
 import { PUBLIC_LEADER_COLUMNS } from '../lib/public-leader-columns.ts';
 
@@ -28,11 +36,15 @@ const OTHER = 'made-up-preview-setting-for-tests-0002';
 const NOW = Date.UTC(2026, 11, 5, 12);
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
+// Two made-up leader row ids.
+const LEADER = 'abcdef00-0000-4000-8000-0000000000a1';
+const OTHER_LEADER = 'abcdef00-0000-4000-8000-0000000000b2';
+const forLeader = (leaderId = LEADER) => ({ kind: 'leader', leaderId });
 
 // ── Links ─────────────────────────────────────────────
 
 test('a link made with the setting opens until it expires', async () => {
-  const { exp, sig } = await signPreviewLink(SECRET, NOW + DAY, NOW);
+  const { exp, sig } = await signPreviewLink(SECRET, NOW + DAY, NOW, EVERYONE);
   assert.equal(exp, String(NOW + DAY));
   assert.match(sig, /^[A-Za-z0-9_-]{43}$/);
   assert.equal(await verifyPreviewLink(SECRET, exp, sig, NOW), true);
@@ -42,7 +54,7 @@ test('a link made with the setting opens until it expires', async () => {
 });
 
 test('a link fails under another setting, or with its expiry or signature changed', async () => {
-  const { exp, sig } = await signPreviewLink(SECRET, NOW + DAY, NOW);
+  const { exp, sig } = await signPreviewLink(SECRET, NOW + DAY, NOW, EVERYONE);
   assert.equal(await verifyPreviewLink(OTHER, exp, sig, NOW), false);
   assert.equal(await verifyPreviewLink(SECRET, String(NOW + DAY + 1), sig, NOW), false);
   const changed = (sig[0] === 'A' ? 'B' : 'A') + sig.slice(1);
@@ -51,7 +63,7 @@ test('a link fails under another setting, or with its expiry or signature change
 });
 
 test('a signature has one spelling only', async () => {
-  const { exp, sig } = await signPreviewLink(SECRET, NOW + DAY, NOW);
+  const { exp, sig } = await signPreviewLink(SECRET, NOW + DAY, NOW, EVERYONE);
   // The last of 43 characters carries 4 bits; the 2 spare bits must be zero.
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
   const last = alphabet.indexOf(sig.at(-1));
@@ -62,19 +74,19 @@ test('a signature has one spelling only', async () => {
 });
 
 test('a link lasts at most 14 days, and none is made already expired', async () => {
-  await assert.rejects(signPreviewLink(SECRET, NOW + PREVIEW_LINK_MAX_MS + 1, NOW));
-  await assert.rejects(signPreviewLink(SECRET, NOW, NOW));
-  await assert.rejects(signPreviewLink(SECRET, NOW - 1, NOW));
-  await assert.rejects(signPreviewLink(SECRET, NOW + 0.5, NOW));
-  const longest = await signPreviewLink(SECRET, NOW + PREVIEW_LINK_MAX_MS, NOW);
+  await assert.rejects(signPreviewLink(SECRET, NOW + PREVIEW_LINK_MAX_MS + 1, NOW, EVERYONE));
+  await assert.rejects(signPreviewLink(SECRET, NOW, NOW, EVERYONE));
+  await assert.rejects(signPreviewLink(SECRET, NOW - 1, NOW, EVERYONE));
+  await assert.rejects(signPreviewLink(SECRET, NOW + 0.5, NOW, EVERYONE));
+  const longest = await signPreviewLink(SECRET, NOW + PREVIEW_LINK_MAX_MS, NOW, EVERYONE);
   assert.equal(await verifyPreviewLink(SECRET, longest.exp, longest.sig, NOW), true);
   // Made under a clock 10 days ahead, this link reads here as lasting 20 days, and is refused.
-  const ahead = await signPreviewLink(SECRET, NOW + 20 * DAY, NOW + 10 * DAY);
+  const ahead = await signPreviewLink(SECRET, NOW + 20 * DAY, NOW + 10 * DAY, EVERYONE);
   assert.equal(await verifyPreviewLink(SECRET, ahead.exp, ahead.sig, NOW), false);
 });
 
 test('a malformed link is refused without an error', async () => {
-  const { exp, sig } = await signPreviewLink(SECRET, NOW + DAY, NOW);
+  const { exp, sig } = await signPreviewLink(SECRET, NOW + DAY, NOW, EVERYONE);
   const cases = [
     [null, sig], [exp, null], [undefined, undefined], ['', sig], [exp, ''],
     [`${exp} `, sig], [`+${exp}`, sig], [exp.slice(0, 10), sig], [`${exp}0`, sig], ['1e12', sig],
@@ -87,53 +99,134 @@ test('a malformed link is refused without an error', async () => {
 
 test('a setting shorter than 32 characters signs nothing and opens nothing', async () => {
   const short = 'x'.repeat(MIN_SECRET_LENGTH - 1);
-  await assert.rejects(signPreviewLink(short, NOW + DAY, NOW));
-  await assert.rejects(previewCookieFor(short, NOW + DAY, NOW));
+  await assert.rejects(signPreviewLink(short, NOW + DAY, NOW, EVERYONE));
+  await assert.rejects(previewCookieFor(short, NOW + DAY, NOW, EVERYONE));
   const anySig = 'A'.repeat(43);
   for (const setting of [short, '', null, undefined]) {
     assert.equal(await verifyPreviewLink(setting, String(NOW + DAY), anySig, NOW), false);
-    assert.equal(await verifyPreviewCookie(setting, `${NOW + HOUR}.${anySig}`, NOW), false);
+    assert.equal(await verifyPreviewCookie(setting, `${NOW + HOUR}.all.${anySig}`, NOW), false);
   }
 });
 
 // ── The cookie a good link sets ───────────────────────
 
 test('the cookie lasts at most 12 hours, and never past its link', async () => {
-  const short = await previewCookieFor(SECRET, NOW + HOUR, NOW);
+  const short = await previewCookieFor(SECRET, NOW + HOUR, NOW, EVERYONE);
   assert.equal(short.expires.getTime(), NOW + HOUR);
-  assert.match(short.value, new RegExp(`^${NOW + HOUR}\\.[A-Za-z0-9_-]{43}$`));
-  const long = await previewCookieFor(SECRET, NOW + 5 * DAY, NOW);
+  assert.match(short.value, new RegExp(`^${NOW + HOUR}\\.all\\.[A-Za-z0-9_-]{43}$`));
+  const long = await previewCookieFor(SECRET, NOW + 5 * DAY, NOW, EVERYONE);
   assert.equal(long.expires.getTime(), NOW + PREVIEW_COOKIE_MAX_MS);
-  await assert.rejects(previewCookieFor(SECRET, NOW, NOW));
+  await assert.rejects(previewCookieFor(SECRET, NOW, NOW, EVERYONE));
 });
 
 test('a cookie opens the preview until it expires, and only under its own setting', async () => {
-  const { value } = await previewCookieFor(SECRET, NOW + DAY, NOW);
+  const { value } = await previewCookieFor(SECRET, NOW + DAY, NOW, EVERYONE);
   assert.equal(await verifyPreviewCookie(SECRET, value, NOW), true);
   assert.equal(await verifyPreviewCookie(SECRET, value, NOW + PREVIEW_COOKIE_MAX_MS - 1), true);
   assert.equal(await verifyPreviewCookie(SECRET, value, NOW + PREVIEW_COOKIE_MAX_MS), false);
   assert.equal(await verifyPreviewCookie(OTHER, value, NOW), false);
-  const [expiry, sig] = value.split('.');
-  assert.equal(await verifyPreviewCookie(SECRET, `${Number(expiry) + 1}.${sig}`, NOW), false);
-  for (const bad of ['', '.', expiry, `${expiry}.`, `.${sig}`, `${expiry}.${sig}.x`, `${expiry}.${sig.slice(1)}`, null]) {
+  const [expiry, who, sig] = value.split('.');
+  assert.equal(who, 'all');
+  assert.equal(await verifyPreviewCookie(SECRET, `${Number(expiry) + 1}.${who}.${sig}`, NOW), false);
+  for (const bad of [
+    '', '.', '..', expiry, `${expiry}.`, `${expiry}.${who}`, `${expiry}.${who}.`, `.${who}.${sig}`, `${expiry}..${sig}`,
+    `${expiry}.${sig}`, `${expiry}.${who}.${sig}.x`, `${expiry}.${who}.${sig.slice(1)}`, `${expiry}.ALL.${sig}`, null,
+  ]) {
     assert.equal(await verifyPreviewCookie(SECRET, bad, NOW), false, String(bad));
   }
 });
 
 test('a cookie from a server clock up to a minute ahead still opens; one made further ahead does not', async () => {
-  const { value } = await previewCookieFor(SECRET, NOW + DAY, NOW);
+  const { value } = await previewCookieFor(SECRET, NOW + DAY, NOW, EVERYONE);
   assert.equal(await verifyPreviewCookie(SECRET, value, NOW - 30 * 1000), true);
   assert.equal(await verifyPreviewCookie(SECRET, value, NOW - 2 * HOUR), false);
 });
 
 test('a link signature never passes as a cookie, nor a cookie signature as a link', async () => {
-  const link = await signPreviewLink(SECRET, NOW + HOUR, NOW);
-  assert.equal(await verifyPreviewCookie(SECRET, `${link.exp}.${link.sig}`, NOW), false);
-  const cookie = await previewCookieFor(SECRET, NOW + HOUR, NOW);
-  const [expiry, sig] = cookie.value.split('.');
+  const link = await signPreviewLink(SECRET, NOW + HOUR, NOW, EVERYONE);
+  assert.equal(await verifyPreviewCookie(SECRET, `${link.exp}.all.${link.sig}`, NOW), false);
+  const cookie = await previewCookieFor(SECRET, NOW + HOUR, NOW, EVERYONE);
+  const [expiry, , sig] = cookie.value.split('.');
   assert.equal(expiry, link.exp);
   assert.notEqual(sig, link.sig);
   assert.equal(await verifyPreviewLink(SECRET, expiry, sig, NOW), false);
+
+  const leaderLink = await signPreviewLink(SECRET, NOW + HOUR, NOW, forLeader());
+  assert.equal(await verifyPreviewCookie(SECRET, `${leaderLink.exp}.${LEADER}.${leaderLink.sig}`, NOW), false);
+});
+
+// ── Who a link is for (decision 40) ───────────────────
+
+test('a link for everyone staged carries no who; a link for one leader carries their row id', async () => {
+  const everyone = await signPreviewLink(SECRET, NOW + DAY, NOW, EVERYONE);
+  assert.deepEqual(Object.keys(everyone), ['exp', 'sig']);
+  assert.deepEqual(await readPreviewLink(SECRET, everyone.exp, everyone.sig, null, NOW), EVERYONE);
+  assert.deepEqual(await readPreviewLink(SECRET, everyone.exp, everyone.sig, undefined, NOW), EVERYONE);
+
+  const one = await signPreviewLink(SECRET, NOW + DAY, NOW, forLeader());
+  assert.deepEqual(Object.keys(one), ['exp', 'sig', 'who']);
+  assert.equal(one.who, LEADER);
+  assert.notEqual(one.sig, everyone.sig, 'the audience is inside the signature');
+  assert.deepEqual(await readPreviewLink(SECRET, one.exp, one.sig, one.who, NOW), forLeader());
+  assert.equal(await verifyPreviewLink(SECRET, one.exp, one.sig, NOW, one.who), true);
+});
+
+test('a leader link opens nothing with its who taken away, changed, or added to a link for everyone', async () => {
+  const one = await signPreviewLink(SECRET, NOW + DAY, NOW, forLeader());
+  assert.equal(await readPreviewLink(SECRET, one.exp, one.sig, null, NOW), null, 'without who it would show everything staged');
+  assert.equal(await readPreviewLink(SECRET, one.exp, one.sig, OTHER_LEADER, NOW), null);
+  assert.equal(await readPreviewLink(SECRET, one.exp, one.sig, LEADER.toUpperCase(), NOW), null);
+  assert.equal(await readPreviewLink(OTHER, one.exp, one.sig, one.who, NOW), null);
+  const everyone = await signPreviewLink(SECRET, NOW + DAY, NOW, EVERYONE);
+  assert.equal(await readPreviewLink(SECRET, everyone.exp, everyone.sig, LEADER, NOW), null);
+  for (const who of ['', 'all', ' ', `${LEADER} `, 'not-a-row-id', 'abcdef00-0000-4000-8000-0000000000a']) {
+    assert.equal(await readPreviewLink(SECRET, one.exp, one.sig, who, NOW), null, JSON.stringify(who));
+    assert.equal(await readPreviewLink(SECRET, everyone.exp, everyone.sig, who, NOW), null, JSON.stringify(who));
+  }
+  const expired = await readPreviewLink(SECRET, one.exp, one.sig, one.who, NOW + DAY);
+  assert.equal(expired, null);
+});
+
+test('only everyone staged, or one leader by their row id written in lower case, can be signed for', async () => {
+  for (const audience of [
+    { kind: 'leader', leaderId: LEADER.toUpperCase() }, { kind: 'leader', leaderId: 'all' }, { kind: 'leader' },
+    { kind: 'someone' }, null, 'all',
+  ]) {
+    await assert.rejects(signPreviewLink(SECRET, NOW + DAY, NOW, audience), /one leader, named by their leader row id/, JSON.stringify(audience));
+    await assert.rejects(previewCookieFor(SECRET, NOW + DAY, NOW, audience), /one leader, named by their leader row id/, JSON.stringify(audience));
+  }
+});
+
+test('a leader cookie names its leader, and opens nothing with the leader changed', async () => {
+  const { value } = await previewCookieFor(SECRET, NOW + DAY, NOW, forLeader());
+  assert.match(value, new RegExp(`^${NOW + PREVIEW_COOKIE_MAX_MS}\\.${LEADER}\\.[A-Za-z0-9_-]{43}$`));
+  assert.deepEqual(await readPreviewCookie(SECRET, value, NOW), forLeader());
+  assert.equal(await verifyPreviewCookie(SECRET, value, NOW), true);
+  const [expiry, , sig] = value.split('.');
+  assert.equal(await readPreviewCookie(SECRET, `${expiry}.${OTHER_LEADER}.${sig}`, NOW), null);
+  assert.equal(await readPreviewCookie(SECRET, `${expiry}.all.${sig}`, NOW), null, 'a leader cookie never becomes one for everyone');
+  const everyone = await previewCookieFor(SECRET, NOW + DAY, NOW, EVERYONE);
+  const [, , everyoneSig] = everyone.value.split('.');
+  assert.equal(await readPreviewCookie(SECRET, `${expiry}.${LEADER}.${everyoneSig}`, NOW), null);
+  assert.deepEqual(await readPreviewCookie(SECRET, everyone.value, NOW), EVERYONE);
+});
+
+test('links and cookies of the first form, before they named who they are for, open nothing', async () => {
+  // Made the first way: the key derived with the v1 label, signing `<purpose>|<expiry>`.
+  const encoder = new TextEncoder();
+  const v1 = async (purpose, expiry) => {
+    const root = await crypto.subtle.importKey('raw', encoder.encode(SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const derived = await crypto.subtle.sign('HMAC', root, encoder.encode(`cv-staged-preview-v1|${purpose}`));
+    const key = await crypto.subtle.importKey('raw', derived, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const bytes = new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(`${purpose}|${expiry}`)));
+    return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  };
+  const expiry = NOW + HOUR;
+  const linkSig = await v1('link', expiry);
+  assert.equal(await readPreviewLink(SECRET, String(expiry), linkSig, null, NOW), null);
+  const cookieSig = await v1('cookie', expiry);
+  assert.equal(await readPreviewCookie(SECRET, `${expiry}.${cookieSig}`, NOW), null);
+  assert.equal(await readPreviewCookie(SECRET, `${expiry}.all.${cookieSig}`, NOW), null);
 });
 
 // ── The database's answer ─────────────────────────────
@@ -291,6 +384,67 @@ test("a person's staged quotes join their live ones in the order the database re
 // ── Where the preview must never reach ────────────────
 
 const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
+
+test("a leader's own preview keeps their staged items and drops everyone else's", () => {
+  const preview = {
+    leaders: [leader({ id: LEADER }), leader({ id: OTHER_LEADER, name: 'Someone Else', slug: 'someone-else' })],
+    clips: [clip({ id: 'clip-1', leader_id: LEADER }), clip({ id: 'clip-2', leader_id: OTHER_LEADER })],
+    quotes: [quote({ id: 'quote-1', leader_id: OTHER_LEADER }), quote({ id: 'quote-2', leader_id: LEADER })],
+  };
+  const own = onlyLeader(preview, LEADER);
+  assert.deepEqual(own.leaders.map(row => row.id), [LEADER]);
+  assert.deepEqual(own.clips.map(row => row.id), ['clip-1']);
+  assert.deepEqual(own.quotes.map(row => row.id), ['quote-2']);
+  assert.deepEqual(onlyLeader(preview, '10000000-0000-4000-8000-000000000009'), NONE, 'nothing staged: the live site');
+  assert.equal(preview.leaders.length, 2, 'the preview it was given is left as it was');
+});
+
+test('what a preview shows depends on who it is for: everything staged, or one leader\'s own', () => {
+  const preview = {
+    leaders: [leader({ id: LEADER }), leader({ id: OTHER_LEADER, name: 'Someone Else', slug: 'someone-else' })],
+    clips: [clip({ id: 'clip-1', leader_id: LEADER }), clip({ id: 'clip-2', leader_id: OTHER_LEADER })],
+    quotes: [quote({ id: 'quote-1', leader_id: OTHER_LEADER }), quote({ id: 'quote-2', leader_id: LEADER })],
+  };
+  assert.equal(previewFor(preview, EVERYONE), preview, 'the owner and the second reviewer see everything staged');
+  assert.deepEqual(previewFor(preview, forLeader()), onlyLeader(preview, LEADER));
+  assert.deepEqual(previewFor(preview, forLeader(OTHER_LEADER)).clips.map(row => row.id), ['clip-2']);
+  for (const audience of [{ kind: 'someone' }, { kind: 'leader' }, { kind: 'leader', leaderId: null }]) {
+    assert.deepEqual(previewFor(preview, audience), NONE, `${JSON.stringify(audience)} shows nothing staged`);
+  }
+});
+
+// Comments taken out, so a line that only mentions the code cannot pass for it.
+const code = path => read(path).replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const sourceFiles = dir => readdirSync(join(ROOT, dir), { recursive: true, withFileTypes: true })
+  .filter(entry => entry.isFile() && /\.(ts|tsx|js|mjs)$/.test(entry.name))
+  .map(entry => relative(ROOT, join(entry.parentPath ?? entry.path, entry.name)));
+
+test('the staged items reach the site through one reader, which filters them for who the preview is for', () => {
+  const readers = ['app', 'components', 'lib'].flatMap(sourceFiles).filter(file => code(file).includes('cincy_voices_staged_preview'));
+  assert.deepEqual(readers, ['lib/staged-preview.ts'], 'only the preview reader asks the database for staged items');
+  const reader = code('lib/staged-preview.ts');
+  assert.equal(reader.match(/\.rpc\(/g).length, 1, 'one read of the staged items');
+  assert.match(reader, /const preview = parseStagedPreview\(data,/);
+  assert.match(reader, /return \{ status: 'on', audience, preview: previewFor\(preview, audience\) \};/);
+  assert.doesNotMatch(reader, /verifyPreviewCookie/, 'the cookie is read for who it is for, not only whether it is good');
+  const route = code('app/api/preview/route.ts');
+  assert.match(route, /readPreviewLink\(secret, exp, url\.searchParams\.get\('sig'\), url\.searchParams\.get\('who'\), now\)/);
+  assert.match(route, /previewCookieFor\(secret, Number\(exp\), now, audience\)/);
+});
+
+test('a link or cookie is never made without saying who it is for', async () => {
+  await assert.rejects(signPreviewLink(SECRET, NOW + DAY, NOW), /one leader, named by their leader row id/);
+  await assert.rejects(previewCookieFor(SECRET, NOW + DAY, NOW), /one leader, named by their leader row id/);
+});
+
+test("a leader's preview has its own wording at the foot of each page, kept in the copy file", () => {
+  const banner = read('components/layout/preview-banner.tsx');
+  assert.match(banner, /PREVIEW_COPY\.leader\b/);
+  assert.match(banner, /PREVIEW_COPY\.leaderError/);
+  assert.doesNotMatch(banner, /'Preview/, 'no wording written in the banner itself');
+  for (const line of Object.values(PREVIEW_COPY)) assert.doesNotMatch(line, /[\u2013\u2014]/);
+});
 
 test('the sitemap, share images and vault pages never read staged items', () => {
   assert.match(read('app/sitemap.ts'), /hasPublic2026\(\{ preview: false \}\)/);

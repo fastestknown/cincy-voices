@@ -1,9 +1,11 @@
 // What the private preview adds to a page: the staged items, laid over what is live, so the
-// owner sees the site as it will look after the next go-live (plan decisions 36 and 37).
+// owner sees the site as it will look after the next go-live (plan decisions 36 and 37), and a
+// leader sees their own page that way (decision 40).
 //
 // Pure: no database, no environment, no Next.js, and type-only imports, so the tests load it
 // directly. The database's preview function decides what is staged and who will be public; this
 // only checks the shape of its answer and merges it.
+import type { PreviewAudience } from './preview-token';
 import type { Leader, PublicClipRow, PublicQuoteRow } from './types';
 
 export type StagedPreview = {
@@ -71,6 +73,25 @@ export function parseStagedPreview(
   if (ids.size !== leaders.length || !clips.every(clip => ids.has(clip.leader_id))
     || !quotes.every(quote => ids.has(quote.leader_id))) return null;
   return { leaders, clips, quotes };
+}
+
+// What one leader's personal preview shows (decision 40): their own staged items and nothing
+// else that is staged. A leader with nothing staged sees the live site.
+export function onlyLeader(preview: StagedPreview, leaderId: string): StagedPreview {
+  return {
+    leaders: preview.leaders.filter(leader => leader.id === leaderId),
+    clips: preview.clips.filter(clip => clip.leader_id === leaderId),
+    quotes: preview.quotes.filter(quote => quote.leader_id === leaderId),
+  };
+}
+
+// What a preview shows the person it is for: every staged item for the owner and the second
+// reviewer, and only their own for a leader. The server applies it to the database's answer
+// before any page reads it. Anything but the everyone audience is treated as a leader's, so an
+// audience this does not know shows nothing staged rather than everything.
+export function previewFor(preview: StagedPreview, audience: PreviewAudience): StagedPreview {
+  if (audience.kind === 'all') return preview;
+  return onlyLeader(preview, audience.leaderId);
 }
 
 // Leader rows with the preview laid over them. A staged row replaces the live row with the same

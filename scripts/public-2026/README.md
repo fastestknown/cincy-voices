@@ -155,11 +155,15 @@ site holds hashes to that key. Deploy the site. Then:
 
     preview-link --batch <id> --site https://<site> --env-file <file holding STAGED_PREVIEW_SECRET> [--days <1-14>]
 
-The link is saved in the batch folder, never printed. It is for the owner only: whoever holds it
-sees what is staged. Opening it turns the preview on in that browser for up to 12 hours (never
-past the link's own end, 3 days unless `--days` says otherwise). Each page then shows the staged
-items over the live site, with a banner saying it is a preview and a link to leave. Open the link
-again after each deploy.
+The link is saved in the batch folder, never printed. It is for the owner and the second reviewer
+(decision 40): whoever holds it sees everything staged. Opening it turns the preview on in that
+browser for up to 12 hours (never past the link's own end, 3 days unless `--days` says otherwise).
+Each page then shows the staged items over the live site, with a banner saying it is a preview and
+a link to leave. Open the link again after each deploy.
+
+A link names who it is for, inside its signature: everyone staged, as above, or one leader (step
+3a). A leader's link shows the live site with their own staged items and nothing else staged, on
+every page, decided on the server before any page reads the staged items.
 
 To change the setting: change it on the site and in the local file, run `preview-access` again
 (set, run, read back), and deploy. Every earlier link stops at once. To end the preview for
@@ -167,12 +171,52 @@ everyone: `preview-access --batch <id> --off`, run it, then the same with `--rea
 
 What the owner wants changed is withdrawn (step 5) and staged again, then shown to them again.
 
+## 3a. Review before going live (decision 40)
+
+Someone with nothing live yet from this work goes live only once their review is finished. Each
+step is written into `people.<participant id>.review` in the inputs file as it happens:
+
+1. The owner and the second reviewer go through the person's new page on the preview with the
+   checklist: the words, quotes, bio, role and company, LinkedIn link, headshot and clips. When
+   each has cleared it, record `second` (`by`, `cleared_at`, and in `reference` where their words
+   are kept) and `owner` (`confirmed_at`, with the owner's words in `confirmations`). A change
+   either asks for is withdrawn (step 5) and staged again; both then look at the page again.
+2. Make the leader's own link:
+
+       preview-link --batch <id> --site https://<site> --env-file <file holding STAGED_PREVIEW_SECRET> --person <participant id>
+
+   It is saved as `preview-link-<time>-<their page>.txt`, opens on their page and lasts 7 days
+   unless `--days` says otherwise. It reads the latest snapshot, which must be at most 15 minutes
+   old, and refuses someone with nothing staged, items under more than one profile row, a profile
+   row holding anyone else's staged items, or a page that would not open (not public, and no
+   public profile of theirs staged).
+3. The email to them, from the owner and copying the second reviewer, carries that link and asks
+   for any feedback within 3 days. It is drafted through the voice system, shown to the owner in
+   full and sent only on their yes. Record `sent` (`at`, `gmail_message_id`).
+4. When they answer, record `reply` (`at`, `reference`, and `asks_for_changes`). A change they ask
+   for is made (withdraw, stage again), and the owner clears the page after their answer. A
+   request to take something down goes to the owner (decision 39).
+5. If the owner says the rest of someone's review is not needed, record `waived`
+   (`confirmed_at`, with their words in `confirmations`).
+
+`inputs-check` checks the file. The go-live brief lists where each review stands, and the go-live
+keeps back everyone whose review is not finished as of the owner's yes: both reviewers cleared the
+page after it was last staged, the email went out, and they answered or 3 days passed since it
+went; and if they asked for a change, the owner cleared the page (or waived) after that and by the
+yes. A change asked for after the yes always needs a new yes. The owner's waiver given after the
+last staging and by the yes stands for all the rest. Someone already live goes through the go-live
+alone for anything staged later.
+
+A single leader's link cannot be ended on its own. Changing `STAGED_PREVIEW_SECRET` (step 3) ends
+every link at once; then send new links to anyone still reviewing.
+
 ## 4. Go live (G12)
 
     go-live-brief --batch <id>
 
 It writes `go-live-brief-<time>.md`: everything that would go live, by person, with what is worth
-knowing about each, and anything that would stay staged and why. Ask the owner with it. Their yes
+knowing about each, anything that would stay staged and why, and where each review stands (step
+3a). Ask the owner with it. Their yes
 approves everything staged except what they name to hold. Save their words exactly as they gave
 them to a file outside the repository.
 
@@ -192,6 +236,8 @@ Two rules keep a profile whole:
   links the clip again.
 - Someone new to the site goes live all at once: their profile, a headshot and at least one clip
   of theirs, or nothing of theirs.
+
+Someone whose review is not finished (step 3a) stays staged whole, with what is missing printed.
 
 The quotes on a page go live each on its own. One is held by its staged item id. Holding the clip
 it comes from does not hold it; holding the person does. A quote stays staged, with the reason
