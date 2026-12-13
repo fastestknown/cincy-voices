@@ -141,7 +141,10 @@ test('the real pages never read the scale test, and every scale test page checks
   }
   assert.ok(scalePages.length >= 4);
   for (const file of scalePages) {
-    assert.match(readFileSync(file, 'utf8'), /if \(!scaleTestEnabled\(process\.env\)\) notFound\(\);/, `${file} has no guard`);
+    const source = readFileSync(file, 'utf8');
+    assert.match(source, /if \(!scaleTestEnabled\(process\.env\)\) notFound\(\);/, `${file} has no guard`);
+    // A fixed title would name the scale test on the not-found page of every deployed build.
+    assert.doesNotMatch(source, /export const metadata/, `${file} sets a title even where the scale test is off`);
   }
 });
 

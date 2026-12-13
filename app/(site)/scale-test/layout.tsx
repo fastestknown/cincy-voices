@@ -6,10 +6,11 @@ import { SCALE_TEST_PEOPLE, scaleTestEnabled } from '@/lib/scale-test';
 // Anywhere else, including every deployed build, they are not found.
 export const dynamic = 'force-dynamic';
 
-export const metadata: Metadata = {
-  title: 'Scale test',
-  robots: { index: false, follow: false },
-};
+// The title is set only where the pages exist, so the not-found page elsewhere does not name them.
+export function generateMetadata(): Metadata {
+  const robots = { index: false, follow: false };
+  return scaleTestEnabled(process.env) ? { title: 'Scale test', robots } : { robots };
+}
 
 export default function ScaleTestLayout({ children }: { children: React.ReactNode }) {
   if (!scaleTestEnabled(process.env)) notFound();
