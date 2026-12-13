@@ -8,7 +8,8 @@
 //
 // Each operation has its own folder in the batch folder, publish/<operation>/:
 //   plan.json      what it does
-//   dry-run.sql    the whole write, ending in an error that names a proof, so nothing persists
+//   dry-run*.sql   the write, ending in an error that names a proof, so nothing persists
+//                  (a staging run has one per person, dry-run-NN.sql)
 //   write*.sql     the real write and its read-back, once the dry run has proved itself
 //   journal.jsonl  every step as it happened, outside calls included
 //
@@ -27,7 +28,8 @@
 //   preview-access --batch <id> (--env-file <file with STAGED_PREVIEW_SECRET> --set-by <name> | --off) [--read-back <hex>]
 //   preview-link   --batch <id> --site <site address> --env-file <file with STAGED_PREVIEW_SECRET> [--person <participant id>] [--days <1-14>]
 //
-// Staging goes one person at a time (stage-prepare, run the write, stage-confirm). The go-live,
+// Staging goes one person at a time (run their dry run, stage-prepare, run the write,
+// stage-confirm). The go-live,
 // a withdrawal and a takedown are one write each (prepare, run the write, confirm). After each
 // confirm: redeploy the site, then verify, which asks the site as a visitor would (lib/verify.mjs).
 // audit changes nothing; it reads a fresh snapshot, the video host and the public bucket.
@@ -197,16 +199,19 @@ const changedPlan = (planFile) => new Error(`${planFile} changed after its dry r
 
 // The dry run's proof, checked once and written down with the hashes of the plan and of the dry
 // run it belongs to. The dry run on disk must be the one this plan writes. Later steps refuse a
-// plan, or a dry run as the tools now write it, that differs from the one that was proved.
-function proveDryRun(batch, log, entries, proofText, { want, planSha256, planFile, drySql, sqlFile }, opts) {
+// plan, or a dry run as the tools now write it, that differs from the one that was proved. A
+// staging run proves each person's dry run on its own (person, name), and every proof in its
+// journal must be of the plan as it is now.
+function proveDryRun(batch, log, entries, proofText, { want, planSha256, planFile, drySql, sqlFile, person = null, name = null }, opts) {
   const drySha256 = sha256Hex(drySql);
-  const proved = lastEntry(entries, 'dry_run_ok');
+  sameAsProved(entries, planSha256, planFile);
+  const proved = lastEntry(entries, 'dry_run_ok', (entry) => person === null || entry.person === person);
   if (proved) {
-    if (proved.plan_sha256 !== planSha256) throw changedPlan(planFile);
     if (proved.dry_run_sha256 !== drySha256) throw new Error(`the tools now write a different ${sqlFile} from the one that was proved. Plan again.`);
     return;
   }
-  if (proofText === undefined) throw new UsageError(`the dry run is not proved yet: run ${sqlFile} through the connector and pass its error text with --proof`);
+  const which = name === null ? 'the dry run' : `the dry run for ${name}`;
+  if (proofText === undefined) throw new UsageError(`${which} is not proved yet: run ${sqlFile} through the connector and pass its error text with --proof`);
   let onDisk = null;
   try {
     onDisk = readPrivateFile(batch, sqlFile, opts).toString('utf8');
@@ -215,16 +220,15 @@ function proveDryRun(batch, log, entries, proofText, { want, planSha256, planFil
   }
   if (onDisk !== drySql) throw new Error(`${sqlFile} is not the dry run this plan writes: it was changed or is missing. Plan again.`);
   if (readDryRunProof(proofText) !== want) {
-    throw new Error(`that is not the proof this plan's dry run raises. Run ${sqlFile} again and pass the error text it ends with.`);
+    throw new Error(`that is not the proof ${name === null ? "this plan's dry run" : `the dry run for ${name}`} raises. Run ${sqlFile} again and pass the error text it ends with.`);
   }
-  log.add({ event: 'dry_run_ok', proof: want, plan_sha256: planSha256, dry_run_sha256: drySha256 });
+  log.add({ event: 'dry_run_ok', ...(person === null ? {} : { person }), proof: want, plan_sha256: planSha256, dry_run_sha256: drySha256 });
 }
 
-// The plan must be the one whose dry run was proved, when one was.
+// The plan must be the one whose dry runs were proved, when any was. Returns the last proof.
 function sameAsProved(entries, planSha256, planFile) {
-  const proved = lastEntry(entries, 'dry_run_ok');
-  if (proved && proved.plan_sha256 !== planSha256) throw changedPlan(planFile);
-  return proved;
+  if (entries.some((entry) => entry.event === 'dry_run_ok' && entry.plan_sha256 !== planSha256)) throw changedPlan(planFile);
+  return lastEntry(entries, 'dry_run_ok');
 }
 
 function readBackArg(args) {
@@ -297,7 +301,31 @@ function readStagePlan(batch, run, opts) {
   return { plan: checkStagePlan(value), planSha256: sha256 };
 }
 
-const writeFileFor = (plan, participantId) => `${folder(plan.run_id)}/write-${String(plan.people.findIndex((person) => person.participant_id === participantId) + 1).padStart(2, '0')}.sql`;
+// A person's files in a staging run are numbered by their place in the plan: dry-run-NN.sql,
+// write-NN.sql and absence-NN.sql.
+const personFile = (plan, participantId, kind) => `${folder(plan.run_id)}/${kind}-${String(plan.people.findIndex((person) => person.participant_id === participantId) + 1).padStart(2, '0')}.sql`;
+const writeFileFor = (plan, participantId) => personFile(plan, participantId, 'write');
+const dryRunFileFor = (plan, participantId) => personFile(plan, participantId, 'dry-run');
+
+// The person stage-prepare takes next. Someone whose video IDs or headshot exist and whose write
+// is not confirmed comes first: what is still missing of theirs is made, then their write is
+// written again. Then the first in the plan who is neither staged nor undone. Null when none.
+function nextPerson(plan, entries) {
+  const settled = (participantId) => Boolean(lastEntry(entries, 'written', (entry) => entry.person === participantId)
+    || lastEntry(entries, 'absent', (entry) => entry.person === participantId));
+  const open = objectsOf(entries).filter((object) => object.person && !settled(object.person) && ['unanswered', 'created'].includes(object.state));
+  return open.length > 0 ? planPerson(plan, open[0].person) : (plan.people.find((entry) => !settled(entry.participant_id)) ?? null);
+}
+
+// What to run for that person: their dry run first, unless it is proved already.
+function nextPersonLines(batch, plan, person, entries, opts) {
+  const prepare = `stage-prepare --batch ${batch} --run ${plan.run_id} --env-file <portal env file>`;
+  if (lastEntry(entries, 'dry_run_ok', (entry) => entry.person === person.participant_id)) return [`  next: ${prepare}`];
+  return [
+    `  next: run ${resolveInBatch(batch, dryRunFileFor(plan, person.participant_id), opts)} through the connector, the dry run for ${person.name}. It must fail with an error that starts "cv-dry-run-ok".`,
+    `  then: ${prepare} --proof "<that error text>"`,
+  ];
+}
 
 function stagePlanCommand(argv, opts) {
   const args = parseArgs(argv, { values: ['batch', 'staged-by', 'sequence'] });
@@ -372,9 +400,9 @@ function stagePlanCommand(argv, opts) {
       writePrivateFile(batch, item.file, made[person.participant_id], opts);
     }
   }
-  const dry = stageDryRunSql(plan);
+  const dryRuns = plan.people.map((person) => [dryRunFileFor(plan, person.participant_id), stageDryRunSql(plan, person.participant_id).sql]);
   writeJson(batch, planRel(runId), plan, opts);
-  const dryFile = writePrivateFile(batch, `${folder(runId)}/dry-run.sql`, dry.sql, opts);
+  for (const [file, sql] of dryRuns) writePrivateFile(batch, file, sql, opts);
 
   const items = plan.people.flatMap((person) => person.items);
   const count = (kind) => items.filter((item) => item.item_kind === kind).length;
@@ -384,8 +412,7 @@ function stagePlanCommand(argv, opts) {
     for (const skipped of person.skipped) console.log(`  ${person.name}: ${skipped.what} left out (${skipped.why})`);
     for (const note of person.notes) console.log(`  ${person.name}: ${note}`);
   }
-  console.log(`  next: run ${dryFile} through the connector. It must fail with an error that starts "cv-dry-run-ok".`);
-  console.log(`  then: stage-prepare --batch ${batch} --run ${runId} --env-file <portal env file> --proof "<that error text>"`);
+  for (const line of nextPersonLines(batch, plan, plan.people[0], [], opts)) console.log(line);
 }
 
 async function stagePrepareCommand(argv, opts) {
@@ -395,22 +422,26 @@ async function stagePrepareCommand(argv, opts) {
   const now = clockNow(opts);
   refuseOld(plan.created_at, now, STAGE_PLAN_MAX_AGE_MS, 'staging run');
   const log = journal(batch, plan.run_id, opts);
-  const dry = stageDryRunSql(plan);
-  proveDryRun(batch, log, log.entries(), args.proof, {
-    want: dry.proof, planSha256, planFile: planRel(plan.run_id), drySql: dry.sql, sqlFile: `${folder(plan.run_id)}/dry-run.sql`,
-  }, opts);
-
-  const entries = log.entries();
-  const settled = (participantId) => Boolean(lastEntry(entries, 'written', (entry) => entry.person === participantId)
-    || lastEntry(entries, 'absent', (entry) => entry.person === participantId));
-  // Someone whose video IDs or headshot exist and whose write is not confirmed comes first: what
-  // is still missing of theirs is made, then their write is written again.
-  const open = objectsOf(entries).filter((object) => object.person && !settled(object.person) && ['unanswered', 'created'].includes(object.state));
-  const person = open.length > 0 ? planPerson(plan, open[0].person) : plan.people.find((entry) => !settled(entry.participant_id));
+  const before = log.entries();
+  sameAsProved(before, planSha256, planRel(plan.run_id));
+  const person = nextPerson(plan, before);
   if (!person) {
     console.log(`everyone in ${plan.run_id} is staged or undone`);
     return;
   }
+  // Their own dry run, proved before anything is made for them (decision 24).
+  const dry = stageDryRunSql(plan, person.participant_id);
+  proveDryRun(batch, log, before, args.proof, {
+    want: dry.proof,
+    planSha256,
+    planFile: planRel(plan.run_id),
+    drySql: dry.sql,
+    sqlFile: dryRunFileFor(plan, person.participant_id),
+    person: person.participant_id,
+    name: person.name,
+  }, opts);
+
+  const entries = log.entries();
   const mine = objectsOf(entries).filter((object) => object.person === person.participant_id);
   if (mine.some((object) => object.state === 'unanswered')) {
     throw new Error(`a call made for ${person.name} never answered. Run stage-undo --run ${plan.run_id} --person ${person.participant_id} first.`);
@@ -481,7 +512,8 @@ function stageConfirmCommand(argv, opts) {
   const readBack = readBackArg(args);
   const log = journal(batch, plan.run_id, opts);
   const entries = log.entries();
-  if (!sameAsProved(entries, planSha256, planRel(plan.run_id))) throw new Error(`${plan.run_id} was never prepared`);
+  sameAsProved(entries, planSha256, planRel(plan.run_id));
+  if (!lastEntry(entries, 'dry_run_ok', (entry) => entry.person === person.participant_id)) throw new Error(`${plan.run_id} was never prepared for ${person.name}`);
   if (lastEntry(entries, 'written', (entry) => entry.person === person.participant_id)) {
     console.log(`${person.name} was confirmed already`);
     return;
@@ -498,9 +530,12 @@ function stageConfirmCommand(argv, opts) {
   const left = plan.people.filter((entry) => !lastEntry(after, 'written', (e) => e.person === entry.participant_id)
     && !lastEntry(after, 'absent', (e) => e.person === entry.participant_id));
   console.log(`${person.name} is staged: ${person.items.map((item) => item.item_kind).join(', ')}`);
-  console.log(left.length > 0
-    ? `  ${people(left.length)} to go: stage-prepare --batch ${batch} --run ${plan.run_id} --env-file <portal env file>`
-    : `  everyone in ${plan.run_id} is staged; the private preview shows them`);
+  if (left.length === 0) {
+    console.log(`  everyone in ${plan.run_id} is staged; the private preview shows them`);
+    return;
+  }
+  console.log(`  ${people(left.length)} to go`);
+  for (const line of nextPersonLines(batch, plan, nextPerson(plan, after), after, opts)) console.log(line);
 }
 
 async function stageUndoCommand(argv, opts) {
@@ -516,7 +551,7 @@ async function stageUndoCommand(argv, opts) {
   }
   const { sql, expected } = stageAbsenceSql(plan, person.participant_id);
   if (args.absent === undefined) {
-    const file = writePrivateFile(batch, writeFileFor(plan, person.participant_id).replace('/write-', '/absence-'), sql, opts);
+    const file = writePrivateFile(batch, personFile(plan, person.participant_id, 'absence'), sql, opts);
     console.log(`run ${file} through the connector, then pass its read_back value with --absent`);
     return;
   }

@@ -15,7 +15,8 @@ public. Every command is run as `node scripts/public-2026/cli.mjs <command> ...`
 - **Every write is proved before it is made.** Its dry run ends in an error,
   `cv-dry-run-ok <nonce>:<count>`. That error is the proof: the whole write ran, changed the
   planned number of rows, and was rolled back. Only then is the real write produced. Its last
-  result is a `read_back` value, and the next command checks it against the plan.
+  result is a `read_back` value, and the next command checks it against the plan. Staging has a
+  dry run for each person, proved just before anything is made for them (decision 24).
 - **What the tools can and cannot check.** A proof is accepted only for the plan and the dry run
   on disk when it was given; the journal keeps both hashes, and a plan or dry run changed after
   that is refused. The tools never print a proof or a read-back before the SQL has run. They
@@ -65,7 +66,7 @@ and in a separate local env file that only `preview-access` and `preview-link` r
 | `preview-link-<time>.txt` | a preview link for the owner |
 | `preview-access-<time>.sql`, `preview-access-off-<time>.sql` | the preview's key, set or removed |
 | `publish/<operation>/plan.json` | what one operation does |
-| `publish/<operation>/dry-run.sql` | its dry run |
+| `publish/<operation>/dry-run.sql`, `dry-run-NN.sql` | its dry run (one per person for staging) |
 | `publish/<operation>/write.sql`, `write-NN.sql` | its write and read-back (one per person for staging) |
 | `publish/<operation>/absence-NN.sql` | the check that a person's staging write did not happen, for an undo |
 | `publish/<operation>/journal.jsonl` | every step and outside call as it happened |
@@ -112,22 +113,28 @@ live and before the second.
 
     stage-plan --batch <id> --staged-by "<name>"
 
-It prints who is staged, what is left out and why, and writes the plan, the dry run, and a public
-copy of each headshot: re-encoded, with nothing but the picture left in it, under a new random
-name. Run `dry-run.sql`, then pass the error it ends with:
+It prints who is staged, what is left out and why, and writes the plan, a dry run for each person
+(`dry-run-NN.sql`, numbered in the plan's order), and a public copy of each headshot: re-encoded,
+with nothing but the picture left in it, under a new random name. A whole class's writes in one
+block would be too long to pass through the connector, so each person's dry run is their own.
+Run the first person's `dry-run-NN.sql`, then pass the error it ends with:
 
     stage-prepare --batch <id> --run <run id> --env-file <portal env file> --proof "<error text>"
 
-For the first person still to stage, this checks every video at the video host (ready, the asset
+For the next person still to stage, this checks the proof against their own dry run (another
+person's proof is refused), then checks every video of theirs at the video host (ready, the asset
 the snapshot names, its private ID still there, no public ID nothing accounts for), then adds a
 public video ID to each clip, stores the headshot, and writes `write-NN.sql`. Run it, then:
 
     stage-confirm --batch <id> --run <run id> --person <participant id> --read-back <read_back>
 
-Repeat `stage-prepare` (no `--proof` needed again) and `stage-confirm` for each person. A staging
-plan is good for one hour. If `stage-prepare` stopped part way for someone (a crash, a lost
-connection) after every call it made had answered, run it again: it makes only what is still
-missing for them, then writes their `write-NN.sql`.
+It names who is next and which dry run to run for them. Repeat for each person. A staging plan is
+good for one hour; whoever is not staged by then goes into the next plan (take a new snapshot and
+run `stage-plan` again: people already staged are left out of it, with "nothing new to stage"). A
+write already made can still be confirmed after the hour. If `stage-prepare` stopped part way for
+someone (a crash, a lost connection) after every call it made had answered, run it again: their
+dry run stays proved, and it makes only what is still missing for them, then writes their
+`write-NN.sql`.
 
 **If a write fails, or a call never answered:**
 

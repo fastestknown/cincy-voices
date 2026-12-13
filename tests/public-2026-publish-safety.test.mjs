@@ -29,6 +29,7 @@ import {
   journalOf,
   planAndProve,
   prepare,
+  proofFor,
   proofText,
   readJson,
   run,
@@ -358,8 +359,9 @@ test('a run that stopped after the video IDs and before the headshot stores the 
   const { plan, proof } = await planAndProve(t, s);
   await prepare(t, s, ['--proof', proof]);
   await confirm(t, s, RETURNING, expectedFor(s, plan, RETURNING));
-  await prepare(t, s);
+  await prepare(t, s, ['--proof', proofFor(plan, NEWCOMER)]);
   // As if the command stopped right after the last video ID: no trace of the headshot.
+  // Their dry run stays proved, so the resumed command needs no proof.
   const journalFile = path.join(s.publish(RUN), 'journal.jsonl');
   const entries = fs.readFileSync(journalFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
   const shotAttempts = new Set(entries.filter((entry) => entry.event === 'intent' && entry.object === 'headshot').map((entry) => entry.attempt));
@@ -437,14 +439,14 @@ test('after the wait, a call that never answered and left nothing counts as neve
   assert.deepEqual(missing.map((entry) => [entry.object, entry.asset_id, entry.playback_id]), [['playback', 'asset2', null]]);
 });
 
-test('a proof belongs to one plan and one dry run: an edited plan or dry run is refused, and the proof is never printed', async (t) => {
+test('a proof belongs to one plan, one person and one dry run: an edited plan or dry run is refused, and the proof is never printed', async (t) => {
   const s = setup();
   const { lines, plan, proof } = await planAndProve(t, s);
-  assert.ok(lines.every((line) => !line.includes(`${NONCE}:`)), 'the proof is not printed');
-  const dryFile = path.join(s.publish(RUN), 'dry-run.sql');
+  assert.ok(lines.every((line) => !line.includes(`${NONCE}:`) && !line.includes(/cv-dry-run-ok (\S+)/.exec(proof)[1])), 'the proof is not printed');
+  const dryFile = path.join(s.publish(RUN), 'dry-run-01.sql');
   const dry = fs.readFileSync(dryFile, 'utf8');
   fs.writeFileSync(dryFile, `${dry}-- edited\n`);
-  await assert.rejects(() => prepare(t, s, ['--proof', proof]), /dry-run\.sql is not the dry run this plan writes: it was changed or is missing\. Plan again\./);
+  await assert.rejects(() => prepare(t, s, ['--proof', proof]), /dry-run-01\.sql is not the dry run this plan writes: it was changed or is missing\. Plan again\./);
   fs.rmSync(dryFile);
   await assert.rejects(() => prepare(t, s, ['--proof', proof]), /is not the dry run this plan writes/);
   fs.writeFileSync(dryFile, dry);
@@ -452,7 +454,9 @@ test('a proof belongs to one plan and one dry run: an edited plan or dry run is 
   assert.equal(s.hosts.made, 0);
 
   await prepare(t, s, ['--proof', proof]);
-  assert.deepEqual(Object.keys(journalOf(s, RUN).find((entry) => entry.event === 'dry_run_ok')).sort(), ['at', 'dry_run_sha256', 'event', 'plan_sha256', 'proof']);
+  const proved = journalOf(s, RUN).filter((entry) => entry.event === 'dry_run_ok');
+  assert.deepEqual(proved.map((entry) => Object.keys(entry).sort()), [['at', 'dry_run_sha256', 'event', 'person', 'plan_sha256', 'proof']]);
+  assert.equal(proved[0].person, RETURNING);
   const planFile = path.join(s.publish(RUN), 'plan.json');
   fs.writeFileSync(planFile, `${JSON.stringify({ ...readJson(planFile), staged_by: 'Someone Else' }, null, 2)}\n`);
   const changed = /plan\.json changed after its dry run was proved\. A plan is never edited: plan again\./;

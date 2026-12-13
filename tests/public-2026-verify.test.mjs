@@ -22,6 +22,9 @@ import { CLEAN_JPEG, SITE_ORIGIN, STORAGE_ORIGIN, applyGoLive, applyTakedown, la
 // ---------------------------------------------------------------------------------------------
 
 const html = (parts) => `<!DOCTYPE html><html><body>${parts.filter(Boolean).join('')}</body></html>`;
+// What the live site sends, with a 200, for a profile that is not there: the loading screen, then
+// the not-found page, marked noindex.
+const LIVE_NOT_FOUND_PAGE = '<!DOCTYPE html><html><head><meta name="robots" content="noindex"/></head><body><div class="h-screen"></div><template data-dgst="NEXT_NOT_FOUND"></template><h1>Leader Not Found</h1></body></html>';
 const picture = (playbackId) => `<img src="https://image.mux.com/${playbackId}/thumbnail.jpg?time=2&amp;width=640"/>`;
 
 // The pages a visitor gets for a snapshot.
@@ -180,6 +183,13 @@ test('verify after a person\'s takedown checks the reverse: pages gone or withou
   }
   assert.equal(lines.filter((line) => line.startsWith('ok') && line.endsWith('the private version still plays with a signed link')).length, 3);
   assert.ok(!lines.some((line) => line.includes('robin-returning')), 'the returning leader\'s page is not part of the newcomer\'s takedown');
+
+  // The live site answers 200 with its not-found page, not 404, for a profile that is not there
+  // (seen in the G6 drill, 2026-12-09). That counts as gone too.
+  s.hosts.site.set('/leaders/sample-0002', { status: 200, html: LIVE_NOT_FOUND_PAGE });
+  const asLive = await run(t, verifyArgs(s, op), opts);
+  assert.ok(lineFor(asLive, 'ok', 'profile on /leaders/sample-0002'), asLive.join('\n'));
+  assert.match(asLive.at(-1), /: \d+ ok, 0 failed, 0 not checked$/);
 });
 
 test('verify after a withdrawal: the video address stopped and the private copy still plays', async (t) => {
@@ -217,6 +227,15 @@ test('an answer that is not clear is never a pass', async () => {
   for (const status of [401, 408, 412, 429]) assert.equal(judgeAnswer({ what: 'video', expect: 'stopped', url: 'x' }, { status }).outcome, 'unchecked', String(status));
   assert.equal(judgeAnswer({ what: 'video', expect: 'plays', url: 'x' }, { status: 429 }).outcome, 'unchecked');
   assert.equal(judgeAnswer(page, { status: 429 }).outcome, 'unchecked');
+
+  // The live site's not-found page answers 200. It counts as not there, and only it does: a live
+  // profile also carries the not-found words in its page data, but no noindex tag or digest.
+  const profile = { what: 'profile on /leaders/x', expect: 'gone', url: `${SITE_ORIGIN}/leaders/x` };
+  assert.deepEqual(judgeAnswer(profile, { status: 200, text: LIVE_NOT_FOUND_PAGE }), { outcome: 'ok', detail: 'the site shows its not-found page' });
+  assert.equal(judgeAnswer(profile, { status: 200, text: '<html><body><h1>Max</h1><script>self.__next_f.push([1,"Leader Not Found"])</script></body></html>' }).outcome, 'fail');
+  assert.equal(judgeAnswer(profile, { status: 200, text: '<html><head><meta name="robots" content="noindex"/></head><body>A page</body></html>' }).outcome, 'fail');
+  assert.equal(judgeAnswer(page, { status: 200, text: LIVE_NOT_FOUND_PAGE }).outcome, 'ok');
+  assert.deepEqual(judgeAnswer({ ...page, expect: 'shows' }, { status: 200, text: LIVE_NOT_FOUND_PAGE }), { outcome: 'fail', detail: 'the site shows its not-found page' });
 
   const checks = [
     page,

@@ -89,10 +89,14 @@ export const proofText = (proof) => `ERROR:  cv-dry-run-ok ${proof}\nCONTEXT:  P
 // The public video IDs the journal says were made, by staged item.
 export const madeIds = (s) => Object.fromEntries(objectsOf(journalOf(s, RUN)).filter((o) => o.object === 'playback' && o.state === 'created').map((o) => [o.item_id, o.playback_id]));
 
+// What the session passes back after running one person's dry run.
+export const proofFor = (plan, person) => proofText(stageDryRunSql(plan, person).proof);
+
+// The plan, and the proof of the first person's dry run.
 export async function planAndProve(t, s) {
   const lines = await run(t, ['stage-plan', '--batch', BATCH, '--staged-by', 'Sample Stager'], s.opts);
   const plan = stagePlan(s);
-  return { lines, plan, proof: proofText(stageDryRunSql(plan).proof) };
+  return { lines, plan, proof: proofFor(plan, plan.people[0].participant_id) };
 }
 
 export const prepare = (t, s, extra = []) => run(t, ['stage-prepare', '--batch', BATCH, '--run', RUN, '--env-file', s.envFile, ...extra], s.opts);
@@ -105,7 +109,7 @@ export async function stagedBatch(t) {
   const { plan, proof } = await planAndProve(t, s);
   await prepare(t, s, ['--proof', proof]);
   await confirm(t, s, RETURNING, expectedFor(s, plan, RETURNING));
-  await prepare(t, s);
+  await prepare(t, s, ['--proof', proofFor(plan, NEWCOMER)]);
   await confirm(t, s, NEWCOMER, expectedFor(s, plan, NEWCOMER));
   const snapshot = later(s.snapshot, '2026-12-01T12:20:00Z', (next) => {
     next.public_state.staged = stagedRows(plan, { stagedAt: STAGED_AT, playbacks: madeIds(s) });

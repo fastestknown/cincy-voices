@@ -224,14 +224,23 @@ test('a staging plan refuses an old or partial snapshot, and ids that repeat', (
   assert.throws(() => stageWorld({ newId: () => 'f0000000-0000-4000-8000-000000000001' }), /new lower-case uuid each time/);
 });
 
-test('the dry run stages everyone and raises its proof; each write stages one person and reads itself back', () => {
+test('each person has a dry run that stages them alone and raises their own proof; each write stages one person and reads itself back', () => {
   const { plan } = stageWorld();
-  const dry = stageDryRunSql(plan);
-  assert.equal(dry.proof, `${NONCE}:7`);
-  assert.equal(dry.sql.match(/INSERT INTO public\.cincy_voices_staged_items/g).length, 2);
-  assert.match(dry.sql, /'dryrun[0-9a-f]{26}'/);
-  assert.match(dry.sql, /RAISE EXCEPTION 'cv-dry-run-ok %'/);
-  assert.doesNotMatch(dry.sql, /COMMIT|ROLLBACK/);
+  assert.equal(plan.people.reduce((sum, person) => sum + person.items.length, 0), 7);
+  const dries = plan.people.map((person) => stageDryRunSql(plan, person.participant_id));
+  for (const [i, dry] of dries.entries()) {
+    const person = plan.people[i];
+    assert.match(dry.proof, new RegExp(`^[0-9a-f]{32}:${person.items.length}$`));
+    assert.equal(dry.proof.startsWith(NONCE), false, 'the proof is made from the plan nonce, not the nonce itself');
+    assert.equal(dry.sql.match(/INSERT INTO public\.cincy_voices_staged_items/g).length, 1);
+    const counted = [...dry.sql.matchAll(/rows written for participant %, (\d+) planned', v_rows, E'([0-9a-f-]{36})'/g)].map((m) => [m[2], Number(m[1])]);
+    assert.deepEqual(counted, [[person.participant_id, person.items.length]], 'their write alone');
+    assert.match(dry.sql, /RAISE EXCEPTION 'cv-dry-run-ok %'/);
+    assert.doesNotMatch(dry.sql, /COMMIT|ROLLBACK/);
+  }
+  assert.notEqual(dries[0].proof.split(':')[0], dries[1].proof.split(':')[0], 'a proof raised for one person never passes for another');
+  assert.match(dries.map((dry) => dry.sql).join('\n'), /'dryrun[0-9a-f]{26}'/);
+  assert.throws(() => stageDryRunSql(plan, GUEST), /not in this staging plan/);
 
   const playbacks = playbacksOf(plan);
   const write = stageWriteSql(plan, NEWCOMER, playbacks);

@@ -2,13 +2,13 @@
 // and the SQL that does it. Nothing a visitor can see changes when it runs.
 //
 //   buildStagePlan(...)   per person: the items to stage, what is left out and why
-//   stageDryRunSql(plan)  every person's write in one block that always ends by raising its proof
+//   stageDryRunSql(...)   one person's write in a block that always ends by raising its proof
 //   stageWriteSql(...)    one person's write, once their public video IDs exist, and its read-back
 //   stageAbsenceSql(...)  what an undo checks first: nothing of theirs from this run was written
 //   buildWithdrawal(...), withdrawalSql(...)   taking staged items back before go-live
 //
-// Per person, in the order decision 24 set: the plan rechecks on a fresh snapshot, the dry run
-// tries every write, then for each person the headshot is uploaded, the public video IDs are
+// Per person, in the order decision 24 set: the plan rechecks on a fresh snapshot, then for each
+// person their dry run tries their write, the headshot is uploaded, the public video IDs are
 // added, one database write stages everything of theirs, and its read-back proves it.
 //
 // Pure: no files, network, environment or clock. IDs, the nonce and the made public headshot
@@ -551,17 +551,23 @@ ${rows.join(',\n')};
 
 const DECLARE = ['v_rows integer;', 'v_total integer := 0;'];
 
-// The dry run of the whole plan: every person's write with stand-in video IDs, in one block that
-// always ends by raising its proof, so nothing can persist. Running it makes no outside call.
-export function stageDryRunSql(plan) {
+// The nonce of one person's dry run, made from the plan's, so a proof raised for one person never
+// passes for another.
+const personNonce = (plan, participantId) => sha256Hex(`${plan.nonce}|${participantId}`).slice(0, 32);
+
+// One person's dry run: their write with stand-in video IDs, in a block that always ends by
+// raising its proof, so nothing can persist. Running it makes no outside call. Each person has
+// their own, run just before their headshot and video IDs are made (decision 24); the write of a
+// whole class in one block is too long to pass through the connector.
+export function stageDryRunSql(plan, participantId) {
   checkStagePlan(plan);
-  if (plan.people.length === 0) throw refuse('this staging plan stages nothing');
-  const total = plan.people.reduce((sum, person) => sum + person.items.length, 0);
+  const person = planPerson(plan, participantId);
+  const nonce = personNonce(plan, participantId);
   const body = [
-    ...plan.people.map((person) => personStatements(plan, person, (item) => dryRunPlayback(plan, item))),
-    dryRunRaise(plan.nonce, 'v_total'),
+    personStatements(plan, person, (item) => dryRunPlayback(plan, item)),
+    dryRunRaise(nonce, 'v_total'),
   ].join('\n');
-  return { sql: `${doBlock({ declare: DECLARE, body })}\n`, proof: dryRunProof(plan.nonce, total) };
+  return { sql: `${doBlock({ declare: DECLARE, body })}\n`, proof: dryRunProof(nonce, person.items.length) };
 }
 
 function readBackFor(plan, person) {

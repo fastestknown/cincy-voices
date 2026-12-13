@@ -25,6 +25,7 @@
 // Pure apart from runChecks, which calls only the fetch and sign functions it is given.
 import { CLIP_REASONS, HEADSHOT_REASONS, PERSON_REASONS, liveFindings } from './eligibility.mjs';
 import { PUBLIC_HEADSHOT_BUCKET } from './headshot-store.mjs';
+import { isNotFoundBody } from './site-rules.mjs';
 
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const YEAR_PAGE = '/2026';
@@ -291,18 +292,25 @@ export function judgeAnswer(check, answer) {
   if (status >= 500) return unchecked(`the server answered ${status}`);
   if (status >= 300 && status < 400) return unchecked(`it answered with a redirect (${status})`);
   if (status === 429) return unchecked('it answered 429 (too many requests)');
-  const gone = status === 404 || status === 410;
+  // The live site answers 200, not 404, for a profile that is not there: the page streams behind
+  // its loading screen, so the status goes out before the page finds no leader, and Next.js sends
+  // its not-found page marked noindex. compare-site already counted that page as missing; this
+  // check did not, so a profile takedown would have read as a failure (found in the G6 drill,
+  // 2026-12-09).
+  const notFoundPage = status === 200 && isNotFoundBody(answer.text);
+  const gone = status === 404 || status === 410 || notFoundPage;
+  const missing = notFoundPage ? 'the site shows its not-found page' : `the page is not there (${status})`;
   switch (check.expect) {
     case 'shows':
+      if (gone) return fail(missing);
       if (status === 200) return holds(answer.text ?? '', check.find) ? ok() : fail('the page does not show it');
-      if (gone) return fail(`the page is not there (${status})`);
       return unchecked(`it answered ${status}`);
     case 'lacks':
+      if (gone) return ok(notFoundPage ? missing : 'the page is not there');
       if (status === 200) return holds(answer.text ?? '', check.find) ? fail('the page still shows it') : ok();
-      if (gone) return ok('the page is not there');
       return unchecked(`it answered ${status}`);
     case 'gone':
-      if (gone) return ok();
+      if (gone) return ok(notFoundPage ? missing : null);
       if (status === 200) return fail('the page still answers');
       return unchecked(`it answered ${status}`);
     case 'plays':

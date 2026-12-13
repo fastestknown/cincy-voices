@@ -9,7 +9,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { goLiveSql } from '../scripts/public-2026/lib/go-live-plan.mjs';
 import { EMPTY_READ_BACK } from '../scripts/public-2026/lib/sql.mjs';
-import { withdrawalSql } from '../scripts/public-2026/lib/stage-plan.mjs';
+import { stageDryRunSql, withdrawalSql } from '../scripts/public-2026/lib/stage-plan.mjs';
 import { takedownSql } from '../scripts/public-2026/lib/takedown-plan.mjs';
 import { readPreviewLink, verifyPreviewLink } from '../lib/preview-token.ts';
 import { GUEST, N3, NEWCOMER, NOW, RETURNING, RG, ROW_2025, ROW_NEWCOMER } from './public-2026-packet-world.mjs';
@@ -21,6 +21,7 @@ import {
   madeIds,
   planAndProve,
   prepare,
+  proofFor,
   proofText,
   readJson,
   run,
@@ -30,21 +31,30 @@ import {
 } from './public-2026-publish-flow.mjs';
 import { CLEAN_JPEG, NONCE, applyGoLive, later } from './public-2026-publish-world.mjs';
 
-test('staging goes one person at a time: proof, video IDs and headshot, write, read-back', async (t) => {
+test('staging goes one person at a time: their dry run, video IDs and headshot, write, read-back', async (t) => {
   const s = setup();
   const { lines, plan, proof } = await planAndProve(t, s);
   assert.equal(lines[0], `staging run ${RUN} planned`);
   assert.equal(lines[1], '  2 people: 1 profile, 1 headshot, 5 clips, 0 quotes');
-  // The proof the dry run must raise is never printed, so it cannot be passed back without running it.
-  assert.ok(lines.some((line) => line.includes('It must fail with an error that starts "cv-dry-run-ok"')));
-  assert.ok(!lines.some((line) => line.includes(`${NONCE}:7`)));
+  // Each person has a dry run of their own, small enough for the connector (decision 24). Its
+  // proof is never printed, so it cannot be passed back without running it.
+  assert.deepEqual(lines.slice(-2), [
+    `  next: run ${path.join(s.publish(RUN), 'dry-run-01.sql')} through the connector, the dry run for Robin Returning. It must fail with an error that starts "cv-dry-run-ok".`,
+    `  then: stage-prepare --batch ${BATCH} --run ${RUN} --env-file <portal env file> --proof "<that error text>"`,
+  ]);
+  const proofs = plan.people.map((person) => stageDryRunSql(plan, person.participant_id).proof);
+  assert.equal(new Set(proofs).size, 2, 'each person has their own proof');
+  assert.ok(proofs.every((one) => !one.startsWith(NONCE) && lines.every((line) => !line.includes(one))));
+  assert.ok(lines.every((line) => !line.includes(NONCE)));
   const shot = plan.people[1].items.find((item) => item.item_kind === 'headshot');
   assert.deepEqual(fs.readFileSync(path.join(s.dir, shot.file)), CLEAN_JPEG);
-  assert.ok(fs.existsSync(path.join(s.publish(RUN), 'dry-run.sql')));
+  assert.deepEqual(['dry-run-01.sql', 'dry-run-02.sql', 'dry-run.sql'].map((name) => fs.existsSync(path.join(s.publish(RUN), name))), [true, true, false]);
   assert.deepEqual(s.hosts.calls, [], 'planning calls nothing outside');
 
-  await assert.rejects(() => prepare(t, s), /not proved yet/);
-  await assert.rejects(() => prepare(t, s, ['--proof', proofText(`${NONCE}:6`)]), /not the proof this plan's dry run raises/);
+  await assert.rejects(() => prepare(t, s), /the dry run for Robin Returning is not proved yet: run publish\/\S+\/dry-run-01\.sql through the connector/);
+  await assert.rejects(() => prepare(t, s, ['--proof', proofText(`${NONCE}:2`)]), /not the proof the dry run for Robin Returning raises\. Run publish\/\S+\/dry-run-01\.sql again/);
+  await assert.rejects(() => prepare(t, s, ['--proof', proofFor(plan, NEWCOMER)]), /not the proof the dry run for Robin Returning raises/, 'another person\'s proof is not theirs');
+  assert.deepEqual(s.hosts.calls, [], 'nothing is called before their dry run is proved');
   const first = await prepare(t, s, ['--proof', proof]);
   assert.equal(first[0], 'Robin Returning: 2 public video IDs made, 0 headshots stored');
   assert.deepEqual(s.hosts.calls, [
@@ -55,10 +65,21 @@ test('staging goes one person at a time: proof, video IDs and headshot, write, r
 
   await assert.rejects(() => confirm(t, s, RETURNING, 'ee'.repeat(32)), /not what the plan says/);
   const done = await confirm(t, s, RETURNING, expectedFor(s, plan, RETURNING));
-  assert.deepEqual(done, ['Robin Returning is staged: clip, clip', `  1 person to go: stage-prepare --batch ${BATCH} --run ${RUN} --env-file <portal env file>`]);
+  assert.deepEqual(done, [
+    'Robin Returning is staged: clip, clip',
+    '  1 person to go',
+    `  next: run ${path.join(s.publish(RUN), 'dry-run-02.sql')} through the connector, the dry run for Nell Newcomer. It must fail with an error that starts "cv-dry-run-ok".`,
+    `  then: stage-prepare --batch ${BATCH} --run ${RUN} --env-file <portal env file> --proof "<that error text>"`,
+  ]);
   assert.deepEqual(await confirm(t, s, RETURNING, expectedFor(s, plan, RETURNING)), ['Robin Returning was confirmed already']);
+  await assert.rejects(() => confirm(t, s, NEWCOMER, 'ee'.repeat(32)), new RegExp(`${RUN} was never prepared for Nell Newcomer`));
 
-  const second = await prepare(t, s);
+  // The next person's dry run is theirs to prove; the first person's proof does not carry over.
+  const madeBefore = s.hosts.made;
+  await assert.rejects(() => prepare(t, s), /the dry run for Nell Newcomer is not proved yet: run publish\/\S+\/dry-run-02\.sql/);
+  await assert.rejects(() => prepare(t, s, ['--proof', proof]), /not the proof the dry run for Nell Newcomer raises/);
+  assert.equal(s.hosts.made, madeBefore, 'nothing is made for them before their dry run is proved');
+  const second = await prepare(t, s, ['--proof', proofFor(plan, NEWCOMER)]);
   assert.equal(second[0], 'Nell Newcomer: 3 public video IDs made, 1 headshot stored');
   assert.deepEqual(s.hosts.files.get(shot.headshot_path), CLEAN_JPEG);
   const last = await confirm(t, s, NEWCOMER, expectedFor(s, plan, NEWCOMER));
@@ -69,7 +90,7 @@ test('staging goes one person at a time: proof, video IDs and headshot, write, r
 
 test('a call that never answered stops the run until the undo proves nothing was written and removes what was made', async (t) => {
   const s = setup();
-  const { proof } = await planAndProve(t, s);
+  const { plan, proof } = await planAndProve(t, s);
   s.hosts.trouble = (call) => (call === 'POST mux /video/v1/assets/asset2/playback-ids' ? 'lost' : null);
   await assert.rejects(() => prepare(t, s, ['--proof', proof]), /Whether a video ID was made is not known: run stage-undo/);
   s.hosts.trouble = () => null;
@@ -86,7 +107,7 @@ test('a call that never answered stops the run until the undo proves nothing was
   assert.deepEqual(s.hosts.assets.asset2.playback_ids, [{ id: 'playback2', policy: 'signed' }]);
   await assert.rejects(() => confirm(t, s, RETURNING, 'ee'.repeat(32)), /was undone in this run/);
 
-  const next = await prepare(t, s);
+  const next = await prepare(t, s, ['--proof', proofFor(plan, NEWCOMER)]);
   assert.equal(next[0], 'Nell Newcomer: 3 public video IDs made, 1 headshot stored', 'the run goes on with the next person');
 });
 
@@ -100,7 +121,7 @@ test('nothing is made when an asset has a public ID nothing accounts for, or the
   await prepare(t, s);
   await confirm(t, s, RETURNING, expectedFor(s, plan, RETURNING));
   fs.writeFileSync(path.join(s.dir, plan.people[1].items.find((item) => item.item_kind === 'headshot').file), Buffer.concat([CLEAN_JPEG, Buffer.from([0])]));
-  await assert.rejects(() => prepare(t, s), /public headshot copy for Nell Newcomer changed after the plan was made\. Nothing was made/);
+  await assert.rejects(() => prepare(t, s, ['--proof', proofFor(plan, NEWCOMER)]), /public headshot copy for Nell Newcomer changed after the plan was made\. Nothing was made/);
 });
 
 test('the brief says how many people are still in review, whose items all stay staged', async (t) => {

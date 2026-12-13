@@ -165,8 +165,8 @@ const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 const sqlOf = (op, name) => fs.readFileSync(opFile(op, name), 'utf8');
 
 // A dry run must fail with its proof; the error text is what the session passes on.
-function dryRun(op) {
-  const result = psql(sqlOf(op, 'dry-run.sql'));
+function dryRun(op, name = 'dry-run.sql') {
+  const result = psql(sqlOf(op, name));
   assert.notEqual(result.status, 0, `${op}: a dry run must end in its proof`);
   assert.match(result.stderr, /cv-dry-run-ok [0-9a-f]{32}:\d+/, result.stderr);
   return result.stderr;
@@ -239,9 +239,9 @@ try {
   assert.ok(runId, planned.join('\n'));
   assert.equal(planned[1], '  2 people: 1 profile, 1 headshot, 5 clips, 3 quotes');
   const stagePlan = readJson(opFile(runId, 'plan.json'));
-  const proof = dryRun(runId);
+  const proof = dryRun(runId, 'dry-run-01.sql');
   assert.equal(value('SELECT count(*) FROM public.cincy_voices_staged_items'), '0');
-  ok('the staging dry run ends in the proof the plan expects and leaves nothing behind');
+  ok('the first person\'s staging dry run ends in the proof the plan expects and leaves nothing behind');
 
   const first = await run(['stage-prepare', '--batch', BATCH, '--run', runId, '--env-file', envFile, '--proof', proof]);
   assert.equal(first[0], 'Robin Returning: 2 public video IDs made, 0 headshots stored');
@@ -255,11 +255,13 @@ try {
   assert.notEqual(psql(sqlOf(runId, 'write-01.sql')).status, 0, 'the same write a second time is refused');
   assert.deepEqual(await run(['stage-confirm', '--batch', BATCH, '--run', runId, '--person', RETURNING, '--read-back', readBack]), [
     'Robin Returning is staged: clip, clip, quote',
-    `  1 person to go: stage-prepare --batch ${BATCH} --run ${runId} --env-file <portal env file>`,
+    '  1 person to go',
+    `  next: run ${opFile(runId, 'dry-run-02.sql')} through the connector, the dry run for Nell Newcomer. It must fail with an error that starts "cv-dry-run-ok".`,
+    `  then: stage-prepare --batch ${BATCH} --run ${runId} --env-file <portal env file> --proof "<that error text>"`,
   ]);
   ok('the write\'s read-back is the one the plan expects; the undo check tells a written person from one not written');
 
-  const second = await run(['stage-prepare', '--batch', BATCH, '--run', runId, '--env-file', envFile]);
+  const second = await run(['stage-prepare', '--batch', BATCH, '--run', runId, '--env-file', envFile, '--proof', dryRun(runId, 'dry-run-02.sql')]);
   assert.equal(second[0], 'Nell Newcomer: 3 public video IDs made, 1 headshot stored');
   const last = await run(['stage-confirm', '--batch', BATCH, '--run', runId, '--person', NEWCOMER, '--read-back', writeFile(runId, 'write-02.sql')]);
   assert.equal(last[1], `  everyone in ${runId} is staged; the private preview shows them`);

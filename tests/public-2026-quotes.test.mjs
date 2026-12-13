@@ -221,7 +221,7 @@ test('each quote is staged as its own item, with its words, place, source versio
 
   // The SQL writes each quote's own columns, and refuses words of theirs that are live or staged
   // already, compared the way the tools compare them.
-  assert.equal(stageDryRunSql(plan).proof, `${NONCE}:10`);
+  assert.equal(plan.people.reduce((sum, person) => sum + Number(stageDryRunSql(plan, person.participant_id).proof.split(':')[1]), 0), 10);
   const playbacks = playbacksOf(plan);
   const write = stageWriteSql(plan, NEWCOMER, playbacks);
   const words = `ARRAY[${quoteWordsSql(`E'${CASH}'`)}, ${quoteWordsSql(`E'${PROCESS}'`)}]::text[]`;
