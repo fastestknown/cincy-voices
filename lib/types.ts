@@ -102,7 +102,8 @@ export interface ThreadItem {
 
 // Joined types for page queries
 export interface LeaderWithTopics extends Leader {
-  topic_tags: { slug: string; name: string; color: string }[];
+  // Each topic they have clips or quotes on, with how many.
+  topic_tags: { slug: string; name: string; color: string; count: number }[];
   // Years to show on a card. Empty until the site has a public leader from a later year.
   year_mark: number[];
 }

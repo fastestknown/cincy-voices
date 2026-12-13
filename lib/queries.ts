@@ -16,6 +16,7 @@ import {
   yearMark,
 } from './clips';
 import type { Clip } from './clips';
+import { dayKey, rotateQuotes } from './directory';
 import { getStagedPreview } from './staged-preview';
 import { mergeClipRows, mergeQuoteRows, overlayLeaders, sortLeadersByName } from './staged-preview-merge';
 import type { StagedPreview } from './staged-preview-merge';
@@ -154,15 +155,19 @@ export async function getLeadersWithTopics(): Promise<LeaderWithTopics[]> {
 
   return leaders.map(leader => {
     const leaderClips = publicClips.filter(clip => clip.leader_id === leader.id);
-    // Topics from 2025 thread items, then any topic a 2026 clip is filed under
-    const leaderTopicIds = new Set([
-      ...(threadItems?.filter(ti => ti.leader_id === leader.id).map(ti => ti.topic_id) ?? []),
-      ...leaderClips.map(clip => clip.topic_id).filter(Boolean),
-    ]);
-    const topic_tags = Array.from(leaderTopicIds)
-      .map(id => topicMap.get(id))
-      .filter(Boolean)
-      .map(t => ({ slug: t!.slug, name: t!.name, color: t!.color }));
+    // Topics from 2025 thread items, then any topic a 2026 clip is filed under, each with how
+    // many of their items are on it
+    const counts = new Map<string, number>();
+    for (const topicId of [
+      ...(threadItems?.filter(ti => ti.leader_id === leader.id).map(ti => ti.topic_id as string) ?? []),
+      ...leaderClips.map(clip => clip.topic_id).filter((id): id is string => Boolean(id)),
+    ]) {
+      counts.set(topicId, (counts.get(topicId) ?? 0) + 1);
+    }
+    const topic_tags = Array.from(counts.keys())
+      .map(id => ({ topic: topicMap.get(id), count: counts.get(id)! }))
+      .filter(({ topic }) => Boolean(topic))
+      .map(({ topic, count }) => ({ slug: topic!.slug, name: topic!.name, color: topic!.color, count }));
 
     const years = leaderYears(leader.cohort, leaderClips.map(clip => clip.event_year));
     return { ...leader, topic_tags, year_mark: yearMark(years, siteHas2026) };
@@ -567,41 +572,70 @@ export async function getGlobalStats(): Promise<{ leaders: number; clips: number
 
 // ── Featured quotes (for homepage ticker) ─────────────
 
+// How many quotes the ticker runs through.
+const TICKER_QUOTES = 20;
+
+// Quotes for the homepage ticker, from everyone on the site: from each person at most as many
+// as a profile shows (the 2026 ones first, then the 2025 ones in the order they were entered),
+// with the same rules (a withheld clip's quotes stay hidden), of a length that reads well in the
+// ticker. One person at a time, a different mix each day, so the people whose quotes were
+// entered first are not always the ones shown.
 export async function getFeaturedQuotes(): Promise<{ quote_text: string; leader_name: string; leader_slug: string }[]> {
-  const { data } = await supabase
-    .from('cincy_voices_quotes')
-    .select('quote_text, leader_id, segment_id')
-    .order('created_at')
-    .limit(20);
+  const preview = await getStagedPreview();
+  const [{ data: older }, { data: newerLive, error: newerError }] = await Promise.all([
+    supabase
+      .from('cincy_voices_quotes')
+      .select('id, quote_text, leader_id, segment_id, created_at')
+      .order('created_at'),
+    supabase
+      .from('cincy_voices_public_quotes')
+      .select(PUBLIC_QUOTE_COLUMNS)
+      .order('display_order')
+      .order('published_at'),
+  ]);
 
-  if (!data?.length) return [];
+  // Each person's 2025 quotes as their profile reads them: the first rows, up to the limit
+  const olderByLeader = new Map<string, Quote[]>();
+  for (const quote of (older ?? []) as Quote[]) {
+    const list = olderByLeader.get(quote.leader_id) ?? [];
+    if (list.length < PROFILE_QUOTE_LIMIT) list.push(quote);
+    olderByLeader.set(quote.leader_id, list);
+  }
+  const firstOlder = Array.from(olderByLeader.values()).flat();
+  const showable = await getShowableSegmentIds(firstOlder.map(q => q.segment_id));
 
-  const shown = visibleQuotes(data, await getShowableSegmentIds(data.map(q => q.segment_id)));
-  if (!shown.length) return [];
+  if (newerError) console.error('Could not read 2026 public quotes:', newerError.message);
+  const live = (newerLive ?? []) as PublicQuoteRow[];
+  const leaderIds = Array.from(new Set([
+    ...Array.from(olderByLeader.keys()),
+    ...live.map(q => q.leader_id),
+    ...(preview?.quotes ?? []).map(q => q.leader_id),
+  ]));
+  if (!leaderIds.length) return [];
 
-  const leaderIds = Array.from(new Set(shown.map(q => q.leader_id)));
   const { data: leaders } = await supabase
     .from('cincy_voices_leaders')
     .select('id, name, slug')
     .in('id', leaderIds);
 
   // In the preview, a staged name or address replaces the live one.
-  const staged = (await getStagedPreview())?.leaders ?? [];
+  const staged = preview?.leaders ?? [];
   const leaderMap = new Map<string, { name: string; slug: string }>([
     ...(leaders ?? []).map(l => [l.id, l] as [string, { name: string; slug: string }]),
     ...staged.filter(l => leaderIds.includes(l.id)).map(l => [l.id, l] as [string, { name: string; slug: string }]),
   ]);
 
-  return shown
-    .filter(q => q.quote_text.length >= 40 && q.quote_text.length <= 160)
-    .map(q => {
-      const leader = leaderMap.get(q.leader_id);
-      return {
-        quote_text: q.quote_text,
-        leader_name: leader?.name ?? 'Unknown',
-        leader_slug: leader?.slug ?? '',
-      };
-    });
+  // Only people on the site, and only what their profile shows
+  const candidates = leaderIds.filter(id => leaderMap.has(id)).flatMap(leaderId => {
+    const newer = mergeQuoteRows(live.filter(q => q.leader_id === leaderId), preview, leaderId);
+    const olderShown = visibleQuotes(olderByLeader.get(leaderId) ?? [], showable);
+    return profileQuotes(newer, olderShown).map(q => ({ id: q.id, leaderId, text: q.quote_text }));
+  }).filter(q => q.text.length >= 40 && q.text.length <= 160);
+
+  return rotateQuotes(candidates, dayKey(new Date()), TICKER_QUOTES).map(q => {
+    const leader = leaderMap.get(q.leaderId)!;
+    return { quote_text: q.text, leader_name: leader.name, leader_slug: leader.slug };
+  });
 }
 
 // ── All slugs (for static params) ─────────────────────

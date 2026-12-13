@@ -302,7 +302,7 @@ export function ClipSequence({ clips, leaderName, heroSegmentId }: ClipSequenceP
     );
   }
 
-  // Both years: each under its own heading, newest first. The featured clip leads its year.
+  // Both years: each under a small "Recorded ..." label, newest first. The featured clip leads its year.
   return (
     <>
       {groups.map((group, i) => {
@@ -311,11 +311,12 @@ export function ClipSequence({ clips, leaderName, heroSegmentId }: ClipSequenceP
         return (
           <div key={group.year} className={i > 0 ? 'mt-12 sm:mt-16' : undefined}>
             <ScrollReveal>
+              {/* The year is a detail of when the clips were recorded, not a heading over the person */}
               <h3
                 data-year-heading={group.year}
-                className="font-display text-2xl sm:text-3xl font-bold text-cv-charcoal mb-8"
+                className="font-mono-label text-cv-muted text-xs tracking-widest uppercase mb-6"
               >
-                {group.year}
+                {PROFILE_COPY.clipYearHeading(group.year)}
               </h3>
             </ScrollReveal>
             {leads && (

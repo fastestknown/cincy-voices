@@ -1,5 +1,9 @@
-// Wording the site owner approves line by line: the year pages, the homepage strip, the
-// class-size lines, and the new labels on profiles and topic pages.
+// Wording the site owner approves line by line: the gathering pages, the homepage, the
+// directory, the class-size lines, and the labels on profiles and topic pages.
+//
+// Since the site owner's direction of 2026-12-13 the site is about the leaders, not the yearly classes:
+// a year is a detail of when something was recorded, never a heading over people. Lines marked
+// "draft, 2026-12-13" are new with that rework and wait for the owner's read.
 //
 // Each entry matches one row of the project's copy sheet. Until the owner approves that sheet
 // these lines are drafts, and nothing that uses them is deployed.
@@ -14,8 +18,23 @@ export type EventYear = (typeof EVENT_YEARS)[number];
 
 export const VENUE = 'Cincinnati Podcast Studio';
 
-// ── Year pages ────────────────────────────────────────
+// ── The gatherings ────────────────────────────────────
 
+/** The day of each gathering, for the archive pages and as a detail on clips (draft, 2026-12-13). */
+export const GATHERINGS: Record<EventYear, { date: string; month: string }> = {
+  2025: { date: 'September 18, 2025', month: 'September 2025' },
+  2026: { date: 'September 30, 2026', month: 'September 2026' },
+};
+
+/** "Recorded September 2026", or the bare year for a year with no gathering listed. */
+export function recordedIn(year: number): string {
+  const gathering = (GATHERINGS as Record<number, { month: string } | undefined>)[year];
+  return `Recorded ${gathering ? gathering.month : year}`;
+}
+
+// ── Gathering pages (/2025, /2026) ────────────────────
+
+// Each page is the archive of one day: what happened and who recorded. Not a class.
 export interface YearPageCopy {
   /** Browser tab and search result title. The layout adds the site name. */
   metaTitle: string;
@@ -31,30 +50,30 @@ export interface YearPageCopy {
 
 export const YEAR_PAGE_COPY: Record<EventYear, YearPageCopy> = {
   2025: {
-    metaTitle: 'The Class of 2025',
+    metaTitle: 'The Gathering of September 18, 2025',
     metaDescription:
       'On September 18, 2025, seventeen fractional leaders gathered at Cincinnati Podcast Studio and talked on camera. Watch the clips.',
-    eyebrow: 'THE CLASS OF 2025',
-    heading: 'One day in September 2025.',
+    eyebrow: 'THE GATHERINGS',
+    heading: 'September 18, 2025',
     intro:
       'On September 18, 2025, seventeen fractional leaders gathered at Cincinnati Podcast Studio and talked on camera. No scripts, no teleprompters, no pitches.',
-    leadersHeading: 'Meet the 2025 Voices',
+    leadersHeading: 'Who Recorded That Day',
   },
   2026: {
-    metaTitle: 'The Class of 2026',
+    metaTitle: 'The Gathering of September 30, 2026',
     metaDescription:
-      'On September 30, 2026, fractional leaders recorded solo clips and group conversations at Cincinnati Podcast Studio. Meet the class of 2026.',
-    eyebrow: 'THE CLASS OF 2026',
-    heading: 'One day in September 2026.',
+      'On September 30, 2026, fractional leaders recorded solo clips and group conversations at Cincinnati Podcast Studio. Watch the clips.',
+    eyebrow: 'THE GATHERINGS',
+    heading: 'September 30, 2026',
     intro:
       'On September 30, 2026, fractional leaders recorded solo clips and group conversations at Cincinnati Podcast Studio. People appear here a few at a time, after they have seen their own clips.',
-    leadersHeading: 'Meet the 2026 Voices',
+    leadersHeading: 'Who Recorded That Day',
   },
 };
 
 export const YEAR_PAGE_SHARED_COPY = {
-  /** Link from one year page to the other. */
-  otherYearLink: (year: number) => `Meet the class of ${year}`,
+  /** Link from one gathering page to the other. */
+  otherYearLink: (year: EventYear) => `See the ${GATHERINGS[year].date} gathering`,
   /** Closing invitation. The heading is fixed wording from the approved spec. */
   futureHeading: 'Interested in a future round?',
   futureBody: "If you lead a fractional practice and might want to take part, we'd like to get to know you.",
@@ -65,16 +84,44 @@ export const YEAR_PAGE_SHARED_COPY = {
 // ── Homepage ──────────────────────────────────────────
 
 export const HOME_COPY = {
-  /** Slim strip, shown only once a 2026 leader is public. The link goes to /2026. */
-  yearStrip: {
-    text: 'Conversations from September 30, 2026 have started to arrive.',
-    link: 'Meet the class of 2026',
-  },
   /** Last sentence of the paragraph under the origin heading. */
   classSize: {
     first: 'We spent one day with 17 of them and hit record.',
-    multi: 'We spent one day with 17 of them in 2025, another with the 2026 class, and hit record both times.',
+    /** Draft, 2026-12-13. */
+    multi: 'Each year we spend a day with some of them and hit record.',
   },
+  /** The few leaders the homepage shows, a different few each day (draft, 2026-12-13). */
+  leaders: {
+    eyebrow: 'THE LEADERS',
+    heading: 'Meet a Few of Them',
+    note: 'A different few each day.',
+    searchLabel: 'Search the leaders',
+    searchPlaceholder: 'Name, role or company',
+    searchButton: 'Search',
+    /** Shown only when what people help with is on record. */
+    needHeading: 'What do you need help with?',
+    seeAll: (count: number) => `See all ${count} leaders`,
+  },
+};
+
+// ── Directory (/leaders) ──────────────────────────────
+
+/** Draft, 2026-12-13. */
+export const DIRECTORY_COPY = {
+  searchLabel: 'Search the leaders',
+  searchPlaceholder: 'Name, role or company',
+  topicLabel: 'What they talk about',
+  allTopics: 'All topics',
+  /** Shown only when what people help with is on record. */
+  focusLabel: 'What they help with',
+  allFocus: 'Anything',
+  orderLabel: 'Order',
+  orderDaily: "Today's mix",
+  orderAZ: 'A to Z',
+  orderNote: 'The mix changes every day, so no one is always first.',
+  count: (shown: number, total: number) => (shown === total ? `${total} leaders` : `${shown} of ${total} leaders`),
+  empty: 'No one matches that yet. Try another word, or clear the filters.',
+  clear: 'Clear filters',
 };
 
 // ── About page ────────────────────────────────────────
@@ -120,21 +167,44 @@ export const PROFILE_COPY = {
   },
   /** Label of the fold-out under each 2026 clip that holds its words as text. */
   transcriptLabel: 'Transcript',
-  /** The row of other 2026 leaders on the profile of someone new in 2026. */
-  classRow: {
-    eyebrow: 'THE CLASS OF 2026',
-    heading: 'Also There That Day',
+  /** Heading over each gathering's clips, for someone with clips from more than one (draft, 2026-12-13). */
+  clipYearHeading: recordedIn,
+  /** People who recorded the same 2025 episode. The wording the site has today. */
+  recordedTogether: {
+    eyebrow: 'CONNECTIONS',
+    heading: 'Also in the Conversation',
+    line: (source: string) => `Appeared together in ${source}`,
+  },
+  /**
+   * People whose clips are on the same topics (draft, 2026-12-13). It says no more than that:
+   * nothing here may suggest they know or vouch for each other.
+   */
+  sameTopics: {
+    eyebrow: 'KEEP EXPLORING',
+    heading: 'Talks About the Same Things',
+    line: (topics: string[]) =>
+      `Also talks about ${topics.length > 1 ? `${topics.slice(0, -1).join(', ')} and ${topics[topics.length - 1]}` : topics[0] ?? ''}`,
   },
 };
 
 // ── Topic page ────────────────────────────────────────
 
 export const TOPIC_COPY = {
-  /** The group of 2026 clips shown after the 2025 conversation. */
+  /** The group of 2026 clips shown after the 2025 conversation. Each clip carries its own year. */
   yearGroup: {
-    eyebrow: 'THE CLASS OF 2026',
+    /** Draft, 2026-12-13. */
+    eyebrow: 'MORE VOICES',
     heading: 'The Conversation Continues',
   },
+  /** Under the few voices a topic page shows, when there are more (draft, 2026-12-13). */
+  voicesAll: (count: number) => `See all ${count} in the directory`,
+};
+
+// ── Footer ────────────────────────────────────────────
+
+/** Draft, 2026-12-13. The links read as each gathering's date. */
+export const FOOTER_COPY = {
+  gatheringsLead: 'The gatherings:',
 };
 
 // ── Private preview ───────────────────────────────────

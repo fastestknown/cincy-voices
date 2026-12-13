@@ -1,6 +1,10 @@
+import { Suspense } from 'react';
 import type { Metadata } from 'next';
-import { getLeadersWithTopics } from '@/lib/queries';
-import { LeaderGrid } from '@/components/homepage/leader-grid';
+import { getAllTopics } from '@/lib/queries';
+import { dailyOrder, dayKey } from '@/lib/directory';
+import { getDirectoryLeaders } from '@/lib/directory-data';
+import { Directory } from '@/components/directory/directory';
+import { LeaderRows } from '@/components/directory/leader-row';
 import { ScrollReveal } from '@/components/shared/scroll-reveal';
 
 export const revalidate = 3600;
@@ -11,7 +15,10 @@ export const metadata: Metadata = {
 };
 
 export default async function LeadersPage() {
-  const leaders = await getLeadersWithTopics();
+  const [people, topics] = await Promise.all([getDirectoryLeaders(), getAllTopics()]);
+  // Today's order: different every day, so no one is always first
+  const leaders = dailyOrder(people, person => person.id, `directory|${dayKey(new Date())}`);
+  const topicOptions = topics.map(topic => ({ slug: topic.slug, name: topic.name, color: topic.color }));
 
   return (
     <div className="bg-cv-cream min-h-screen">
@@ -28,7 +35,14 @@ export default async function LeadersPage() {
           </ScrollReveal>
         </div>
       </section>
-      <LeaderGrid leaders={leaders} />
+      <section className="px-4 sm:px-6 pb-16 sm:pb-24">
+        <div className="max-w-bleed mx-auto">
+          {/* Without JavaScript, or before it loads, everyone is listed in today's order */}
+          <Suspense fallback={<LeaderRows leaders={leaders} />}>
+            <Directory leaders={leaders} topics={topicOptions} focusOptions={[]} />
+          </Suspense>
+        </div>
+      </section>
     </div>
   );
 }

@@ -1,7 +1,9 @@
 import Link from 'next/link';
-import { LeaderGrid } from '@/components/homepage/leader-grid';
+import { LeaderRows } from '@/components/directory/leader-row';
 import { ScrollReveal } from '@/components/shared/scroll-reveal';
 import { getYearLeaders, hasPublic2026 } from '@/lib/queries';
+import { dailyOrder, dayKey } from '@/lib/directory';
+import { directoryLeaderOf } from '@/lib/directory-data';
 import { YEAR_PAGE_COPY, YEAR_PAGE_SHARED_COPY } from '@/lib/site-copy';
 import type { EventYear } from '@/lib/site-copy';
 
@@ -9,13 +11,15 @@ interface YearPageProps {
   year: EventYear;
 }
 
-// One page per event year, shared by /2025 and /2026: the intro, that year's public leaders,
-// a link to the other year when that page exists, and the invitation to a future round.
+// The archive of one gathering, shared by /2025 and /2026: what happened that day, who recorded
+// (as compact rows, in the day's order), a link to the other gathering when its page exists,
+// and the invitation to a future round. A year is never a heading over people elsewhere.
 export async function YearPage({ year }: YearPageProps) {
   const copy = YEAR_PAGE_COPY[year];
   const otherYear: EventYear = year === 2025 ? 2026 : 2025;
 
-  const [leaders, has2026] = await Promise.all([getYearLeaders(year), hasPublic2026()]);
+  const [yearLeaders, has2026] = await Promise.all([getYearLeaders(year), hasPublic2026()]);
+  const leaders = dailyOrder(yearLeaders.map(directoryLeaderOf), person => person.id, `gathering-${year}|${dayKey(new Date())}`);
   // /2025 always exists. /2026 exists only once a 2026 leader is public.
   const otherYearExists = otherYear === 2025 || has2026;
 
@@ -43,7 +47,14 @@ export async function YearPage({ year }: YearPageProps) {
         </div>
       </section>
 
-      <LeaderGrid leaders={leaders} heading={copy.leadersHeading} />
+      <section className="max-w-bleed mx-auto px-4 sm:px-6 py-10 sm:py-16">
+        <ScrollReveal>
+          <h2 className="font-display text-fluid-h2 font-bold text-cv-charcoal mb-6 sm:mb-10 max-w-content mx-auto">
+            {copy.leadersHeading}
+          </h2>
+        </ScrollReveal>
+        <LeaderRows leaders={leaders} />
+      </section>
 
       {/* Closing invitation */}
       <section className="max-w-content mx-auto px-4 sm:px-6 pb-16 sm:pb-24">

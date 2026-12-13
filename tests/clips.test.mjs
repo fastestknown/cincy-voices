@@ -236,7 +236,8 @@ test('the public quote column list names its columns and leaves out the ledger l
 
 test('every read of the public quotes table uses the named column list, or only counts rows', () => {
   const reads = [...queries.matchAll(/\.from\('cincy_voices_public_quotes'\)\s*\.select\(([^)]*)\)/g)].map(m => m[1]);
-  assert.equal(reads.length, 2);
+  // A profile's quotes, the count of 2026 quotes, and the homepage ticker
+  assert.equal(reads.length, 3);
   for (const projection of reads) {
     assert.ok(
       projection === 'PUBLIC_QUOTE_COLUMNS' || projection === "'id', { count: 'exact', head: true }",

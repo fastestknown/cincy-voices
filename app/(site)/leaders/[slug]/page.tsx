@@ -9,10 +9,9 @@ import {
   getLeaderTopicCounts,
   getLeaderStats,
   getAllLeaderSlugs,
-  getYearLeaders,
-  hasPublic2026,
 } from '@/lib/queries';
-import { leaderYears, yearMark } from '@/lib/clips';
+import { dayKey, sameTopics } from '@/lib/directory';
+import { directoryLeaderOf, getDirectoryLeaders } from '@/lib/directory-data';
 import { getEditorialArticleForLeader } from '@/lib/editorial';
 import { SITE } from '@/lib/constants';
 import { PROFILE_COPY } from '@/lib/site-copy';
@@ -20,15 +19,15 @@ import { ProfileHero } from '@/components/leader/profile-hero';
 import { ClipSequence } from '@/components/leader/clip-sequence';
 import { QuoteMosaic } from '@/components/leader/quote-mosaic';
 import { TopicMap } from '@/components/leader/topic-map';
-import { RelatedLeaders } from '@/components/leader/related-leaders';
+import { ConnectionSection, type Connection } from '@/components/leader/connection-list';
 import { ScrollReveal } from '@/components/shared/scroll-reveal';
 import { RecommendationProvider, RecommendationButton } from '@/components/shared/recommendation-form';
 import { RECOMMENDATION_LEADERS } from '@/lib/recommendations';
 
 export const revalidate = 3600;
 
-// The class shown in the row of other leaders, for someone with no 2025 related leaders.
-const CLASS_ROW_YEAR = 2026;
+// How many people "Talks About the Same Things" shows.
+const SAME_TOPICS_LIMIT = 6;
 
 export async function generateStaticParams() {
   const slugs = await getAllLeaderSlugs();
@@ -56,26 +55,30 @@ export default async function LeaderProfilePage({ params }: { params: Promise<{ 
   const leader = await getLeaderBySlug(slug);
   if (!leader) notFound();
 
-  const [clips, quotes, relatedLeaders, topicCounts, stats, siteHas2026] = await Promise.all([
+  const [clips, quotes, relatedLeaders, topicCounts, stats, everyone] = await Promise.all([
     getLeaderClips(leader.id),
     getLeaderQuotes(leader.id),
     getRelatedLeaders(leader.id),
     getLeaderTopicCounts(leader.id),
     getLeaderStats(leader.id),
-    hasPublic2026(),
+    getDirectoryLeaders(),
   ]);
   const editorialArticle = getEditorialArticleForLeader(leader.slug);
 
-  // The years this leader took part, from data. Shown only once the site has a 2026 leader.
-  const publicClipYears = clips.filter(clip => clip.origin === 'public_clip').map(clip => clip.eventYear);
-  const heroYearMark = yearMark(leaderYears(leader.cohort, publicClipYears), siteHas2026);
-
-  // Someone with no related leaders from a 2025 conversation, but with 2026 clips, gets a row
-  // of the other public 2026 leaders in its place.
-  const classmates =
-    relatedLeaders.length === 0 && clips.some(clip => clip.eventYear === CLASS_ROW_YEAR)
-      ? (await getYearLeaders(CLASS_ROW_YEAR)).filter(other => other.id !== leader.id)
-      : [];
+  // The people around them, from what is on record only: who recorded the same 2025 episode,
+  // then whose clips are on the same topics. Nothing says or implies that anyone vouches for,
+  // or has worked with, anyone else.
+  const byId = new Map(everyone.map(person => [person.id, person]));
+  const recordedTogether: Connection[] = relatedLeaders.flatMap(({ leader: other, shared_source }) => {
+    const person = byId.get(other.id);
+    return person ? [{ leader: person, line: PROFILE_COPY.recordedTogether.line(shared_source) }] : [];
+  });
+  const me = byId.get(leader.id) ?? directoryLeaderOf({ ...leader, topic_tags: [], year_mark: [] });
+  const sameTopicPeople: Connection[] = sameTopics(me, everyone, {
+    seed: dayKey(new Date()),
+    limit: SAME_TOPICS_LIMIT,
+    exclude: new Set(recordedTogether.map(connection => connection.leader.id)),
+  }).map(match => ({ leader: match.leader, line: PROFILE_COPY.sameTopics.line(match.shared.slice(0, 2).map(topic => topic.name)) }));
 
   const recommendationsEnabled = process.env.RECOMMENDATIONS_ENABLED === 'true' && Object.hasOwn(RECOMMENDATION_LEADERS, leader.slug);
   const content = (
@@ -87,7 +90,6 @@ export default async function LeaderProfilePage({ params }: { params: Promise<{ 
         quoteCount={quotes.length}
         topicCount={topicCounts.length}
         totalMinutes={stats.totalMinutes}
-        yearMark={heroYearMark}
       />
 
       {/* Bio section */}
@@ -182,38 +184,21 @@ export default async function LeaderProfilePage({ params }: { params: Promise<{ 
         </section>
       )}
 
-      {/* Related leaders */}
-      {relatedLeaders.length > 0 && (
-        <section className="bg-cv-cream py-10 sm:py-16 px-4 sm:px-6 border-t border-cv-border/50">
-          <div className="max-w-content mx-auto">
-            <ScrollReveal>
-              <span className="font-mono-label text-cv-muted text-xs tracking-widest">CONNECTIONS</span>
-              <h2 className="font-display text-fluid-h2 font-bold text-cv-charcoal mt-2 mb-8">
-                Also in the Conversation
-              </h2>
-            </ScrollReveal>
-            <RelatedLeaders leaders={relatedLeaders} />
-          </div>
-        </section>
-      )}
+      {/* Who recorded the same 2025 episode */}
+      <ConnectionSection
+        kind="recorded-together"
+        eyebrow={PROFILE_COPY.recordedTogether.eyebrow}
+        heading={PROFILE_COPY.recordedTogether.heading}
+        connections={recordedTogether}
+      />
 
-      {/* 2026 class: for someone with no related leaders above */}
-      {classmates.length > 0 && (
-        <section
-          data-class-row={CLASS_ROW_YEAR}
-          className="bg-cv-cream py-10 sm:py-16 px-4 sm:px-6 border-t border-cv-border/50"
-        >
-          <div className="max-w-content mx-auto">
-            <ScrollReveal>
-              <span className="font-mono-label text-cv-muted text-xs tracking-widest">{PROFILE_COPY.classRow.eyebrow}</span>
-              <h2 className="font-display text-fluid-h2 font-bold text-cv-charcoal mt-2 mb-8">
-                {PROFILE_COPY.classRow.heading}
-              </h2>
-            </ScrollReveal>
-            <RelatedLeaders leaders={classmates.map(classmate => ({ leader: classmate }))} detail="role" />
-          </div>
-        </section>
-      )}
+      {/* Whose clips are on the same topics, a few at a time */}
+      <ConnectionSection
+        kind="same-topics"
+        eyebrow={PROFILE_COPY.sameTopics.eyebrow}
+        heading={PROFILE_COPY.sameTopics.heading}
+        connections={sameTopicPeople}
+      />
     </>
   );
   return recommendationsEnabled ? <RecommendationProvider name={leader.name} slug={leader.slug}>{content}</RecommendationProvider> : content;

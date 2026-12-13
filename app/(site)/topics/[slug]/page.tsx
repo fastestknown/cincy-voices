@@ -17,8 +17,14 @@ import { YearClipGroup } from '@/components/thread/year-clip-group';
 import { headshotPosition } from '@/lib/headshot-position';
 import { headshotSrc } from '@/lib/headshots';
 import { ScrollReveal } from '@/components/shared/scroll-reveal';
+import { dailyOrder, dayKey } from '@/lib/directory';
+import { TOPIC_COPY } from '@/lib/site-copy';
 
 export const revalidate = 3600;
+
+// How many voices the foot of a topic page shows. The rest are a click away in the directory,
+// filtered to this topic, so the page stays short however many people join.
+const VOICES_SHOWN = 12;
 
 export async function generateStaticParams() {
   const slugs = await getAllTopicSlugs();
@@ -46,12 +52,14 @@ export default async function TopicThreadPage({ params }: { params: Promise<{ sl
   const topic = await getTopicBySlug(slug);
   if (!topic) notFound();
 
-  const [items, leaders, allTopics, yearClips] = await Promise.all([
+  const [items, topicLeaders, allTopics, yearClips] = await Promise.all([
     getThreadItems(topic.id),
     getTopicLeaders(topic.id),
     getAllTopics(),
     getTopicPublicClips(topic.id),
   ]);
+  // Everyone in the thread, in the day's order rather than the alphabet's
+  const leaders = dailyOrder(topicLeaders, leader => leader.id, `topic-${topic.slug}|${dayKey(new Date())}`);
 
   const otherTopics = allTopics.filter(t => t.id !== topic.id);
 
@@ -130,7 +138,7 @@ export default async function TopicThreadPage({ params }: { params: Promise<{ sl
             </h2>
           </ScrollReveal>
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-6">
-            {leaders.map(leader => (
+            {leaders.slice(0, VOICES_SHOWN).map(leader => (
               <Link key={leader.id} href={`/leaders/${leader.slug}`} className="group text-center">
                 <div className="relative w-16 h-16 mx-auto rounded-full overflow-hidden border-2 border-white/20 group-hover:border-cv-gold transition-colors">
                   <Image
@@ -151,6 +159,16 @@ export default async function TopicThreadPage({ params }: { params: Promise<{ sl
               </Link>
             ))}
           </div>
+          {leaders.length > VOICES_SHOWN && (
+            <p className="text-center mt-10">
+              <Link
+                href={`/leaders?topic=${topic.slug}`}
+                className="text-cv-light-text/80 font-body font-medium border-b border-cv-gold/60 hover:border-cv-gold hover:text-cv-light-text transition-colors"
+              >
+                {TOPIC_COPY.voicesAll(leaders.length)} &rarr;
+              </Link>
+            </p>
+          )}
         </div>
       </section>
     </>
