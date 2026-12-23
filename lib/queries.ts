@@ -17,6 +17,7 @@ import {
 } from './clips';
 import type { Clip } from './clips';
 import { getStagedPreview } from './staged-preview';
+import { NO_VIDEO_LEADER_IN, showsVideo, withVideoShown, withoutHiddenHoverClip } from './video-opt-out';
 import { mergeClipRows, mergeQuoteRows, overlayLeaders, sortLeadersByName } from './staged-preview-merge';
 import type { StagedPreview } from './staged-preview-merge';
 import type { Leader, Topic, Segment, Quote, LeaderWithTopics, ProfileQuote, PublicClipRow, PublicQuoteRow, ThreadItemWithContent, TopicWithStats, VaultSegment, VaultSource } from './types';
@@ -51,11 +52,12 @@ async function getPublicClipRows(preview: StagedPreview | null): Promise<PublicC
     .order('display_order')
     .order('published_at');
 
+  // Someone who asked that their videos not be shown has no 2026 clip anywhere public.
   if (error) {
     console.error('Could not read 2026 public clips:', error.message);
-    return mergeClipRows([], preview);
+    return withVideoShown(mergeClipRows([], preview));
   }
-  return mergeClipRows((data ?? []) as PublicClipRow[], preview);
+  return withVideoShown(mergeClipRows((data ?? []) as PublicClipRow[], preview));
 }
 
 // ── 2026 public quotes ────────────────────────────────
@@ -116,11 +118,12 @@ async function getShowableSegmentIds(segmentIds: (string | null | undefined)[]):
 
 // Leader rows as the site may show them: the lead quote and hover clip are dropped when
 // the lead clip they came from is withheld or no longer readable.
-async function withShowableLead<T extends Pick<Leader, 'hero_segment_id' | 'hero_quote' | 'micro_clip_url'>>(
+async function withShowableLead<T extends Pick<Leader, 'id' | 'hero_segment_id' | 'hero_quote' | 'micro_clip_url'>>(
   leaders: T[]
 ): Promise<T[]> {
   if (!leaders.length) return leaders;
-  return hideWithheldLead(leaders, await getShowableSegmentIds(leaders.map(leader => leader.hero_segment_id)));
+  const shown = hideWithheldLead(leaders, await getShowableSegmentIds(leaders.map(leader => leader.hero_segment_id)));
+  return withoutHiddenHoverClip(shown);
 }
 
 // ── Homepage ──────────────────────────────────────────
@@ -226,6 +229,7 @@ export async function getLeaderBySlug(slug: string, options?: ReadOptions): Prom
 }
 
 export async function getLeaderSegments(leaderId: string): Promise<Segment[]> {
+  if (!showsVideo(leaderId)) return [];
   const { data } = await supabase
     .from('cincy_voices_segments')
     .select('*')
@@ -259,7 +263,7 @@ export async function getHeroSegment(segmentId: string): Promise<Segment | null>
     .neq('usage_rights', WITHHELD)
     .single();
 
-  return data;
+  return data && showsVideo(data.leader_id) ? data : null;
 }
 
 export async function getRelatedLeaders(leaderId: string): Promise<{ leader: Leader; shared_source: string }[]> {
@@ -347,6 +351,7 @@ export async function getLeaderQuotes(leaderId: string): Promise<ProfileQuote[]>
 }
 
 export async function getLeaderStats(leaderId: string): Promise<{ clipCount: number; totalMinutes: number }> {
+  if (!showsVideo(leaderId)) return { clipCount: 0, totalMinutes: 0 };
   const { data } = await supabase
     .from('cincy_voices_segments')
     .select('duration_ms')
@@ -410,13 +415,13 @@ export async function getThreadItems(topicId: string): Promise<ThreadItemWithCon
       if (item.quote_id && hiddenQuoteIds.has(item.quote_id)) return false;
       // Drop video_clip items whose segment was filtered out (hidden, low quality or withheld)
       if (item.content_type === 'video_clip' && item.segment_id) {
-        return segMap.has(item.segment_id);
+        return segMap.has(item.segment_id) && showsVideo(item.leader_id);
       }
       return true;
     })
     .map(item => ({
       ...item,
-      segment: item.segment_id ? segMap.get(item.segment_id) ?? null : null,
+      segment: item.segment_id && showsVideo(item.leader_id) ? segMap.get(item.segment_id) ?? null : null,
       quote: item.quote_id ? quoteMap.get(item.quote_id) ?? null : null,
       leader: leaderMap.get(item.leader_id)!,
     }));
@@ -517,7 +522,7 @@ export async function getBrollPlaybackIds(): Promise<string[]> {
   // Dedupe by leader to get visual variety, pick top clip per leader
   const seen = new Set<string>();
   const ids: string[] = [];
-  for (const row of data) {
+  for (const row of withVideoShown(data)) {
     if (!seen.has(row.leader_id) && row.mux_playback_id) {
       seen.add(row.leader_id);
       ids.push(row.mux_playback_id);
@@ -532,7 +537,7 @@ export async function getGlobalStats(): Promise<{ leaders: number; clips: number
   const preview = await getStagedPreview();
   const [leaders, clips, quotes, topics, quotesFromClips, publicClips, publicQuotes] = await Promise.all([
     supabase.from('cincy_voices_leaders').select('id', { count: 'exact', head: true }),
-    supabase.from('cincy_voices_segments').select('id', { count: 'exact', head: true }).not('mux_playback_id', 'is', null).neq('source_id', LIVE_STREAM_SOURCE_ID).neq('usage_rights', WITHHELD).gte('clip_quality_score', 5),
+    supabase.from('cincy_voices_segments').select('id', { count: 'exact', head: true }).not('mux_playback_id', 'is', null).neq('source_id', LIVE_STREAM_SOURCE_ID).neq('usage_rights', WITHHELD).gte('clip_quality_score', 5).not('leader_id', 'in', NO_VIDEO_LEADER_IN),
     supabase.from('cincy_voices_quotes').select('id', { count: 'exact', head: true }),
     supabase.from('cincy_voices_topics').select('id', { count: 'exact', head: true }),
     supabase.from('cincy_voices_quotes').select('id, segment_id').not('segment_id', 'is', null),
@@ -712,6 +717,7 @@ export async function getLeaderSources(leaderId: string): Promise<VaultSource[]>
 // follows the rule every public read follows: never a withheld clip. The clip must also
 // belong to the leader the address names, so nobody's clip shows under another name.
 export async function getSegmentById(segmentId: string, leaderId: string): Promise<VaultSegment | null> {
+  if (!showsVideo(leaderId)) return null;
   const { data: segment } = await supabase
     .from('cincy_voices_segments')
     .select('*')

@@ -5,6 +5,7 @@ import { motion } from 'framer-motion';
 import { headshotPosition } from '@/lib/headshot-position';
 import { headshotSrc } from '@/lib/headshots';
 import { FIRST_COHORT } from '@/lib/clips';
+import { showsVideo } from '@/lib/video-opt-out';
 import { YearMark } from '@/components/shared/year-mark';
 import { CopyLinkButton } from './copy-link-button';
 import type { Leader } from '@/lib/types';
@@ -28,7 +29,9 @@ export function ProfileHero({ leader, clipCount, quoteCount, topicCount, totalMi
     { key: 'topics', label: 'Topics', value: topicCount },
     { key: 'minutes', label: 'Minutes', value: totalMinutes },
   ];
-  const shownStats = leader.cohort === FIRST_COHORT ? stats : stats.filter(stat => stat.value !== 0);
+  // Someone whose videos are not shown has no clips or minutes to count, so both are left out.
+  const videoStats = showsVideo(leader.id) ? stats : stats.filter(stat => stat.key !== 'clips' && stat.key !== 'minutes');
+  const shownStats = leader.cohort === FIRST_COHORT ? videoStats : videoStats.filter(stat => stat.value !== 0);
 
   return (
     <section className="bg-cv-navy min-h-[70vh] relative overflow-hidden">
