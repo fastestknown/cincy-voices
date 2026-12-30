@@ -6,6 +6,7 @@ import { PUBLIC_CLIP_COLUMNS, clipsFromSources } from './clips';
 import { clipsFeed } from './clips-feed';
 import type { ClipsFeed, FeedLeader } from './clips-feed';
 import { SITE } from './constants';
+import { showsVideo } from './video-opt-out';
 import type { PublicClipRow, Segment } from './types';
 
 // The page's own rule for which 2025 clips show: getLeaderSegments in lib/queries.ts, line for line.
@@ -35,6 +36,8 @@ export async function readClipsFeed(slug: string): Promise<FeedResult> {
   if (leader.error) return unavailable('leader', leader.error.message);
   if (!leader.data) return { status: 'not_found' };
   const row = leader.data as FeedLeader;
+  // Someone who asked that their videos not be shown gets an empty feed, as the page shows none.
+  if (!showsVideo(row.id)) return { status: 'ok', feed: clipsFeed(row, [], new Set(), SITE.url) };
 
   const [segments, publicClips, sessions] = await Promise.all([
     leaderSegmentsQuery(row.id),
